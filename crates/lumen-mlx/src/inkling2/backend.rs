@@ -2889,7 +2889,12 @@ mod real_checkpoint_tests {
         super::super::project_kernel::kernel::with(on, f)
     }
 
-    /// The `Optimization` kernels (the mix's fold, the convolution, the local projection) change no bit: on the real
+    fn pin_loop(on: bool, f: &mut dyn FnMut() -> Vec<u32>) -> Vec<u32> {
+        super::super::loop_kernel::kernel::with(on, f)
+    }
+
+    /// The `Optimization` kernels (the mix's fold, the convolution, the local projection, the loop
+    /// message mix) change no bit: on the real
     /// checkpoint every logit of a pass is the bit it is without them, over single steps and verify
     /// blocks of 2, 4 and 8 rows, the plain loop's own continuation of each prompt fed through each
     /// (the mix and router kernels on, as served). Each kernel does the arithmetic of the ops it
@@ -2919,6 +2924,7 @@ mod real_checkpoint_tests {
                 ("the fold", pin_fold as Pin),
                 ("the conv kernel", pin_conv),
                 ("the projection kernel", pin_project),
+                ("the loop message kernels", pin_loop),
             ] {
                 for size in [1usize, 2, 4, 8] {
                     let logits_with = |on: bool| -> Vec<u32> {

@@ -208,6 +208,22 @@ pub(super) fn attn_res_mix(
 /// Up to this many rows [`mix_messages`] runs its projections one row at a time.
 const BY_ROW_MAX: usize = 16;
 
+/// `a @ w` with the rows of `a` (axis 1) taken one at a time when there are few (the matrix-
+/// vector product a one-token step runs: a block of rows gets from every row what a single step
+/// gets, and avoids the matrix kernel a multi-row product takes, which is slower here and sums in
+/// another order), together when there are many (a prefill, where the rows are the work).
+pub(super) fn project_rows(a: &Array, w: &Array) -> Result<Array> {
+    let rows = a.shape()[1];
+    if rows as usize > BY_ROW_MAX || rows == 1 {
+        return Ok(mlx_rs::ops::matmul(a, w)?);
+    }
+    let parts = (0..rows)
+        .map(|r| Ok(mlx_rs::ops::matmul(a.try_index((.., r..r + 1, ..))?, w)?))
+        .collect::<Result<Vec<Array>>>()?;
+    let refs: Vec<&Array> = parts.iter().collect();
+    Ok(mlx_rs::ops::concatenate_axis(&refs, 1)?)
+}
+
 /// `_mix_messages`: the loop controllers, `(1 - tanh(forget)) * x + tanh(gain) * message`, where
 /// gain and forget come from a low-rank projection of the unit-RMS `x` and `message`.
 ///
@@ -223,21 +239,6 @@ pub(super) fn mix_messages(
     gain_forget: &Array,
     round_bf16: bool,
 ) -> Result<Array> {
-    // `a @ w` with the rows of `a` (axis 1) taken one at a time when there are few (the matrix-
-    // vector product a one-token step runs: a block of rows gets from every row what a single step
-    // gets, and avoids the matrix kernel a multi-row product takes, which is slower here and sums in
-    // another order), together when there are many (a prefill, where the rows are the work).
-    let project = |a: &Array, w: &Array| -> Result<Array> {
-        let rows = a.shape()[1];
-        if rows as usize > BY_ROW_MAX || rows == 1 {
-            return Ok(mlx_rs::ops::matmul(a, w)?);
-        }
-        let parts = (0..rows)
-            .map(|r| Ok(mlx_rs::ops::matmul(a.try_index((.., r..r + 1, ..))?, w)?))
-            .collect::<Result<Vec<Array>>>()?;
-        let refs: Vec<&Array> = parts.iter().collect();
-        Ok(mlx_rs::ops::concatenate_axis(&refs, 1)?)
-    };
     let (n, b, length, hidden) = {
         let s = x.shape();
         (s[0], s[1], s[2], s[3])
@@ -256,9 +257,12 @@ pub(super) fn mix_messages(
     // One batched matmul over the halves: a single [rows, 2H] x [2H, r] product gets a row-count
     // dependent kernel, so prefill chunking would change the result.
     let down = mlx_rs::ops::reshape(down, &[2 * n, hidden, rank])?;
-    let low = mlx_rs::ops::reshape(project(&z, &down)?, &[n, 2, rows, rank])?;
+    let low = mlx_rs::ops::reshape(project_rows(&z, &down)?, &[n, 2, rows, rank])?;
     let low = through_bf16(mlx_rs::ops::sum_axis(&low, 1, false)?)?;
-    let gates = mlx_rs::ops::reshape(project(&low, gain_forget)?, &[n, b, length, 2 * hidden])?;
+    let gates = mlx_rs::ops::reshape(
+        project_rows(&low, gain_forget)?,
+        &[n, b, length, 2 * hidden],
+    )?;
     let gain = mlx_rs::ops::tanh(gates.try_index((.., .., .., ..hidden))?)?;
     let forget = mlx_rs::ops::tanh(gates.try_index((.., .., .., hidden..))?)?;
     let kept = mlx_rs::ops::multiply(mlx_rs::ops::subtract(scalar(1.0), &forget)?, x)?;

@@ -27,6 +27,8 @@ mod draft;
 mod draft_tests;
 #[cfg(feature = "mlx-native")]
 mod fused;
+#[cfg(feature = "mlx-native")]
+mod loop_kernel;
 mod manifest;
 #[cfg(feature = "mlx-native")]
 mod mix_kernel;

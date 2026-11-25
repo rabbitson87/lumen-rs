@@ -890,6 +890,61 @@ fn the_project_kernel_gives_the_logits_the_compiled_region_gives() {
     }
 }
 
+/// The loop message kernels are an `Optimization`: the logits with them on are the bits they are
+/// with them off (the compiled region runs instead), over single tokens and over blocks of rows, on
+/// the float32 replica and on the replica as serving runs it (the bfloat16 roundings on). A run with
+/// the kernels on launches them, one with them off does not, and a pass of more rows than a decode
+/// takes never does.
+#[test]
+fn the_loop_kernel_gives_the_logits_the_compiled_region_gives() {
+    for (name, model) in [
+        ("replica", load_replica()),
+        ("rounded replica", load_replica_rounded()),
+    ] {
+        let run = |on: bool| super::loop_kernel::kernel::with(on, || steps_with(&model, true));
+        let before = super::loop_kernel::launches();
+        let off = run(false);
+        assert_eq!(
+            super::loop_kernel::launches(),
+            before,
+            "{name}: the kernels ran while they were off"
+        );
+        let on = run(true);
+        assert!(
+            super::loop_kernel::launches() > before,
+            "{name}: the kernels never ran while they were on"
+        );
+        let launched = super::loop_kernel::launches();
+        super::loop_kernel::kernel::with(true, || {
+            let mut cache = model.make_cache();
+            let ids = vec![1u32; super::ops::DECODE_ROWS + 1];
+            host_f32(&model.forward(&ids, &mut cache, true).unwrap());
+        });
+        assert_eq!(
+            super::loop_kernel::launches(),
+            launched,
+            "{name}: the kernels took a pass of more than {} rows",
+            super::ops::DECODE_ROWS
+        );
+        let bits = |steps: &[Vec<f32>]| -> Vec<Vec<u32>> {
+            steps
+                .iter()
+                .map(|s| s.iter().map(|x| x.to_bits()).collect())
+                .collect()
+        };
+        assert_eq!(
+            bits(&off.0),
+            bits(&on.0),
+            "{name}: single tokens: the kernels changed a logit"
+        );
+        assert_eq!(
+            bits(&off.1),
+            bits(&on.1),
+            "{name}: blocks: the kernels changed a logit"
+        );
+    }
+}
+
 /// Values in `[-gain, gain)` with a zero every thirteenth element, as `dtype`.
 fn spread(seed: u64, shape: &[i32], gain: f32, dtype: mlx_rs::Dtype) -> Array {
     let n: i32 = shape.iter().product();
@@ -1072,7 +1127,8 @@ const REGIONS: [&str; 10] = [
     "moe combine",
 ];
 
-/// Runs `f` with the kernels (the mix, the router, the convolution and the local projection) off. The
+/// Runs `f` with the kernels (the mix, the router, the convolution, the local projection and the loop
+/// message mix) off. The
 /// compiled regions are an `Optimization`: bit for bit the plain ops, and the compiled
 /// attention-residual mix, convolutions and local projection are the forms a pass takes when their
 /// kernels are off. The tests of that contract compare the composed forms, which the kernels replace
@@ -1081,7 +1137,9 @@ fn without_kernels<R>(f: impl FnOnce() -> R) -> R {
     super::mix_kernel::kernel::with(false, || {
         super::route_kernel::kernel::with(false, || {
             super::conv_kernel::kernel::with(false, || {
-                super::project_kernel::kernel::with(false, f)
+                super::project_kernel::kernel::with(false, || {
+                    super::loop_kernel::kernel::with(false, f)
+                })
             })
         })
     })

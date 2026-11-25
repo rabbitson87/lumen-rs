@@ -3438,6 +3438,214 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "inkling2-loop-kernel-adds-a-wrong-epsilon-to-the-norm",
+        symptom: "the loop message norm kernel added 1e-5 to the mean of squares instead of 1e-6, so every controller input was scaled a little differently from rms_norm's and the gates it produced drifted",
+        revert: &[Mutation {
+            path: MLX,
+            find: "total / float(m_shape[2]) + 1e-6f",
+            replace: "total / float(m_shape[2]) + 1e-5f",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-sums-the-norm-in-another-order",
+        symptom: "the loop message norm kernel joined the simdgroups' sums one after another instead of with simd_sum, a different float32 sum from rms_norm's, so the normalised rows differed in the last bits",
+        revert: &[Mutation {
+            path: MLX,
+            find: "const float total = simd_sum(lane < SIMDS ? squares[lane] : 0.0f);",
+            replace: "float total = 0.0f; for (int g = 0; g < SIMDS; ++g) { total += squares[g]; } // defect: another order",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-skips-the-norm-rounding",
+        symptom: "the loop message norm kernel did not round the normalised rows through bfloat16, so the first matmul saw float32 values where the reference sees bfloat16 ones",
+        revert: &[Mutation {
+            path: MLX,
+            find: "if (ROUND_BF16) {",
+            replace: "if (false) { // defect: never rounded",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-reads-the-wrong-message",
+        symptom: "the loop message norm kernel read message n of the bank mix instead of message first + n, so the MLP's controller was fed the first message (the query's) and not the fourth",
+        revert: &[Mutation {
+            path: MLX,
+            find: "(m + ((size_t)row * QM + FIRST + n) * H)",
+            replace: "(m + ((size_t)row * QM + n) * H)",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-reads-the-wrong-query-of-x",
+        symptom: "the loop message norm kernel read query 0 of the attention-input mix for every controlled input, so the key's and value's controllers were fed the query's input",
+        revert: &[Mutation {
+            path: MLX,
+            find: "(mixed + ((size_t)row * QX + (QX == 1 ? 0 : n)) * H)",
+            replace: "(mixed + ((size_t)row * QX) * H)",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-drops-the-second-half-of-the-sum",
+        symptom: "the loop message sum kernel added only the first half of the low-rank product, so the message's contribution to the gates was lost",
+        revert: &[Mutation {
+            path: MLX,
+            find: "acc += low[at + (size_t)ROWS * R];",
+            replace: "acc += 0.0f; // defect: one half only",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-skips-the-sum-rounding",
+        symptom: "the loop message sum kernel did not round the summed low-rank product through bfloat16, so the second matmul saw float32 values where the reference sees bfloat16 ones",
+        revert: &[Mutation {
+            path: MLX,
+            find: "out[i] = ROUND_BF16 ? through_bf16(acc) : acc;",
+            replace: "out[i] = acc; // defect: never rounded",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-reads-the-gain-as-the-forget-gate",
+        symptom: "the loop message tail kernel took the forget gate from the gain half of the product, so the inputs were kept by the gain's factor",
+        revert: &[Mutation {
+            path: MLX,
+            find: "gates[(size_t)nr * 2 * H + H + h]",
+            replace: "gates[(size_t)nr * 2 * H + h]",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-uses-a-fast-tanh",
+        symptom: "the loop message tail kernel used the fast tanh, which is not the precise tanh MLX's elementwise op computes, so the gain differed in the last bits",
+        revert: &[Mutation {
+            path: MLX,
+            find: "metal::precise::tanh(gain_raw)",
+            replace: "metal::fast::tanh(gain_raw)",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-forgets-the-keep-factor",
+        symptom: "the loop message tail kernel kept the input by the forget gate itself and not by one minus it",
+        revert: &[Mutation {
+            path: MLX,
+            find: "const float keep = 1.0f - forget;",
+            replace: "const float keep = forget; // defect: not one minus the forget gate",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-mixes-the-wrong-message-into-the-tail",
+        symptom: "the loop message tail kernel added the gain times message n instead of message first + n, so the MLP's input was pulled toward the query's message",
+        revert: &[Mutation {
+            path: MLX,
+            find: "m[((size_t)row * QM + FIRST + n) * H + h]",
+            replace: "m[((size_t)row * QM + n) * H + h]",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-contracts-the-tail",
+        symptom: "the loop message tail kernel added the pulled term with a fused multiply-add, one rounding where MLX's two elementwise ops round twice, so the mixed input differed in the last bits",
+        revert: &[Mutation {
+            path: MLX,
+            find: "out[i] = kept + pulled;",
+            replace: "out[i] = fma(gain, message, kept); // defect: contracted",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-runs-while-off",
+        symptom: "the loop message mix ran as kernels with the flag off, so the flag could not be used to compare against the composed ops",
+        revert: &[Mutation {
+            path: MLX,
+            find: "    kernel::get()",
+            replace: "    true // defect: the flag is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_loop_kernel_gives_the_logits_the_compiled_region_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-is-never-chosen",
+        symptom: "the loop message mix ran the compiled region although the kernels were on, so the flag saved nothing",
+        revert: &[Mutation {
+            path: MLX,
+            find: "geometry(mixed, m, controlled, first, down, gain_forget).is_ok()",
+            replace: "false && geometry(mixed, m, controlled, first, down, gain_forget).is_ok() // defect: never served",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_loop_kernel_gives_the_logits_the_compiled_region_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-takes-prefill-sized-attention-passes",
+        symptom: "a prefill chunk's attention controllers took the kernels, which serve decode-sized passes only (the matmuls run row by row up to sixteen rows)",
+        revert: &[Mutation {
+            path: MLX,
+            find: "                    if fuse\n                        && loop_kernel::enabled()",
+            replace: "                    if true /* defect: not limited to decode-sized passes */\n                        && loop_kernel::enabled()",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_loop_kernel_gives_the_logits_the_compiled_region_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-takes-prefill-sized-mlp-passes",
+        symptom: "a prefill chunk's MLP controller took the kernels, which serve decode-sized passes only",
+        revert: &[Mutation {
+            path: MLX,
+            find: "let mixed = if fuse\n                && loop_kernel::enabled()",
+            replace: "let mixed = if true /* defect: not limited to decode-sized passes */\n                && loop_kernel::enabled()",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_loop_kernel_gives_the_logits_the_compiled_region_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "inkling2-route-kernel-scores-negative-logits-as-positive",
         symptom: "the router kernel scored a negative logit as its mirror image, so an expert the router disliked scored above one half and was picked ahead of the ones it liked",
         revert: &[Mutation {
@@ -3763,7 +3971,10 @@ fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
         | (_, "inkling2-moe-combine-is-never-compiled")
         | (_, "inkling2-moe-expert-scale-is-never-compiled")
         | (_, "inkling2-norm-weight-ignores-the-input-dtype")
-        | (_, "inkling2-norm-weight-widens-a-bfloat16-input") => "inkling2/model.rs",
+        | (_, "inkling2-norm-weight-widens-a-bfloat16-input")
+        | (_, "inkling2-loop-kernel-takes-prefill-sized-attention-passes")
+        | (_, "inkling2-loop-kernel-takes-prefill-sized-mlp-passes") => "inkling2/model.rs",
+        (_, n) if n.starts_with("inkling2-loop-kernel-") => "inkling2/loop_kernel.rs",
         (_, "inkling2-route-kernel-scores-negative-logits-as-positive")
         | (_, "inkling2-route-kernel-ignores-the-bias")
         | (_, "inkling2-route-kernel-picks-the-worst-experts")

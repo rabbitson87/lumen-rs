@@ -26,6 +26,7 @@ value → on.
 | `LUMEN_INKLING2_CONV_KERNEL` | on | Optimization | `lumen_mlx::inkling2::conv_kernel::kernel` |
 | `LUMEN_INKLING2_DRAFT` | on | Behavior | `lumen_mlx::inkling2::backend::inkling2_draft` |
 | `LUMEN_INKLING2_FUSE` | on | Optimization | `lumen_mlx::inkling2::fused::fuse` |
+| `LUMEN_INKLING2_LOOP_KERNEL` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::kernel` |
 | `LUMEN_INKLING2_MIX_FOLD` | on | Optimization | `lumen_mlx::inkling2::mix_kernel::fold` |
 | `LUMEN_INKLING2_MIX_KERNEL` | on | Behavior | `lumen_mlx::inkling2::mix_kernel::kernel` |
 | `LUMEN_INKLING2_PROJECT_KERNEL` | on | Optimization | `lumen_mlx::inkling2::project_kernel::kernel` |
@@ -263,6 +264,16 @@ Speculative decoding for Inkling 2: the checkpoint's bundled DSpark draft head
 
 Serve the compiled (fused) forms of the Inkling 2 elementwise helpers: the length-1 decode
  step makes a third of the kernel dispatches. `=0` restores the plain composed ops.
+
+### `LUMEN_INKLING2_LOOP_KERNEL`
+
+*Optimization, default on.*
+
+Run the loop controllers' message mix (the unit-RMS norms, the bfloat16 roundings, the sum of
+ the low-rank halves and the tanh tail around the two matmuls) as three Metal kernels in place
+ of the compiled composed ops: 16 launches (11 for the MLP's controller) become 5, and the
+ stack and the copies of the inputs are gone. Bit for bit what the composed ops give (every
+ sum is added in MLX's order and the tests compare bits). Decode-sized passes only.
 
 ### `LUMEN_INKLING2_MIX_FOLD`
 

@@ -16,6 +16,7 @@ use mlx_rs::{Array, Dtype};
 
 use super::conv_kernel;
 use super::fused;
+use super::loop_kernel;
 use super::mix_kernel;
 use super::ops::{
     attn_res_mix, banded_sink_attention, dynamic_conv_scale, mix_messages, next_conv_state, owned,
@@ -1072,6 +1073,8 @@ impl Layer {
         // The partial sum at unit RMS, which a block boundary adds to the blocks.
         let h_n: Option<Array>;
         let (mut xq, mut xk, mut xv);
+        // The attention-input mix as it came out (`[B, L, Qx, H]`), which the loop kernel reads.
+        let mut attn_mixed: Option<Array> = None;
         if self.idx == 0 {
             h_n = if self.is_boundary {
                 Some(unit_rms(&h.as_dtype(Dtype::Float32)?)?)
@@ -1093,18 +1096,40 @@ impl Layer {
                 xk = mixed.try_index((.., .., 1))?;
                 xv = mixed.try_index((.., .., 2))?;
             }
+            attn_mixed = Some(mixed);
         }
         profile::mark("attn_input mix", &[&xq, &xk, &xv])?;
         if let (Some(m), Some(ctl)) = (&messages, &self.loop_ctl) {
-            let x = mlx_rs::ops::stack_axis(&[&xq, &xk, &xv], 0)?;
-            let message =
-                mlx_rs::ops::transpose_axes(&m.try_index((.., .., ..3, ..))?, &[2, 0, 1, 3])?;
-            let mixed = mix_msgs(
-                &x,
-                &message,
-                &ctl.down.try_index(..3)?,
-                &ctl.gain_forget.try_index(..3)?,
-            )?;
+            let (down, gain_forget) = (ctl.down.try_index(..3)?, ctl.gain_forget.try_index(..3)?);
+            let by_kernel = match &attn_mixed {
+                Some(mx)
+                    if fuse
+                        && loop_kernel::enabled()
+                        && loop_kernel::serves(mx, m, 3, 0, &down, &gain_forget) =>
+                {
+                    Some(loop_kernel::mix_messages(
+                        mx,
+                        m,
+                        3,
+                        0,
+                        &down,
+                        &gain_forget,
+                        cx.round_loop_mix,
+                    )?)
+                }
+                _ => None,
+            };
+            let mixed = match by_kernel {
+                Some(mixed) => mixed,
+                None => {
+                    let x = mlx_rs::ops::stack_axis(&[&xq, &xk, &xv], 0)?;
+                    let message = mlx_rs::ops::transpose_axes(
+                        &m.try_index((.., .., ..3, ..))?,
+                        &[2, 0, 1, 3],
+                    )?;
+                    mix_msgs(&x, &message, &down, &gain_forget)?
+                }
+            };
             (xq, xk, xv) = (
                 mixed.try_index(0)?,
                 mixed.try_index(1)?,
@@ -1156,20 +1181,36 @@ impl Layer {
             (!self.is_boundary).then_some(h),
         )?;
         profile::mark("attn conv + residual", &[&residual, &attn_window])?;
-        let mut y = self
+        let mlp_mixed = self
             .mlp_input
             .mix_partial(blocks, &residual, false, fuse)?
-            .0
-            .try_index((.., .., 0))?;
+            .0;
+        let mut y = mlp_mixed.try_index((.., .., 0))?;
         profile::mark("mlp_input mix", &[&y])?;
         if let (Some(m), Some(ctl)) = (&messages, &self.loop_ctl) {
-            let message = mlx_rs::ops::expand_dims(&m.try_index((.., .., 3))?, 0)?;
-            let mixed = mix_msgs(
-                &mlx_rs::ops::expand_dims(&y, 0)?,
-                &message,
-                &ctl.down.try_index(3..)?,
-                &ctl.gain_forget.try_index(3..)?,
-            )?;
+            let (down, gain_forget) = (ctl.down.try_index(3..)?, ctl.gain_forget.try_index(3..)?);
+            let mixed = if fuse
+                && loop_kernel::enabled()
+                && loop_kernel::serves(&mlp_mixed, m, 1, 3, &down, &gain_forget)
+            {
+                loop_kernel::mix_messages(
+                    &mlp_mixed,
+                    m,
+                    1,
+                    3,
+                    &down,
+                    &gain_forget,
+                    cx.round_loop_mix,
+                )?
+            } else {
+                let message = mlx_rs::ops::expand_dims(&m.try_index((.., .., 3))?, 0)?;
+                mix_msgs(
+                    &mlx_rs::ops::expand_dims(&y, 0)?,
+                    &message,
+                    &down,
+                    &gain_forget,
+                )?
+            };
             y = mixed.try_index(0)?;
             profile::mark("loop message mix (mlp)", &[&y])?;
         }
