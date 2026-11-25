@@ -190,6 +190,37 @@ pub(super) fn softcapped_swiglu(gate: &Array, up: &Array, gcap: f32, ucap: f32) 
     Ok(act)
 }
 
+fn trace_scaled(a: &[Array], _key: &[u64]) -> std::result::Result<Vec<Array>, Exception> {
+    traced(|| {
+        let [y, scale] = a else {
+            bail!("the expert scale region takes two arrays, got {}", a.len());
+        };
+        Ok([ops::scaled(y, scale)?])
+    })
+}
+
+static SCALED: LazyLock<KeyedCompiled> = LazyLock::new(|| KeyedCompiled::new(trace_scaled, true));
+
+/// [`ops::scaled`], compiled (shapeless: any row count).
+pub(super) fn scaled(y: &Array, scale: &Array) -> Result<Array> {
+    let [out] = run("expert scale", &SCALED, &[y, scale], &[])?;
+    Ok(out)
+}
+
+// ---- the experts' combine ------------------------------------------------------------------------
+
+fn trace_moe_combine(a: &[Array], key: &[u64]) -> std::result::Result<Vec<Array>, Exception> {
+    traced(|| regions::moe_combine(dtype_of(single(key)?)?, &refs(a)))
+}
+
+static MOE_COMBINE: LazyLock<KeyedCompiled> =
+    LazyLock::new(|| KeyedCompiled::new(trace_moe_combine, false));
+
+/// [`regions::moe_combine`], compiled.
+pub(super) fn moe_combine(dtype: Dtype, args: &[&Array]) -> Result<[Array; 1]> {
+    run("moe combine", &MOE_COMBINE, args, &[dtype as u64])
+}
+
 // ---- the projection regions ----------------------------------------------------------------------
 //
 // After the projection's matmul, an attention layer runs two short convolutions, four clips, a value

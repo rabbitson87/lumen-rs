@@ -2693,6 +2693,84 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "inkling2-moe-combine-forgets-the-second-scale",
+        symptom: "the experts' combine dropped the second projection's output scale, so every NVFP4 layer's MLP output was off by the expert's global scale",
+        revert: &[Mutation {
+            path: MLX,
+            find: "[z, weights, s2] => (z, mlx_rs::ops::multiply(weights, s2)?),",
+            replace: "[z, weights, _s2] => (z, Array::clone(weights)), // defect: the second scale is dropped",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-moe-combine-ignores-the-routing-weights",
+        symptom: "the experts' combine summed the experts' outputs without weighting them by the routing weights, so every MLP output was the plain sum of its experts",
+        revert: &[Mutation {
+            path: MLX,
+            find: "mlx_rs::ops::expand_dims(&weights, -1)?,",
+            replace: "mlx_rs::ops::expand_dims(&mlx_rs::ops::ones_like(&weights)?, -1)?, // defect: the weights are not used",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-moe-expert-scale-is-dropped",
+        symptom: "the first projection's output scale was not applied to the gate and the up half of an NVFP4 expert, so every such expert's activation was off by its global scale",
+        revert: &[Mutation {
+            path: MLX,
+            find: "Ok(mlx_rs::ops::multiply(y, scale.as_dtype(y.dtype())?)?)",
+            replace: "Ok(y.clone()) // defect: the scale is not applied",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-moe-scale-table-skips-the-factor",
+        symptom: "the table of NVFP4 global scales was loaded without the division by 6 x 448 that the per-call scale used to apply, so every expert's output was 2688 times too large",
+        revert: &[Mutation {
+            path: MLX,
+            find: "let scaled = mlx_rs::ops::multiply(a.as_dtype(Dtype::Float32)?, scalar(factor))?;",
+            replace: "let scaled = a.as_dtype(Dtype::Float32)?; // defect: not scaled",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-moe-combine-is-never-compiled",
+        symptom: "the experts' combine ran the plain ops although the compiled forms were on, so four launches a layer stayed in the decode step",
+        revert: &[Mutation {
+            path: MLX,
+            find: "fused::moe_combine",
+            replace: "regions::moe_combine /* defect: the compiled form is never chosen */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_compiled_regions_give_the_logits_the_plain_ops_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-moe-expert-scale-is-never-compiled",
+        symptom: "the first projection's output scale ran as two launches although the compiled forms were on",
+        revert: &[Mutation {
+            path: MLX,
+            find: "fused::scaled",
+            replace: "scaled /* defect: the compiled form is never chosen */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_compiled_regions_give_the_logits_the_plain_ops_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "inkling2-mix-projects-the-first-row-for-every-row",
         symptom: "the loop controllers' row-by-row projection took row 0 for every row of a block, so the second and later tokens of a verify pass were mixed with the first token's gates and a drafted block was checked against wrong logits",
         revert: &[Mutation {
@@ -3604,6 +3682,8 @@ fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
         | (_, "inkling2-fused-output-subtracts-the-mlp")
         | (_, "inkling2-attn-gate-skips-the-sigmoid")
         | (_, "inkling2-attn-gate-does-not-lay-the-heads-side-by-side")
+        | (_, "inkling2-moe-combine-forgets-the-second-scale")
+        | (_, "inkling2-moe-combine-ignores-the-routing-weights")
         | (_, "inkling2-fused-residual-doubles-the-boundary")
         | (_, "inkling2-fused-projection-convolves-v-with-the-k-state") => "inkling2/regions.rs",
         (_, "inkling2-fused-mix-doubles-the-softmax-scale") => "inkling2/fused.rs",
@@ -3652,7 +3732,10 @@ fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
         | (_, "inkling2-mix-kernel-runs-while-off")
         | (_, "inkling2-route-kernel-is-never-launched")
         | (_, "inkling2-route-kernel-runs-while-off")
-        | (_, "inkling2-route-kernel-takes-prefill-sized-passes") => "inkling2/model.rs",
+        | (_, "inkling2-route-kernel-takes-prefill-sized-passes")
+        | (_, "inkling2-moe-scale-table-skips-the-factor")
+        | (_, "inkling2-moe-combine-is-never-compiled")
+        | (_, "inkling2-moe-expert-scale-is-never-compiled") => "inkling2/model.rs",
         (_, "inkling2-route-kernel-scores-negative-logits-as-positive")
         | (_, "inkling2-route-kernel-ignores-the-bias")
         | (_, "inkling2-route-kernel-picks-the-worst-experts")
@@ -3661,7 +3744,8 @@ fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
         | (_, "inkling2-route-kernel-ranks-a-nan-key-first") => "inkling2/route_kernel.rs",
         (_, "inkling2-fused-swiglu-skips-the-cap")
         | (_, "inkling2-mix-projects-the-first-row-for-every-row")
-        | (_, "inkling2-mask-geometry-keyed-on-the-shape-alone") => "inkling2/ops.rs",
+        | (_, "inkling2-mask-geometry-keyed-on-the-shape-alone")
+        | (_, "inkling2-moe-expert-scale-is-dropped") => "inkling2/ops.rs",
         (_, "inkling2-draft-head-skips-its-first-position")
         | (_, "inkling2-draft-head-reads-the-anchors-row") => "inkling2/draft.rs",
         _ => unreachable!("no file mapped for {}", defect.name),

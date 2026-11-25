@@ -890,6 +890,118 @@ fn the_project_kernel_gives_the_logits_the_compiled_region_gives() {
     }
 }
 
+/// Values in `[-gain, gain)` with a zero every thirteenth element, as `dtype`.
+fn spread(seed: u64, shape: &[i32], gain: f32, dtype: mlx_rs::Dtype) -> Array {
+    let n: i32 = shape.iter().product();
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let v: Vec<f32> = (0..n)
+        .map(|i| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let x = ((state >> 40) as f32 / (1u64 << 23) as f32) - 1.0;
+            if i % 13 == 0 { 0.0 } else { x * gain }
+        })
+        .collect();
+    Array::from_slice(&v, shape).as_dtype(dtype).unwrap()
+}
+
+fn bit_pattern(a: &Array) -> Vec<u32> {
+    host_f32(a).into_iter().map(f32::to_bits).collect()
+}
+
+/// The experts' output scale as one region is the product it replaced: the scale cast to the
+/// projection's dtype, times the projection, rounded as a product of two arrays of that dtype is
+/// (the same bits, in the plain form and the compiled one).
+#[test]
+fn the_expert_scale_region_is_the_cast_product() {
+    use mlx_rs::Dtype;
+    for dtype in [Dtype::Bfloat16, Dtype::Float32] {
+        for (n, k, width) in [(1, 8, 2304), (5, 8, 48), (16, 4, 14)] {
+            let y = spread(1, &[n, k, 1, width], 40.0, dtype);
+            let scale = spread(2, &[n, k], 3.0, Dtype::Float32);
+            let scale4 = mlx_rs::ops::reshape(&scale, &[n, k, 1, 1]).unwrap();
+            let want = mlx_rs::ops::multiply(&y, scale4.as_dtype(dtype).unwrap()).unwrap();
+            let plain = super::ops::scaled(&y, &scale4).unwrap();
+            let compiled = super::fused::scaled(&y, &scale4).unwrap();
+            let label = format!("{dtype:?} {n}x{k}x{width}");
+            assert_eq!(bit_pattern(&want), bit_pattern(&plain), "{label}: plain");
+            assert_eq!(
+                bit_pattern(&want),
+                bit_pattern(&compiled),
+                "{label}: compiled"
+            );
+        }
+    }
+}
+
+/// The combine region is the composed sequence it replaced: the routing weights times the second
+/// scale, the experts' outputs in float32 times them, the sum over the experts, the cast.
+#[test]
+fn the_combine_region_is_the_composed_sum() {
+    use mlx_rs::Dtype;
+    for dtype in [Dtype::Bfloat16, Dtype::Float32] {
+        for (n, k, h) in [(1, 8, 2304), (5, 8, 64), (16, 4, 100)] {
+            let z = spread(3, &[n, k, h], 6.0, dtype);
+            let weights = spread(4, &[n, k], 1.0, Dtype::Float32);
+            let s2 = spread(5, &[n, k], 2.0, Dtype::Float32);
+            for scaled in [true, false] {
+                let w = if scaled {
+                    mlx_rs::ops::multiply(&weights, &s2).unwrap()
+                } else {
+                    weights.clone()
+                };
+                let weighted = mlx_rs::ops::multiply(
+                    z.as_dtype(Dtype::Float32).unwrap(),
+                    mlx_rs::ops::expand_dims(&w, -1).unwrap(),
+                )
+                .unwrap();
+                let want = mlx_rs::ops::sum_axis(&weighted, -2, false)
+                    .unwrap()
+                    .as_dtype(dtype)
+                    .unwrap();
+                let mut args: Vec<&Array> = vec![&z, &weights];
+                if scaled {
+                    args.push(&s2);
+                }
+                let [plain] = super::regions::moe_combine(dtype, &args).unwrap();
+                let [compiled] = super::fused::moe_combine(dtype, &args).unwrap();
+                let label = format!("{dtype:?} {n}x{k}x{h} scaled {scaled}");
+                assert_eq!(bit_pattern(&want), bit_pattern(&plain), "{label}: plain");
+                assert_eq!(
+                    bit_pattern(&want),
+                    bit_pattern(&compiled),
+                    "{label}: compiled"
+                );
+            }
+        }
+    }
+}
+
+/// Scaling the table of per-expert scales once and gathering from it gives the bits that gathering
+/// first and scaling after gave.
+#[test]
+fn a_prescaled_scale_table_gathers_the_same_scales() {
+    use mlx_rs::Dtype;
+    let table = spread(6, &[128], 400.0, Dtype::Float32);
+    let factor = (1.0f64 / 2688.0) as f32;
+    let idx = Array::from_slice(&[3u32, 127, 0, 64, 64, 9, 1, 100], &[1, 8]);
+    let old = mlx_rs::ops::multiply(
+        mlx_rs::ops::indexing::take_axis(&table, &idx, 0).unwrap(),
+        Array::from_f32(factor),
+    )
+    .unwrap();
+    let new = mlx_rs::ops::indexing::take_axis(
+        mlx_rs::ops::multiply(&table, Array::from_f32(factor)).unwrap(),
+        &idx,
+        0,
+    )
+    .unwrap();
+    assert_eq!(bit_pattern(&old), bit_pattern(&new));
+}
+
 /// A block added after a stack was built is in the next stack: the stack is kept between mixes, and
 /// a stale one would drop the block a boundary layer just added from every later mix.
 #[test]
@@ -915,8 +1027,9 @@ fn a_block_added_after_a_stack_is_in_the_next_one() {
 }
 
 /// The regions `fused.rs` compiles, under the names it counts them by.
-const REGIONS: [&str; 8] = [
+const REGIONS: [&str; 10] = [
     "swiglu",
+    "expert scale",
     "local projection",
     "global projection",
     "conv residual",
@@ -924,6 +1037,7 @@ const REGIONS: [&str; 8] = [
     "mix messages",
     "attention-residual mix",
     "attention gate",
+    "moe combine",
 ];
 
 /// Runs `f` with the kernels (the mix, the router, the convolution and the local projection) off. The
@@ -1099,68 +1213,4 @@ fn a_blocks_mask_geometry_is_shared_only_by_layers_that_would_build_the_same() {
     assert_eq!(interleaved[2], alone.0, "sliding after global");
     assert_eq!(interleaved[3], alone.1, "global, again");
     assert_ne!(alone.0, alone.1, "the two kinds are told apart by the data");
-}
-
-#[test]
-#[ignore = "temporary probe"]
-fn probe_projection_region_dispatches() {
-    use mlx_rs::Dtype;
-    let (nh, nkv, hd, dr, ext) = (24i32, 8i32, 128i32, 16i32, 1024i32);
-    let cfg = super::regions::ProjCfg {
-        heads: nh,
-        kv_heads: nkv,
-        head_dim: hd,
-        d_rel: dr,
-        qk_clip: 22.627417,
-        rel_clip: 8.0,
-        conv_scale: 0.4472136,
-    };
-    let (dq, dkv, drr) = (nh * hd, nkv * hd, nh * dr);
-    let total = dq + 2 * dkv + drr + dq + nh;
-    let mk = |shape: &[i32], dt: Dtype| {
-        let n: i32 = shape.iter().product();
-        let v: Vec<f32> = (0..n).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
-        Array::from_slice(&v, shape).as_dtype(dt).unwrap()
-    };
-    for (rows, dt) in [(1, Dtype::Bfloat16), (1, Dtype::Float32)] {
-        let big = mk(&[1, rows, total], dt);
-        use mlx_rs::ops::indexing::TryIndexOp;
-        let (c0, c1, c2, c3) = (dq, dq + dkv, dq + 2 * dkv, dq + 2 * dkv + drr);
-        let q = big.try_index((.., .., ..c0)).unwrap();
-        let k = big.try_index((.., .., c0..c1)).unwrap();
-        let v = big.try_index((.., .., c1..c2)).unwrap();
-        let r = big.try_index((.., .., c2..c3)).unwrap();
-        let ks = mk(&[1, 3, dkv], Dtype::Float32);
-        let vs = mk(&[1, 3, dkv], Dtype::Float32);
-        let kc = mk(&[dkv, 4], dt);
-        let vc = mk(&[dkv, 4], dt);
-        let qs = mk(&[nh, hd], dt);
-        let rs = mk(&[nh, dr], dt);
-        let rp = mk(&[dr, ext], dt);
-        let args: Vec<&Array> = vec![&q, &k, &v, &r, &ks, &vs, &kc, &vc, &qs, &rs, &rp];
-        type Run = fn(&super::regions::ProjCfg, &[&Array]) -> anyhow::Result<[Array; 6]>;
-        let runs: [(&str, Run); 2] = [
-            ("compiled", super::fused::project_local),
-            ("plain", super::regions::project_local),
-        ];
-        for (name, f) in runs {
-            let warm = f(&cfg, &args).unwrap();
-            for a in &warm {
-                a.eval().unwrap();
-            }
-            let (_, d0) = mlx_rs::metal::cmd_buffer_stats().unwrap_or_default();
-            let n = 10;
-            for _ in 0..n {
-                let out = f(&cfg, &args).unwrap();
-                for a in &out {
-                    a.eval().unwrap();
-                }
-            }
-            let (_, d1) = mlx_rs::metal::cmd_buffer_stats().unwrap_or_default();
-            eprintln!(
-                "PROBE {name} {dt:?} rows {rows}: {:.1} dispatches a call",
-                (d1 - d0) as f64 / n as f64
-            );
-        }
-    }
 }

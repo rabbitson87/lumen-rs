@@ -19,7 +19,7 @@ use super::fused;
 use super::mix_kernel;
 use super::ops::{
     attn_res_mix, banded_sink_attention, dynamic_conv_scale, mix_messages, next_conv_state, owned,
-    route_topk, scalar, softcap, softcapped_swiglu, static_conv_scale, unit_rms,
+    route_topk, scalar, scaled, softcap, softcapped_swiglu, static_conv_scale, unit_rms,
 };
 use super::profile;
 use super::project_kernel;
@@ -94,6 +94,20 @@ impl Bag {
         let wide = a.as_dtype(Dtype::Float32)?;
         self.used.push(wide.clone());
         Ok(wide)
+    }
+
+    /// `name` widened to float32 and multiplied by `factor` (once, here: the product is the same
+    /// float32 value whether it is taken now or after a gather). Evaluated on the loading thread.
+    fn get_f32_scaled(&mut self, name: &str, shape: &[i32], factor: f32) -> Result<Array> {
+        let a = self.weights.require(name)?;
+        ensure!(
+            a.shape() == shape,
+            "{name}: shape {:?}, expected {shape:?}",
+            a.shape()
+        );
+        let scaled = mlx_rs::ops::multiply(a.as_dtype(Dtype::Float32)?, scalar(factor))?;
+        self.used.push(scaled.clone());
+        Ok(scaled)
     }
 
     fn materialize(&self) -> Result<()> {
@@ -230,7 +244,11 @@ impl ExpertProj {
                 );
                 (
                     None,
-                    Some(bag.get_f32(&format!("{module}.global_scale"), &[experts])?),
+                    Some(bag.get_f32_scaled(
+                        &format!("{module}.global_scale"),
+                        &[experts],
+                        (1.0f64 / f64::from(NVFP4_DENOMINATOR)) as f32,
+                    )?),
                 )
             }
         };
@@ -245,16 +263,13 @@ impl ExpertProj {
         })
     }
 
-    /// `global_scale[idx] / (6 * 448)`, shaped like `idx`; `None` off NVFP4.
+    /// `global_scale[idx] / (6 * 448)`, shaped like `idx`; `None` off NVFP4. The table holds
+    /// `global_scale / (6 * 448)` already (`Bag::get_f32_scaled`).
     fn post_scale(&self, idx: &Array) -> Result<Option<Array>> {
-        let Some(global) = &self.global_scale else {
+        let Some(table) = &self.global_scale else {
             return Ok(None);
         };
-        let picked = take_axis(global, idx, 0)?;
-        Ok(Some(mlx_rs::ops::multiply(
-            &picked,
-            scalar((1.0f64 / f64::from(NVFP4_DENOMINATOR)) as f32),
-        )?))
+        Ok(Some(take_axis(table, idx, 0)?))
     }
 
     fn apply(&self, x: &Array, idx: &Array, sorted: bool) -> Result<Array> {
@@ -770,10 +785,13 @@ impl Moe {
         if let Some(scale) = self.w13.post_scale(&idx)? {
             let mut shape = scale.shape().to_vec();
             shape.extend([1, 1]);
-            y = mlx_rs::ops::multiply(
-                &y,
-                mlx_rs::ops::reshape(&scale, &shape)?.as_dtype(y.dtype())?,
-            )?;
+            let scale = mlx_rs::ops::reshape(&scale, &shape)?;
+            let apply = if fused::enabled() {
+                fused::scaled
+            } else {
+                scaled
+            };
+            y = apply(&y, &scale)?;
         }
         profile::mark("moe w13 (gate+up experts)", &[&y])?;
         // y[..., 0::2] is the gate, y[..., 1::2] the up projection.
@@ -811,15 +829,17 @@ impl Moe {
         }
         profile::mark("moe w2 (down experts)", &[&z])?;
         let z = mlx_rs::ops::squeeze_axes(&z, &[-2])?; // [N, K, H]
-        let weights = match self.w2.post_scale(inds)? {
-            Some(s2) => mlx_rs::ops::multiply(weights, &s2)?,
-            None => weights.clone(),
+        let s2 = self.w2.post_scale(inds)?;
+        let mut args: Vec<&Array> = vec![&z, weights];
+        args.extend(s2.as_ref());
+        // A decode-sized pass takes the compiled region (it compiles per shape), as the others do.
+        let combine = if fused::serves(inds.shape()[0] as usize) {
+            fused::moe_combine
+        } else {
+            regions::moe_combine
         };
-        let weighted = mlx_rs::ops::multiply(
-            z.as_dtype(Dtype::Float32)?,
-            mlx_rs::ops::expand_dims(&weights, -1)?,
-        )?;
-        Ok(mlx_rs::ops::sum_axis(&weighted, -2, false)?.as_dtype(x.dtype())?)
+        let [combined] = combine(x.dtype(), &args)?;
+        Ok(combined)
     }
 }
 

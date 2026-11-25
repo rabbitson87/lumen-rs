@@ -137,6 +137,23 @@ pub(super) fn project_global(cfg: &ProjCfg, args: &[&Array]) -> Result<[Array; 6
     Ok([q, k, v, rel, k_window, v_window])
 }
 
+/// The experts' outputs combined: each expert's output in float32 times its routing weight (times
+/// the second projection's output scale where it has one), summed over the experts, in `dtype`.
+/// Arrays: `[z, weights, s2?]`, `z` `[N, K, H]`, `weights` and `s2` `[N, K]`. Returns `[combined]`,
+/// `[N, H]`.
+pub(super) fn moe_combine(dtype: Dtype, args: &[&Array]) -> Result<[Array; 1]> {
+    let (z, weights) = match args {
+        [z, weights] => (z, Array::clone(weights)),
+        [z, weights, s2] => (z, mlx_rs::ops::multiply(weights, s2)?),
+        _ => return Err(wrong_count("moe combine", args.len())),
+    };
+    let weighted = mlx_rs::ops::multiply(
+        z.as_dtype(Dtype::Float32)?,
+        mlx_rs::ops::expand_dims(&weights, -1)?,
+    )?;
+    Ok([mlx_rs::ops::sum_axis(&weighted, -2, false)?.as_dtype(dtype)?])
+}
+
 /// The attention output gated, before the output projection: the heads laid side by side, times the
 /// sigmoid of the gate, in the gate's dtype. Arrays: `[out, gate]`, `out` `[B, H, L, D]` and `gate`
 /// `[B, L, H * D]`. Returns `[gated]`, `[B, L, H * D]`.

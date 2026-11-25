@@ -98,6 +98,12 @@ pub(super) fn softcapped_swiglu(gate: &Array, up: &Array, gcap: f32, ucap: f32) 
     Ok(act.as_dtype(dtype)?)
 }
 
+/// An expert projection times the expert's output scale: the scale cast to the projection's dtype,
+/// the product rounded as a product of two arrays of that dtype is.
+pub(super) fn scaled(y: &Array, scale: &Array) -> Result<Array> {
+    Ok(mlx_rs::ops::multiply(y, scale.as_dtype(y.dtype())?)?)
+}
+
 /// A copy of `a` that owns its storage: a slice would keep the whole chunk-sized buffer it was cut
 /// from alive for as long as the state it becomes (`x * 1`, exact for every float).
 pub(super) fn owned(a: &Array) -> Result<Array> {
