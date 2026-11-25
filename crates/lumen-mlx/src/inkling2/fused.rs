@@ -257,6 +257,20 @@ pub(super) fn conv_next(conv_scale: f32, dtype: Dtype, args: &[&Array]) -> Resul
     )
 }
 
+// ---- the attention gate --------------------------------------------------------------------------
+
+fn trace_attn_gate(a: &[Array], _key: &[u64]) -> std::result::Result<Vec<Array>, Exception> {
+    traced(|| regions::attn_gate(&refs(a)))
+}
+
+static ATTN_GATE: LazyLock<KeyedCompiled> =
+    LazyLock::new(|| KeyedCompiled::new(trace_attn_gate, false));
+
+/// [`regions::attn_gate`], compiled.
+pub(super) fn attn_gate(args: &[&Array]) -> Result<[Array; 1]> {
+    run("attention gate", &ATTN_GATE, args, &[])
+}
+
 // ---- the mixes -----------------------------------------------------------------------------------
 
 fn trace_mix_messages(a: &[Array], key: &[u64]) -> std::result::Result<Vec<Array>, Exception> {

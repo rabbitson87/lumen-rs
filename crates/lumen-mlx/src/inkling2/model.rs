@@ -385,8 +385,7 @@ struct Attention {
     q_scale: Array,
     r_scale: Array,
     rel_proj: Array,
-    /// `heads * head_dim`, `kv_heads * head_dim`, `heads * d_rel`.
-    dq: i32,
+    /// `kv_heads * head_dim` and the relative query's width.
     dkv: i32,
     d_rel: i32,
     /// Where the fused projection splits.
@@ -473,7 +472,6 @@ impl Attention {
             q_scale: bag.get_shaped(&format!("{pre}.q_scale"), &[nh, hd])?,
             r_scale: bag.get_shaped(&format!("{pre}.r_scale"), &[nh, d_rel])?,
             rel_proj: bag.get_shaped(&format!("{pre}.rel_proj"), &[d_rel, rel_extent])?,
-            dq,
             dkv,
             d_rel,
             cuts,
@@ -678,17 +676,15 @@ impl Attention {
         banded_sink_attention(&p.q, &k, &v, &p.rel, &p.sink, self.scale, self.dims.window)
     }
 
-    fn output(&self, out: &Array, gate: &Array) -> Result<Array> {
-        let (b, length) = (out.shape()[0], out.shape()[2]);
-        let merged = mlx_rs::ops::reshape(
-            mlx_rs::ops::transpose_axes(out, &[0, 2, 1, 3])?,
-            &[b, length, self.dq],
-        )?;
-        let gated = mlx_rs::ops::multiply(
-            merged.as_dtype(Dtype::Float32)?,
-            mlx_rs::ops::sigmoid(gate.as_dtype(Dtype::Float32)?)?,
-        )?
-        .as_dtype(gate.dtype())?;
+    /// The output projection of the attention output `out`, gated by `gate`: the gate is one
+    /// compiled region when `fuse` (`fused.rs`).
+    fn output(&self, out: &Array, gate: &Array, fuse: bool) -> Result<Array> {
+        let run = if fuse {
+            fused::attn_gate
+        } else {
+            regions::attn_gate
+        };
+        let [gated] = run(&[out, gate])?;
         self.o_proj.apply(&gated)
     }
 }
@@ -1089,7 +1085,7 @@ impl Layer {
         }
 
         // -- the residual and the MLP --
-        let a = self.attn.output(&out, &p.gate)?;
+        let a = self.attn.output(&out, &p.gate, fuse)?;
         profile::mark("attn gate + o_proj", &[&a])?;
         let (residual, attn_window) = self.conv_residual(
             fuse,

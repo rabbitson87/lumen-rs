@@ -2654,6 +2654,45 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "inkling2-attn-gate-skips-the-sigmoid",
+        symptom: "the attention gate multiplied the attention output by the raw gate and not by its sigmoid, so every layer's output was scaled by an unbounded, signed factor",
+        revert: &[Mutation {
+            path: MLX,
+            find: "mlx_rs::ops::sigmoid(gate.as_dtype(Dtype::Float32)?)?,",
+            replace: "gate.as_dtype(Dtype::Float32)?, // defect: no sigmoid",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-attn-gate-does-not-lay-the-heads-side-by-side",
+        symptom: "the attention gate reshaped the heads without moving them next to each other, so with more than one token the heads of different tokens were mixed (a single token hides it)",
+        revert: &[Mutation {
+            path: MLX,
+            find: "mlx_rs::ops::transpose_axes(out, &[0, 2, 1, 3])?,",
+            replace: "mlx_rs::ops::transpose_axes(out, &[0, 1, 2, 3])?, // defect: no transpose",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-attn-gate-is-never-compiled",
+        symptom: "a layer's attention gate ran the plain ops although the compiled forms were on, so five launches a layer stayed in the decode step",
+        revert: &[Mutation {
+            path: MLX,
+            find: "fused::attn_gate",
+            replace: "regions::attn_gate /* defect: the compiled form is never chosen */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_compiled_regions_give_the_logits_the_plain_ops_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "inkling2-mix-projects-the-first-row-for-every-row",
         symptom: "the loop controllers' row-by-row projection took row 0 for every row of a block, so the second and later tokens of a verify pass were mixed with the first token's gates and a drafted block was checked against wrong logits",
         revert: &[Mutation {
@@ -3563,6 +3602,8 @@ fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
         | (_, "inkling2-fused-projection-ignores-the-position-scaling")
         | (_, "inkling2-fused-residual-forgets-the-stream")
         | (_, "inkling2-fused-output-subtracts-the-mlp")
+        | (_, "inkling2-attn-gate-skips-the-sigmoid")
+        | (_, "inkling2-attn-gate-does-not-lay-the-heads-side-by-side")
         | (_, "inkling2-fused-residual-doubles-the-boundary")
         | (_, "inkling2-fused-projection-convolves-v-with-the-k-state") => "inkling2/regions.rs",
         (_, "inkling2-fused-mix-doubles-the-softmax-scale") => "inkling2/fused.rs",
@@ -3596,7 +3637,8 @@ fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
         | (_, "inkling2-project-kernel-drops-the-current-key-from-the-window")
         | (_, "inkling2-project-kernel-drops-the-value-state-from-the-window")
         | (_, "inkling2-project-kernel-runs-while-off") => "inkling2/project_kernel.rs",
-        (_, "inkling2-project-kernel-is-never-launched")
+        (_, "inkling2-attn-gate-is-never-compiled")
+        | (_, "inkling2-project-kernel-is-never-launched")
         | (_, "inkling2-project-kernel-takes-prefill-sized-passes")
         | (_, "inkling2-project-kernel-cuts-k-and-v-from-the-q-projection")
         | (_, "inkling2-conv-kernel-residual-is-never-launched")

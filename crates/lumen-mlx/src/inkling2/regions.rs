@@ -137,6 +137,31 @@ pub(super) fn project_global(cfg: &ProjCfg, args: &[&Array]) -> Result<[Array; 6
     Ok([q, k, v, rel, k_window, v_window])
 }
 
+/// The attention output gated, before the output projection: the heads laid side by side, times the
+/// sigmoid of the gate, in the gate's dtype. Arrays: `[out, gate]`, `out` `[B, H, L, D]` and `gate`
+/// `[B, L, H * D]`. Returns `[gated]`, `[B, L, H * D]`.
+pub(super) fn attn_gate(args: &[&Array]) -> Result<[Array; 1]> {
+    let [out, gate] = args else {
+        return Err(wrong_count("attention gate", args.len()));
+    };
+    let &[b, heads, length, head_dim] = out.shape() else {
+        bail!(
+            "the attention output is [B, H, L, D], got {:?}",
+            out.shape()
+        );
+    };
+    let merged = mlx_rs::ops::reshape(
+        mlx_rs::ops::transpose_axes(out, &[0, 2, 1, 3])?,
+        &[b, length, heads * head_dim],
+    )?;
+    let gated = mlx_rs::ops::multiply(
+        merged.as_dtype(Dtype::Float32)?,
+        mlx_rs::ops::sigmoid(gate.as_dtype(Dtype::Float32)?)?,
+    )?
+    .as_dtype(gate.dtype())?;
+    Ok([gated])
+}
+
 /// The convolution of an attention output and the residual it joins, in float32: the stream plus the
 /// output, or the output alone at a block boundary. Arrays: `[x, w, state, h?]`. Returns `[residual,
 /// window]`, the window being the convolution's padded input.

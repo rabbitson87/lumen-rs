@@ -915,7 +915,7 @@ fn a_block_added_after_a_stack_is_in_the_next_one() {
 }
 
 /// The regions `fused.rs` compiles, under the names it counts them by.
-const REGIONS: [&str; 7] = [
+const REGIONS: [&str; 8] = [
     "swiglu",
     "local projection",
     "global projection",
@@ -923,6 +923,7 @@ const REGIONS: [&str; 7] = [
     "conv next",
     "mix messages",
     "attention-residual mix",
+    "attention gate",
 ];
 
 /// Runs `f` with the kernels (the mix, the router, the convolution and the local projection) off. The
