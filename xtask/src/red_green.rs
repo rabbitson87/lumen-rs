@@ -2771,6 +2771,32 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "inkling2-norm-weight-ignores-the-input-dtype",
+        symptom: "a norm was given the narrow weight for a float32 input, so MLX cast the weight again on every call and every norm of a decode step cost a launch more",
+        revert: &[Mutation {
+            path: MLX,
+            find: "if x.dtype() == Dtype::Float32 {",
+            replace: "if false { // defect: the widened weight is never used",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_float32_input_is_normed_with_the_widened_weight",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-norm-weight-widens-a-bfloat16-input",
+        symptom: "a norm of a bfloat16 input was given the float32 weight, so its result came out float32 and was rounded differently from the bfloat16 norm the reference runs",
+        revert: &[Mutation {
+            path: MLX,
+            find: "if x.dtype() == Dtype::Float32 {",
+            replace: "if true { // defect: the widened weight for every input",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_float32_input_is_normed_with_the_widened_weight",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "inkling2-mix-projects-the-first-row-for-every-row",
         symptom: "the loop controllers' row-by-row projection took row 0 for every row of a block, so the second and later tokens of a verify pass were mixed with the first token's gates and a drafted block was checked against wrong logits",
         revert: &[Mutation {
@@ -3735,7 +3761,9 @@ fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
         | (_, "inkling2-route-kernel-takes-prefill-sized-passes")
         | (_, "inkling2-moe-scale-table-skips-the-factor")
         | (_, "inkling2-moe-combine-is-never-compiled")
-        | (_, "inkling2-moe-expert-scale-is-never-compiled") => "inkling2/model.rs",
+        | (_, "inkling2-moe-expert-scale-is-never-compiled")
+        | (_, "inkling2-norm-weight-ignores-the-input-dtype")
+        | (_, "inkling2-norm-weight-widens-a-bfloat16-input") => "inkling2/model.rs",
         (_, "inkling2-route-kernel-scores-negative-logits-as-positive")
         | (_, "inkling2-route-kernel-ignores-the-bias")
         | (_, "inkling2-route-kernel-picks-the-worst-experts")

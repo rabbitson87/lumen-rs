@@ -1002,6 +1002,38 @@ fn a_prescaled_scale_table_gathers_the_same_scales() {
     assert_eq!(bit_pattern(&old), bit_pattern(&new));
 }
 
+/// A norm weight kept in float32 for a float32 input is the weight `rms_norm` would cast it to: the
+/// same bits, and one launch fewer in a decode step (the cast of the weight, which `rms_norm` makes on
+/// every call when the weight is narrower than the input; the launches are counted by the stage
+/// profile, not here: the counter is the process's and other tests run beside this one). A bfloat16
+/// input keeps the stored weight, as its result has to stay bfloat16.
+#[test]
+fn a_float32_input_is_normed_with_the_widened_weight() {
+    use mlx_rs::Dtype;
+    let weight = super::model::NormWeight::of(spread(1, &[2304], 1.0, Dtype::Bfloat16)).unwrap();
+    let eps = 1e-6;
+    for rows in [1, 5, 16] {
+        let x = spread(2, &[1, rows, 2304], 3.0, Dtype::Float32);
+        let narrow =
+            mlx_rs::fast::rms_norm(&x, spread(1, &[2304], 1.0, Dtype::Bfloat16), eps).unwrap();
+        let wide = mlx_rs::fast::rms_norm(&x, weight.for_input(&x), eps).unwrap();
+        assert_eq!(wide.dtype(), narrow.dtype());
+        assert_eq!(bit_pattern(&narrow), bit_pattern(&wide), "{rows} rows");
+    }
+    let x = spread(2, &[1, 1, 2304], 3.0, Dtype::Float32);
+    assert_eq!(
+        weight.for_input(&x).dtype(),
+        Dtype::Float32,
+        "a float32 input"
+    );
+    let half = x.as_dtype(Dtype::Bfloat16).unwrap();
+    assert_eq!(
+        weight.for_input(&half).dtype(),
+        Dtype::Bfloat16,
+        "a bfloat16 input"
+    );
+}
+
 /// A block added after a stack was built is in the next stack: the stack is kept between mixes, and
 /// a stale one would drop the block a boundary layer just added from every later mix.
 #[test]

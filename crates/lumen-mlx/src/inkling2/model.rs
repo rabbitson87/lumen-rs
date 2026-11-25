@@ -845,9 +845,50 @@ impl Moe {
 
 // ---- layers ----------------------------------------------------------------------------------
 
+/// An RMS norm weight in its checkpoint dtype and in float32. `rms_norm` casts the weight to the dtype
+/// of its result (the wider of the input's and the weight's) with a launch of its own on every call,
+/// so a bfloat16 weight against a float32 input costs one more launch than a float32 weight: the
+/// float32 copy is used for a float32 input, where the cast is exact and what MLX would make anyway.
+/// A bfloat16 input keeps the stored weight (a float32 one would change the dtype of the result).
+pub(super) struct NormWeight {
+    stored: Array,
+    wide: Array,
+}
+
+impl NormWeight {
+    fn load(bag: &mut Bag, name: &str, shape: &[i32]) -> Result<Self> {
+        Ok(Self {
+            stored: bag.get_shaped(name, shape)?,
+            wide: bag.get_f32(name, shape)?,
+        })
+    }
+
+    /// A weight from one array (a test's).
+    #[cfg(test)]
+    pub(super) fn of(stored: Array) -> Result<Self> {
+        let wide = stored.as_dtype(Dtype::Float32)?;
+        Ok(Self { stored, wide })
+    }
+
+    /// The weight `rms_norm` is to be given for the input `x`.
+    pub(super) fn for_input(&self, x: &Array) -> &Array {
+        if x.dtype() == Dtype::Float32 {
+            &self.wide
+        } else {
+            &self.stored
+        }
+    }
+}
+
 enum Norms {
-    Local { attn_norm: Array },
-    Global { q: Array, k: Array, v: Array },
+    Local {
+        attn_norm: NormWeight,
+    },
+    Global {
+        q: NormWeight,
+        k: NormWeight,
+        v: NormWeight,
+    },
 }
 
 struct Layer {
@@ -862,7 +903,7 @@ struct Layer {
     attn: Attention,
     mlp: Moe,
     norms: Norms,
-    mlp_norm: Array,
+    mlp_norm: NormWeight,
     attn_conv: Array,
     mlp_conv: Array,
 }
@@ -898,13 +939,13 @@ impl Layer {
         };
         let norms = if sliding {
             Norms::Local {
-                attn_norm: bag.get_shaped(&format!("{pre}.attn_norm.weight"), &[h])?,
+                attn_norm: NormWeight::load(bag, &format!("{pre}.attn_norm.weight"), &[h])?,
             }
         } else {
             Norms::Global {
-                q: bag.get_shaped(&format!("{pre}.q_input_norm.weight"), &[h])?,
-                k: bag.get_shaped(&format!("{pre}.k_input_norm.weight"), &[h])?,
-                v: bag.get_shaped(&format!("{pre}.v_input_norm.weight"), &[h])?,
+                q: NormWeight::load(bag, &format!("{pre}.q_input_norm.weight"), &[h])?,
+                k: NormWeight::load(bag, &format!("{pre}.k_input_norm.weight"), &[h])?,
+                v: NormWeight::load(bag, &format!("{pre}.v_input_norm.weight"), &[h])?,
             }
         };
         Ok(Self {
@@ -927,7 +968,7 @@ impl Layer {
             attn: Attention::load(bag, quant, args, idx, sliding)?,
             mlp: Moe::load(bag, quant, args, idx)?,
             norms,
-            mlp_norm: bag.get_shaped(&format!("{pre}.mlp_norm.weight"), &[h])?,
+            mlp_norm: NormWeight::load(bag, &format!("{pre}.mlp_norm.weight"), &[h])?,
             attn_conv: bag.get_shaped(&format!("{pre}.attn_conv"), &[h, taps])?,
             mlp_conv: bag.get_shaped(&format!("{pre}.mlp_conv"), &[h, taps])?,
         })
@@ -1023,8 +1064,8 @@ impl Layer {
         if let Some(m) = &messages {
             profile::mark("loop message bank mix", &[m])?;
         }
-        let norm = |x: &Array, w: &Array| -> Result<Array> {
-            Ok(mlx_rs::fast::rms_norm(x, w, args.rms_norm_eps)?.as_dtype(dtype)?)
+        let norm = |x: &Array, w: &NormWeight| -> Result<Array> {
+            Ok(mlx_rs::fast::rms_norm(x, w.for_input(x), args.rms_norm_eps)?.as_dtype(dtype)?)
         };
 
         // -- the inputs of attention --
@@ -1377,7 +1418,7 @@ pub struct Inkling2Model {
     embed_norm: Array,
     layers: Vec<Layer>,
     final_input: AttnResQuery,
-    norm: Array,
+    norm: NormWeight,
     lm_head: QLinear,
     /// `-inf` for the ids past `unpadded_vocab_size`.
     vocab_bias: Option<Array>,
@@ -1425,7 +1466,7 @@ impl Inkling2Model {
             .map(|i| Layer::load(&mut bag, &quant, &args, i).with_context(|| format!("layer {i}")))
             .collect::<Result<Vec<_>>>()?;
         let final_input = AttnResQuery::load(&mut bag, "model.final_input.query", 1, h)?;
-        let norm = bag.get_shaped("model.norm.weight", &[h])?;
+        let norm = NormWeight::load(&mut bag, "model.norm.weight", &[h])?;
         let lm_head = QLinear::load(&mut bag, &quant, "lm_head", vocab, h)?;
         // 0 is "not set", as in the reference.
         let vocab_bias =
@@ -1785,8 +1826,8 @@ impl Inkling2Model {
                 false,
             )?
             .try_index((.., .., 0))?;
-        let out =
-            mlx_rs::fast::rms_norm(&x, &self.norm, self.args.rms_norm_eps)?.as_dtype(h.dtype())?;
+        let out = mlx_rs::fast::rms_norm(&x, self.norm.for_input(&x), self.args.rms_norm_eps)?
+            .as_dtype(h.dtype())?;
         profile::mark("final mix + norm", &[&out])?;
         if let Some(captured) = rec.capture {
             captured.push(out.clone());
