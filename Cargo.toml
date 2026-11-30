@@ -48,7 +48,10 @@ license = "MIT"
 # warns. Declared here rather than allowed, so a genuine typo in a cfg name is
 # still caught.
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(coverage_nightly)'] }
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(coverage)',
+    'cfg(coverage_nightly)',
+] }
 
 # Two clippy lints are allowed workspace-wide, on purpose and with a reason.
 # Everything else is expected to be zero so `cargo xtask gate` can fail on a
@@ -84,7 +87,7 @@ lumen-testkit = { path = "crates/lumen-testkit" }
 turboquant-cache = { path = "crates/turboquant-cache" }
 
 # Numerics
-rand = "0.10.1"
+rand = "0.10.4"
 rand_distr = "0.6.0"
 
 # Metal GPU (objc2 stack)
@@ -93,23 +96,23 @@ objc2-metal-performance-shaders = "0.3.2"
 objc2-metal-performance-shaders-graph = "0.3.2"
 
 # Tokenizer & model loading
-tokenizers = "0.23.1"
-hf-hub = "0.5"
-safetensors = "0.7.0"
+tokenizers = "0.23.2"
+hf-hub = "1.0.0"
+safetensors = "0.8.0"
 
 # Serialization
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 
 # HTTP server
-atomic_http = { version = "0.14.0", features = ["arena", "router"] }
+atomic_http = { version = "0.15.1", features = ["arena", "router"] }
 
 # Async runtime
-tokio = { version = "1.52.3", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 
 # Error handling
-anyhow = "1.0.102"
-thiserror = "2.0.18"
+anyhow = "1.0.105"
+thiserror = "2.0.21"
 
 # ── Local-dev override (uncomment when you want to edit the mlx-rs fork
 #    in place instead of going through the git URL pin). A clean clone of

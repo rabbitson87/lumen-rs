@@ -18,7 +18,7 @@ lumen-mlx = { path = "../lumen-mlx" }
 # actual `DiffusionService` worker is `#[cfg(feature = "mlx-native")]`.
 lumen-diffusion = { path = "../lumen-diffusion", optional = true }
 # base64 for the `/v1/images/generations` b64_json response payload.
-base64 = "0.22"
+base64 = "0.23.1"
 
 atomic_http = { workspace = true }
 tokio = { workspace = true }

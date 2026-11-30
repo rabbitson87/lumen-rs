@@ -19,7 +19,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow};
-use hf_hub::api::sync::ApiBuilder;
 #[cfg(test)]
 use tokenizers::Tokenizer;
 
@@ -31,6 +30,8 @@ mod gemma4_chat;
 /// Gemma 4 `config.json` parsing. Ungated on purpose — see the module docs.
 pub mod gemma4_config;
 mod gemma4_critical_correction;
+#[cfg(feature = "mlx-native")]
+mod gemma4_lm_head;
 mod gemma4_moe;
 mod gemma4_mtp;
 #[cfg(feature = "mlx-native")]
@@ -214,6 +215,7 @@ pub mod gemma4 {
         TOK_CHANNEL_OPEN, TOK_EOS, TOK_PAD, TOK_QUOTE_DELIM, TOK_THINK, TOK_TOOL_RESPONSE_CLOSE,
         TOK_TOOL_RESPONSE_OPEN, TOK_TURN_CLOSE, TOK_TURN_OPEN,
     };
+    pub use crate::gemma4_lm_head::{LM_HEAD_4BIT_FORMAT, LmHead4Bit, LmHead4BitFormat};
     pub use crate::gemma4_moe::imp::{
         Gemma4Breakdown, GenerateConfig, GenerateStats, MtpStepOutput, NativeGemma4Config,
         NativeGemma4Model, NativeGemma4PromptCache, NativeGemma4Weights, quant_params_for,
@@ -633,12 +635,27 @@ fn load_tokenizer_via_hub(model_id: &str) -> Result<TextTokenizer> {
             return TextTokenizer::from_file(&tj).map_err(|e| anyhow!("tokenizer from_file: {e}"));
         }
     }
-    let api = ApiBuilder::new().build().context("hf_hub api init")?;
-    let repo = api.model(model_id.to_string());
-    let path = repo
-        .get("tokenizer.json")
+    let path = hf_download(&hf_model_repo(model_id)?, "tokenizer.json")
         .context("download tokenizer.json")?;
     TextTokenizer::from_file(&path).map_err(|e| anyhow!("tokenizer from_file: {e}"))
+}
+
+/// A Hugging Face Hub model repository, `model_id` as `owner/name`. Blocking: hf-hub runs
+/// its own runtime on a background thread, so this is safe inside the server's tokio runtime.
+pub(crate) fn hf_model_repo(
+    model_id: &str,
+) -> Result<hf_hub::HFRepositorySync<hf_hub::RepoTypeModel>> {
+    let client = hf_hub::HFClientSync::new().context("hf_hub client init")?;
+    let (owner, name) = hf_hub::split_id(model_id);
+    Ok(client.model(owner, name))
+}
+
+/// `file` of `repo`, from the Hugging Face cache (`HF_HUB_CACHE`) or downloaded into it.
+pub(crate) fn hf_download(
+    repo: &hf_hub::HFRepositorySync<hf_hub::RepoTypeModel>,
+    file: &str,
+) -> Result<std::path::PathBuf> {
+    Ok(repo.download_file().filename(file).send()?)
 }
 
 /// The prefix cache's incremental boundary for a rendered `head`: its length in
@@ -709,9 +726,7 @@ fn resolve_tokenizer_json_path(model_id: &str) -> Result<PathBuf> {
             return Ok(tj);
         }
     }
-    let api = ApiBuilder::new().build().context("hf_hub api init")?;
-    let repo = api.model(model_id.to_string());
-    repo.get("tokenizer.json")
+    hf_download(&hf_model_repo(model_id)?, "tokenizer.json")
         .context("download tokenizer.json for grammar factory")
 }
 

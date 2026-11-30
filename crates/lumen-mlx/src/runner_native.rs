@@ -6,7 +6,6 @@ use crate::{LoadInfo, ProbeRows};
 mod imp {
     use super::*;
     use anyhow::Context;
-    use hf_hub::api::sync::ApiBuilder;
     use mlx_rs::Array;
     use serde::Deserialize;
     use std::path::{Path, PathBuf};
@@ -595,12 +594,9 @@ mod imp {
             return Ok(local);
         }
 
-        let api = ApiBuilder::new()
-            .build()
-            .context("native mlx-rs runner: hf_hub api init")?;
-        let repo = api.model(model_id.to_string());
+        let repo = crate::hf_model_repo(model_id).context("native mlx-rs runner")?;
 
-        let info = repo.info().with_context(|| {
+        let info = repo.info().send().with_context(|| {
             format!(
                 "native mlx-rs runner: list HF Hub files for `{model_id}` (pass a local model directory if offline)"
             )
@@ -608,6 +604,7 @@ mod imp {
 
         let safetensors: Vec<String> = info
             .siblings
+            .unwrap_or_default()
             .iter()
             .map(|s| s.rfilename.clone())
             .filter(|name| name.ends_with(".safetensors"))
@@ -618,7 +615,7 @@ mod imp {
             ));
         }
 
-        let config_path = repo.get("config.json").with_context(|| {
+        let config_path = crate::hf_download(&repo, "config.json").with_context(|| {
             format!("native mlx-rs runner: download config.json from `{model_id}`")
         })?;
         let snapshot_dir = config_path
@@ -632,15 +629,15 @@ mod imp {
             .to_path_buf();
 
         for fname in &safetensors {
-            repo.get(fname).with_context(|| {
+            crate::hf_download(&repo, fname).with_context(|| {
                 format!("native mlx-rs runner: download `{fname}` from `{model_id}`")
             })?;
         }
 
         // Optional companions; ignore failures so offline-friendly partial
         // snapshots still work.
-        let _ = repo.get("model.safetensors.index.json");
-        let _ = repo.get("tokenizer.json");
+        let _ = crate::hf_download(&repo, "model.safetensors.index.json");
+        let _ = crate::hf_download(&repo, "tokenizer.json");
 
         Ok(snapshot_dir)
     }
