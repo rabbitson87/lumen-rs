@@ -54,6 +54,46 @@ fails, so a failure does not send you looking for the rationale.
 `--quick` skips the two slow steps (the suite and red-green) for a fast
 sanity pass mid-work; it is not a substitute before pushing.
 
+Two narrower runs for the inner loop, neither a substitute before pushing:
+
+- `--code` runs every step except red-green: the code checks and the suite.
+- `--changed[=REV]` (default `main`) narrows the suite and red-green to what
+  the diff touches. The diff runs from the merge base of REV and `HEAD` to the
+  working tree, and untracked files count.
+  - **Suite:** `cargo xtask test --changed` tests the workspace members whose
+    Rust sources changed, plus every member that depends on them. A vendored
+    crate counts as the member that uses it.
+  - **Other changed files:** a changed file that is not Rust source selects the
+    members whose sources name it, which is how a document a test
+    `include_str!`s, or a workflow a test reads, finds its tests. A root
+    manifest, the lock file, `.cargo/` or the toolchain runs everything.
+  - **Kernel pass:** the macOS-14 kernel pass re-checks only the changed
+    kernel files. A change to `metal_kernel.rs` or to any build input
+    re-checks all of them.
+  - **Red-green:** `cargo xtask red-green --changed` runs the entries whose
+    mutated file or guard file changed, and the entries whose own block in
+    `xtask/src/red_green.rs` is new or edited. A code change anywhere else in
+    the harness, or to any manifest, build script or the lock file, runs every
+    entry.
+  - **Seeing the selection:** `red-green --changed --list` prints the entries
+    a run would check.
+
+  An entry's guard can depend on files the entry does not name, so a
+  `--changed` pass narrows the run; it does not prove the branch.
+
+Red-green proves each guard green once, on the clean tree, before the first
+mutation and again after the last. It proves red once per entry. In between,
+it checks the restore by content: each touched file against its original, and
+the whole tree (`git status` and `git diff`) against its state after the first
+clean pass. An entry costs one build, not three. An entry that cannot be checked
+(its mutation no longer applies, or its guard matches no test) is reported as
+an ERROR and the run goes on. Only a tree that could not be put back, or a
+clean tree that does not build, stops it.
+
+`cargo xtask red-green --checkpoint` runs only the entries that load a real
+checkpoint; they need `LUMEN_GEMMA4_MODEL_DIR`. The gate skips them when it is
+unset, so run them after touching anything they mutate.
+
 Two deliberate omissions, both explained in `xtask/src/gate.rs`:
 
 - **clippy is blocking**, as of the backlog reaching zero. It was report-only

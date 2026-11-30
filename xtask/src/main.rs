@@ -6,6 +6,10 @@
 //! cargo xtask red-green            # verify every regression guard
 //! cargo xtask red-green --list     # names + the symptom each defect caused
 //! cargo xtask red-green lark-opener
+//! cargo xtask red-green --changed  # only the entries the diff from main touches
+//! cargo xtask red-green --checkpoint  # only the entries that load a checkpoint
+//! cargo xtask gate --code          # every gate step except red-green
+//! cargo xtask gate --changed       # suite + red-green narrowed to the diff
 //! cargo xtask fuzz --list          # libFuzzer soak targets + what each probes
 //! cargo xtask fuzz tool_body_parse --minutes 10
 //! cargo xtask flags --list         # env-flag registry (kind, default, docs)
@@ -14,6 +18,7 @@
 //! cargo xtask offload-check --real <model dir>
 //! ```
 
+mod changes;
 mod coverage;
 mod faults;
 mod flags;
@@ -27,7 +32,7 @@ mod tiers;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const USAGE: &str = "usage: cargo xtask <test [--validate] [CARGO ARGS…] | red-green [--list] [NAME…] | fuzz <TARGET…|--all|--list> [--minutes N] | flags [--list|--docs|--check|--one-at-a-time] | coverage [--mcdc] [--html] | gate [--quick] | tiers | faults [--cancel] | offload-check [--real DIR]>";
+const USAGE: &str = "usage: cargo xtask <test [--validate] [--changed[=REV]] [CARGO ARGS…] | red-green [--list] [--changed[=REV]] [--checkpoint] [NAME…] | fuzz <TARGET…|--all|--list> [--minutes N] | flags [--list|--docs|--check|--one-at-a-time] | coverage [--mcdc] [--html] | gate [--quick|--code] [--changed[=REV]] | tiers | faults [--cancel] | offload-check [--real DIR]>";
 
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args().skip(1);

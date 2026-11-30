@@ -4,31 +4,35 @@
 //! A guard written *after* a fix is worth nothing until you show it fails
 //! without the fix — and that is the easy mistake to make when the fix already
 //! works. For each defect this reverts the fix in place, requires the named
-//! guards to go RED, restores the source, and requires them GREEN again. A
-//! guard that passes in both states is reported as VACUOUS and the run fails.
+//! guards to go RED, and puts the source back. A guard that passes with the
+//! defect reintroduced is reported as VACUOUS and the run fails.
+//!
+//! Green is proved once per guard, on the clean tree, before the first
+//! mutation and again after the last; red is proved per entry. Between them
+//! the restore is checked by content — every touched file against its
+//! original, and the whole tree (`git status`, `git diff`) against how it was
+//! after the first clean pass — so an entry costs one build, not three.
+//!
+//! `--changed[=REV]` runs only the entries a diff touches, `--checkpoint` only
+//! the ones that load a real checkpoint.
 //!
 //! Each entry also records the symptom the defect produced in production, so
 //! `--list` doubles as the evidence for "this was already broken".
 
-use crate::repo_root;
-use std::collections::BTreeSet;
+use crate::{changes, repo_root};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-
-const MLX: &str = "crates/lumen-mlx/src";
-const DIF: &str = "crates/lumen-diffusion/src";
-const SRV: &str = "crates/lumen-server/src";
-const CORE: &str = "crates/lumen-core/src";
-/// fastokens, vendored with lumen-rs's fixes (vendor/fastokens/PATCHES.md).
-const FASTOKENS: &str = "vendor/fastokens/src/pre_tokenizers";
-const WORKFLOWS: &str = ".github/workflows";
-const APP: &str = "crates/lumen-app";
-const SRV_CRATE: &str = "crates/lumen-server";
+use std::time::Instant;
 
 /// A single in-place edit. Both sides must be non-empty: the reverse direction
 /// searches for `replace`, and searching for an empty string matches
 /// everywhere. Express a deletion as a sentinel comment instead.
 struct Mutation {
+    /// The file the edit applies to, relative to the repository root. Each
+    /// entry names its own files, so `--changed` can tell from a diff which
+    /// entries a change touches. (fastokens is vendored with lumen-rs's fixes:
+    /// vendor/fastokens/PATCHES.md.)
     path: &'static str,
     find: &'static str,
     replace: &'static str,
@@ -196,7 +200,7 @@ static DEFECTS: &[Defect] = &[
                   off overlap scheduling and slowed streaming. The comment two \
                   lines above it said `=1` restores the synchronous path",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
             find: r#"        !no_overlap::get()"#,
             replace: r#"        std::env::var("LUMEN_MLX_NO_OVERLAP").is_err()"#,
         }],
@@ -216,7 +220,7 @@ static DEFECTS: &[Defect] = &[
                   inert on the imatrix-AWQ family, where `grammar_factory()` \
                   returns None and three calls came back regardless",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/grammar.rs",
             find: r#"        self.stops_after_first_call() && token == TOK_TOOL_CALL_CLOSE"#,
             replace: r#"        let _ = token;
         false // defect: the cap never fires"#,
@@ -240,7 +244,7 @@ static DEFECTS: &[Defect] = &[
                   it — the one prompt measured during the 3.8 port came out 0.018 \
                   the other way and was recorded as no signal",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/qwen3_5_mtp.rs",
             find: r#"    mean_of_means < MTP_NORM_RUNG_THRESHOLD"#,
             replace: r#"    let _ = mean_of_means;
     true // defect: fold every checkpoint, including the pre-folded ones"#,
@@ -266,7 +270,7 @@ static DEFECTS: &[Defect] = &[
                   could be refused for tokens it never had. Found by driving a \
                   real session, not by any gate",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/lib.rs",
             find: r#"            Self::Qwen35Family(m) if m.wants_reasoning_effort => ov.reasoning_effort,"#,
             replace: r#"            Self::Qwen35Family(_) => ov.reasoning_effort, // defect: ungated"#,
         }],
@@ -292,7 +296,7 @@ static DEFECTS: &[Defect] = &[
                   6324-token system prompt the fix takes turn 2 from a 48 s \
                   cold prefill to 0.44 s",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/lib.rs",
             find: r#"    template.contains("preserve_thinking is undefined")"#,
             replace: r#"    { let _ = template; false } // defect: replay drops the think block"#,
         }],
@@ -319,12 +323,12 @@ static DEFECTS: &[Defect] = &[
                   representation the renderers read",
         revert: &[
             Mutation {
-                path: SRV,
+                path: "crates/lumen-server/src/types.rs",
                 find: r#"    if !role.eq_ignore_ascii_case("assistant") {"#,
                 replace: "    if true {\n        // defect: the trace never reaches the prompt",
             },
             Mutation {
-                path: MLX,
+                path: "crates/lumen-mlx/src/lib.rs",
                 find: "                crate::chat_io::split_reasoning_envelope(content)\n",
                 replace: "                (\"\", content.as_str()) // defect: trace dropped\n",
             },
@@ -351,7 +355,7 @@ static DEFECTS: &[Defect] = &[
                   choice about receiving it), while an unrecognized type still \
                   fails",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/types.rs",
             find: "    Thinking {\n        #[serde(default)]\n        thinking: String,",
             replace: "    #[serde(rename = \"thinking_defect_replay\")]\n    Thinking {\n        \
                       #[serde(default)]\n        thinking: String,",
@@ -378,7 +382,7 @@ static DEFECTS: &[Defect] = &[
                   the close tag shows up the trace has already gone out as \
                   content deltas",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/qwen3_5_tools.rs",
             find: "        Self {\n            state: State::Thinking,\n            \
                    in_think: true,\n            ..Self::new()\n        }",
             replace: "        Self::new() // defect: the prompt's open block is invisible",
@@ -406,14 +410,14 @@ static DEFECTS: &[Defect] = &[
                   running server, after the whole suite was green",
         revert: &[
             Mutation {
-                path: MLX,
+                path: "crates/lumen-mlx/src/qwen3_5_tools.rs",
                 find: "    let Some(idx) = text.find(\"</think>\") else {\n        \
                        return (text, \"\");",
                 replace: "    let Some(idx) = text.find(\"\\u{0}never\") else {\n        \
                           return (\"\", text);",
             },
             Mutation {
-                path: MLX,
+                path: "crates/lumen-mlx/src/qwen3_5_tools.rs",
                 find: "            phase: if thinking_open {\n                Phase::Trace",
                 replace: "            phase: if false {\n                Phase::Trace",
             },
@@ -446,7 +450,7 @@ static DEFECTS: &[Defect] = &[
                   alone, and the depth is carried across deltas because such a \
                   pair almost always spans decode steps",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/qwen3_5_tools.rs",
             find: "                out.push_str(&rest[..c]);\n                if *depth > 0 {",
             replace: "                out.push_str(&rest[..c]);\n                \
                       if true { // defect: the stray tag survives",
@@ -473,7 +477,7 @@ static DEFECTS: &[Defect] = &[
                   both APIs. Folded into one shared helper so a fourth route \
                   cannot quietly reintroduce the lossy form",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/types.rs",
             find: "    format!(\"inference error: {e:#}\")",
             replace: "    format!(\"inference error: {e}\") // defect: cause dropped",
         }],
@@ -501,7 +505,7 @@ static DEFECTS: &[Defect] = &[
                   on the same conversation. Measured on Qwen3.8-27B with no \
                   `session_id` anywhere: turn 1 4.55 s, then 0.41 s and 0.40 s",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/session.rs",
             find: "        .filter_map(|(k, s)| s.reusable_len(prompt_ids).map(|n| (k, n)))",
             replace: "        .filter_map(|(k, s)| { let _ = (k, s, prompt_ids); None::<(&String, usize)> })",
         }],
@@ -527,7 +531,7 @@ static DEFECTS: &[Defect] = &[
                   is the client's alone, so a caller that never opted in sees \
                   exactly the `content[]` it saw before",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/engine.rs",
             find: "    if emit_thinking && !reasoning.is_empty() {",
             replace: "    if false && !reasoning.is_empty() { // defect: the trace is dropped",
         }],
@@ -550,7 +554,7 @@ static DEFECTS: &[Defect] = &[
                   lifecycle frames and can be read back by a test, which the \
                   loop writing straight to a socket could not be",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/routes/messages.rs",
             find: "        self.next_index = idx.saturating_add(1);",
             replace: "        self.next_index = 0; // defect: every block claims index 0",
         }],
@@ -577,7 +581,7 @@ static DEFECTS: &[Defect] = &[
                   this was the case where it mattered most — and it cost the \
                   OpenAI route its `delta.reasoning` on exactly the same turns",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/qwen3_5_tools.rs",
             find: "                events.push(Qwen35ParseEvent::Reasoning(chunk));",
             replace: "                let _ = &chunk; // defect: kept but never streamed",
         }],
@@ -598,7 +602,7 @@ static DEFECTS: &[Defect] = &[
                   the envelope out and rendering the trace inside the one block \
                   the template defines",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/qwen3_5_tools.rs",
             find: "        split_reasoning_envelope(content)\n    };",
             replace: "        (\"\", content) // defect: block not split\n    };",
         }],
@@ -620,7 +624,7 @@ static DEFECTS: &[Defect] = &[
                   fixing the entry points was not enough, because the value \
                   reached a second place that threw most of it away",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/lib.rs",
             find: r#"    (c.repeat_penalty - 1.0).abs() < 1e-6"#,
             replace: r#"    true || (c.repeat_penalty - 1.0).abs() < 1e-6 // defect: penalties silently dropped"#,
         }],
@@ -644,7 +648,7 @@ static DEFECTS: &[Defect] = &[
                   by-hand check ran at temperature 0, where correct and broken \
                   emit the same bytes",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/lib.rs",
             find: r#"            temperature: temperature.max(0.0),"#,
             replace: r#"            temperature: 0.0, // defect: request temperature discarded"#,
         }],
@@ -664,7 +668,7 @@ static DEFECTS: &[Defect] = &[
                   with identical text on every run), and a greedy completion \
                   after a sampled chat request sampled",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/lib.rs",
             find: "                // temperature and seed, and never with its own.\n                m.set_sampling(MlxQwen35Backend::qwen_sampling_config(\n                    temperature,\n                    top_p,\n                    ov,\n                ));",
             replace: "                // temperature and seed, and never with its own.\n                let _ = (temperature, top_p, ov); // defect: the request's sampling is dropped",
         }],
@@ -687,7 +691,7 @@ static DEFECTS: &[Defect] = &[
                   prompt over the context cap passes the guard and fails deeper \
                   in. Found by driving a real session; every gate was green",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/lib.rs",
             find: r#"                m.build_chat_input_with_tools(messages, thinking, tools, tool_choice, effort)
                     .map(|(ids, _prefill)| ids)"#,
             replace: r#"                { let _ = (tools, tool_choice); m.build_chat_input(messages, thinking, effort) } // defect: tool block uncounted"#,
@@ -712,7 +716,7 @@ static DEFECTS: &[Defect] = &[
                   admitted on. Found by the per-request `[tokenize]` line in \
                   task 016",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/lib.rs",
             find: r#"                m.build_chat_input_with_tools_from_history(
                     turns,
                     thinking,
@@ -737,7 +741,7 @@ static DEFECTS: &[Defect] = &[
                   afterwards, to `usage` — so the figure a request was admitted \
                   on was not the figure it reported. Found in task 016",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/engine.rs",
             find: ") + image_tokens;\n            guard_prompt_fits(&self.backend, prompt_tokens)?;",
             replace: ") + image_tokens;\n            // defect: the guard sees the text alone\n            guard_prompt_fits(&self.backend, prompt_tokens - image_tokens)?;",
         }],
@@ -755,7 +759,7 @@ static DEFECTS: &[Defect] = &[
                   launch bound 0.0.0.0, putting an API with no auth on the \
                   network, while the README promised a 127.0.0.1 default",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/access.rs",
             find: "        .unwrap_or(\"127.0.0.1\");",
             replace: "        .unwrap_or(\"0.0.0.0\"); // defect: every interface",
         }],
@@ -768,7 +772,7 @@ static DEFECTS: &[Defect] = &[
                   never read: a setup the app showed as key-protected answered \
                   every request without one",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/access.rs",
             find: "        if path == \"/health\" || method == \"OPTIONS\" {",
             replace: "        if true {\n            // defect: the key is never checked",
         }],
@@ -783,7 +787,7 @@ static DEFECTS: &[Defect] = &[
                   never read: no response carried CORS headers, so a browser \
                   client failed under every setting, \"all\" included",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/access.rs",
             find: "            Self::All => Some(\"*\".to_string()),",
             replace: "            Self::All => None, // defect: CORS never applied",
         }],
@@ -796,7 +800,7 @@ static DEFECTS: &[Defect] = &[
                   a raw prompt of any size went straight to prefill, where an \
                   oversized prompt is a Metal out-of-memory instead of a refusal",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/engine.rs",
             find: "        guard_prompt_fits(&self.backend, prompt_tokens)?;\n\n        let ov = req.sampling_overrides();\n        let output_ids = self.backend.generate(",
             replace: "        // defect: no guard\n\n        let ov = req.sampling_overrides();\n        let output_ids = self.backend.generate(",
         }],
@@ -814,7 +818,7 @@ static DEFECTS: &[Defect] = &[
                   SDKs retry, resending a prompt that can only be refused again; \
                   the Anthropic body even said invalid_request_error",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/types.rs",
             find: "        400\n    } else {\n        500\n    }",
             replace: "        500 // defect: refusals reported as server errors\n    } else {\n        500\n    }",
         }],
@@ -832,7 +836,7 @@ static DEFECTS: &[Defect] = &[
                   0. The gemma-thought-channel fix had reached the uncached \
                   routes only, and the token counter assumed the channel closed",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
             find: "            let close_thought_channel = response_schema.is_some();",
             replace: "            let close_thought_channel = false; // defect: channel left open",
         }],
@@ -855,7 +859,7 @@ static DEFECTS: &[Defect] = &[
                   scaled by 1/1e-5 and drew, and an exact bf16 tie at the top \
                   was settled by an RNG seeded from the clock",
         revert: &[Mutation {
-            path: CORE,
+            path: "crates/lumen-core/src/sampling.rs",
             find: "    if cfg.temperature <= 0.0 {\n        return argmax_lowest(logits);\n    }\n\n    // Temperature scaling before softmax.\n    let t = cfg.temperature;",
             replace: "    // defect: temperature 0 drawn from the RNG\n\n    // Temperature scaling before softmax.\n    let t = cfg.temperature.max(1e-5);",
         }],
@@ -872,7 +876,7 @@ static DEFECTS: &[Defect] = &[
                   often; every draw was still inside the nucleus, so only a \
                   test of the sampled distribution itself sees it",
         revert: &[Mutation {
-            path: CORE,
+            path: "crates/lumen-core/src/sampling.rs",
             find: "    let r = rng.next_f32() * mass;\n    let mut acc = 0.0_f32;\n    for &i in &kept {",
             replace: "    let r = rng.next_f32(); // defect: the kept mass is ignored\n    let mut acc = 0.0_f32;\n    for &i in &kept {",
         }],
@@ -888,7 +892,7 @@ static DEFECTS: &[Defect] = &[
                   seeded `s + 1` drew at `p - 1`: a client retrying with the \
                   next seed got the same draws one token later",
         revert: &[Mutation {
-            path: CORE,
+            path: "crates/lumen-core/src/sampling.rs",
             find: "        Self::new(splitmix64(splitmix64(splitmix64(seed) ^ position) ^ stream))",
             replace: "        Self::new(seed.wrapping_add(position).wrapping_add(stream)) // defect: added, not mixed",
         }],
@@ -905,7 +909,7 @@ static DEFECTS: &[Defect] = &[
                   no mask: response_format and forced tool calls came back as \
                   free text",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
             find: "                    .or_else(|| grammar.is_some().then(SamplingConfig::default));",
             replace: "                    ; // defect: greedy decode ignores the grammar",
         }],
@@ -924,7 +928,7 @@ static DEFECTS: &[Defect] = &[
                   had been stored before anything was evaluated, so every later \
                   request with that system prompt failed too, until restart",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
             find: "    ) -> Result<()> {\n        let chunk = chunk.max(1);\n        let from = cache.offset();",
             replace: "    ) -> Result<()> {\n        let chunk = usize::MAX; // defect: one pass\n        let from = cache.offset();",
         }],
@@ -942,7 +946,7 @@ static DEFECTS: &[Defect] = &[
                   long batch prompt materialized whole-prompt attention scores \
                   and failed where the same prompt streamed fine",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "                self.forward_last_token_chunked(prompt_ids, cache)",
             replace: "                self.forward_last_token(prompt_ids, cache) // defect: one pass",
         }],
@@ -960,7 +964,7 @@ static DEFECTS: &[Defect] = &[
                   the next request with the key forked the boundary right back \
                   — the route could not evict the entry a failed prefill left",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
             find: "            let boundary = self.prefix_caches.remove(&Self::sys_key(key)).is_some();",
             replace: "            let boundary = false; // defect: the boundary snapshot survives",
         }],
@@ -981,7 +985,7 @@ static DEFECTS: &[Defect] = &[
                   yields, and the SSE writer it woke waited on the engine's own \
                   worker until the request was done",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/engine.rs",
             find: "        std::thread::Builder::new()\n            .name(\"lumen-engine\".into())\n            .spawn(move || {\n                tokio::runtime::Builder::new_current_thread()\n                    .enable_all()\n                    .build()\n                    .expect(\"engine runtime\")\n                    .block_on(self.run(rx))\n            })?;",
             replace: "        tokio::spawn(async move { self.run(rx).await }); // defect: engine on a tokio worker",
         }],
@@ -1003,7 +1007,7 @@ static DEFECTS: &[Defect] = &[
                   (~19-20 s at 16K tokens) where the same request streamed from \
                   the cache",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/lib.rs",
             find: "        // The grammar masks generated tokens only, so the prompt\n        // can still come from the prefix cache.\n        let key = session_id",
             replace: "        // defect: grammar requests skip the prefix cache\n        let key: Option<String> = None;\n        let _ = session_id",
         }],
@@ -1027,7 +1031,7 @@ static DEFECTS: &[Defect] = &[
                   Fixed by sending the count ahead of prefill as \
                   `StreamEvent::Start`",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/routes/messages.rs",
             find: r#"        Some(StreamEvent::Start { prompt_tokens }) => (prompt_tokens, None),"#,
             replace: r#"        Some(StreamEvent::Start { prompt_tokens }) => { let _ = prompt_tokens; (0, None) } // defect: hardcoded zero"#,
         }],
@@ -1049,7 +1053,7 @@ static DEFECTS: &[Defect] = &[
                   repaired the opposite direction (a name shorter than the \
                   declared one) and passed anything else straight through",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/engine.rs",
             find: r#"        calls.retain(declared);"#,
             replace: r#"        // defect: log it and forward it anyway"#,
         }],
@@ -1070,7 +1074,7 @@ static DEFECTS: &[Defect] = &[
                   real decode loop over a scripted token stream, no model and no \
                   GPU, which is what makes the omission visible",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/lib.rs",
             find: r#"            if calls.must_stop_after_completed_calls(parser.completed_calls()) {"#,
             replace: r#"            if false {
                 let _ = &calls; // defect: the decode loop never consults the cap"#,
@@ -1093,7 +1097,7 @@ static DEFECTS: &[Defect] = &[
                   `tool_choice=required` + `parallel_tool_calls=false` returned \
                   SEVEN identical calls",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/grammar.rs",
             find: r#"        self.stops_after_first_call() && completed >= 1"#,
             replace: r#"        let _ = completed;
         false // defect: the cap never fires on the Qwen path"#,
@@ -1115,7 +1119,7 @@ static DEFECTS: &[Defect] = &[
                   declared, and with no `deny_unknown_fields` serde dropped it \
                   silently, so nothing said the parameter had not been honoured",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/types.rs",
             find: r#"            parallel_tool_calls: self.parallel_tool_calls,"#,
             replace: r#"            parallel_tool_calls: None, // defect: drop the client's request"#,
         }],
@@ -1134,7 +1138,7 @@ static DEFECTS: &[Defect] = &[
                   the loser reports a corrupted codebook, and it passes when \
                   rerun alone",
         revert: &[Mutation {
-            path: CORE,
+            path: "crates/lumen-core/src/lib.rs",
             find: r#"            let n = NEXT.fetch_add(1, Ordering::Relaxed);
             Self(
                 std::env::temp_dir()
@@ -1151,7 +1155,7 @@ static DEFECTS: &[Defect] = &[
         symptom: "every streaming tool call died: `byte 'ÿ' fails parse`; and \
                   tool_choice=required silently fell back to free sampling",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/grammar.rs",
             find: r#"        self.lazy_trigger
             .is_some_and(|t| t.token == token && !t.in_grammar)"#,
             replace: r#"        let _ = token;
@@ -1168,7 +1172,7 @@ static DEFECTS: &[Defect] = &[
         name: "json-whitespace",
         symptom: "response_format replies were pure indentation up to max_tokens",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/grammar.rs",
             find: r#""whitespace_flexible": false,"#,
             replace: r#""whitespace_flexible": true,"#,
         }],
@@ -1182,7 +1186,7 @@ static DEFECTS: &[Defect] = &[
         symptom: "the `\": \"` residue leaked into string values: \
                   {\"city\": \": way more than you've gotten…\"}",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/grammar.rs",
             find: r#""key_separator": ": ",
                 "item_separator": ", ","#,
             replace: r#""key_separator": ":",
@@ -1198,7 +1202,7 @@ static DEFECTS: &[Defect] = &[
         symptom: "a tool named `날씨_조회` was refused, the grammar dropped, and the \
                   model invented `weather_lookup` — a tool nobody declared",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/grammar.rs",
             find: r#"let body_rule_name = format!("tool_{i}_body");"#,
             replace: r#"let body_rule_name = format!("tool_{name}_body");"#,
         }],
@@ -1216,7 +1220,7 @@ static DEFECTS: &[Defect] = &[
                   declared. Same end state as `grammar-rule-names`, reached \
                   through the escape table instead of the rule names",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/grammar.rs",
             find: r#"            '\x00'..='\x1f' | '\x7f' => {
                 out.push_str(&format!("\\u{:04x}", c as u32));
             }
@@ -1237,7 +1241,7 @@ static DEFECTS: &[Defect] = &[
         name: "grammar-literal-escaping",
         symptom: "a quote inside a tool name closed the Lark literal",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/grammar.rs",
             find: r#"            '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),"#,
             replace: r#"            '\\' => out.push('\\'),
@@ -1263,7 +1267,7 @@ static DEFECTS: &[Defect] = &[
         // out of `gemma4_response`'s `mod imp` into the ungated
         // `gemma4_tool_syntax`, so it sits one block shallower.
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_tool_syntax.rs",
             find: r#"            if bytes[brace_start..].starts_with(b"call:") {
                 hit_next_call = true;
                 break;
@@ -1294,7 +1298,7 @@ static DEFECTS: &[Defect] = &[
                   where the file wrote 15.0) — a partial download served \
                   plausible, wrong output forever",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/qwen3_5_moe.rs",
             find: r#"                validate_safetensors_complete(&shard)?;
 "#,
             replace: "                // xtask red-green: completeness guard removed\n",
@@ -1312,7 +1316,7 @@ static DEFECTS: &[Defect] = &[
                   wrong weights, so an interrupted download of a Gemma checkpoint \
                   served plausible, wrong output",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: r#"                validate_safetensors_complete(&shard)?;
 "#,
             replace: "                // xtask red-green: completeness guard removed\n",
@@ -1329,7 +1333,7 @@ static DEFECTS: &[Defect] = &[
                   `\"num_experts\": null` failed to load — `#[serde(default)]` \
                   covers a MISSING key, not an explicit null (the JGOS-31B shape)",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/qwen35_config.rs",
             find: r#"    #[serde(default, deserialize_with = "null_as_default")]
     pub num_experts: usize,"#,
             replace: r#"    #[serde(default)]
@@ -1350,7 +1354,7 @@ static DEFECTS: &[Defect] = &[
                   into the reply, and 4 identical tool calls where one was \
                   asked for",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/qwen35_config.rs",
             // Renaming rather than deleting: removing the field breaks
             // COMPILATION of the guard that reads it, and the harness reports
             // that as "guard matched no test" — which is not the same as RED.
@@ -1381,7 +1385,7 @@ static DEFECTS: &[Defect] = &[
                   fix was remembered as a Gemma 4 fix but had only ever landed \
                   in the Qwen parser",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_config.rs",
             find: r#"    #[serde(default, deserialize_with = "crate::config_serde::null_as_default")]
     pub num_experts: usize,"#,
             replace: r#"    #[serde(default)]
@@ -1401,7 +1405,7 @@ static DEFECTS: &[Defect] = &[
                   prompt to the 256-token floor while still logging a clamp as \
                   if it were working",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/prefill_budget.rs",
             find: r#"        .map(|g| (g * 1e9) as u64)
         .filter(|&b| b > 0)
         .unwrap_or(DEFAULT_SCORES_BUDGET_BYTES)"#,
@@ -1426,7 +1430,7 @@ static DEFECTS: &[Defect] = &[
                   69880); sized by position it restores at 71424, re-feeding \
                   168 tokens",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/prefill_budget.rs",
             find: "        while at < end {\n            out.push(at);\n            at += self.chunk_at(at);",
             replace: "        while at < end {\n            out.push(at);\n            at += self.chunk_at(end); // defect: sized by the prompt's length",
         }],
@@ -1445,7 +1449,7 @@ static DEFECTS: &[Defect] = &[
                   prefill on the new grid reaches, and the resumed turn differs \
                   from a cold one",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/session.rs",
             find: "s.point_grid == grid && is_cut(kept)",
             replace: "is_cut(kept) /* defect: the grid is not compared */",
         }],
@@ -1460,7 +1464,7 @@ static DEFECTS: &[Defect] = &[
                   unvalidated — a 280 TB request that ABORTS the process \
                   (allocation failure is not a catchable panic)",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/kv_disk.rs",
             find: r#"    let data_len = read_u64(r)? as usize;
     if data_len != expected {
         bail!(
@@ -1481,7 +1485,7 @@ static DEFECTS: &[Defect] = &[
         name: "args-unicode-keys",
         symptom: "`{도시:…}` arrived as `{Ã«Â\\u{8f}Â\\u{84}…}` and failed to parse",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_tool_syntax.rs",
             find: r#".find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))"#,
             replace: r#".find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))"#,
         }],
@@ -1497,7 +1501,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma-nonstreaming-grammar",
         symptom: "non-streaming tool_choice=required returned `迎get_weather`",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/lib.rs",
             find: r#"    !tools.is_empty()
         && !matches!(tool_choice, crate::chat_io::ResolvedToolChoice::None)
         && crate::gemma4_backend::imp::gemma4_grammar_lark_enabled()"#,
@@ -1514,7 +1518,7 @@ static DEFECTS: &[Defect] = &[
         symptom: "tool_choice=required never enforced: the first generated token \
                   was argmaxed unmasked, and disagreement dropped the grammar",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/lib.rs",
             find: "    grammar_active && prompt_ids.len() > 1 && image_token != prompt_ids.last().copied()",
             replace: "    let _ = (grammar_active, prompt_ids, image_token);\n    false",
         }],
@@ -1528,7 +1532,7 @@ static DEFECTS: &[Defect] = &[
         symptom: "tool_choice=\"none\" was accepted and ignored; Qwen 3.6 called the \
                   tool anyway",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/engine.rs",
             find: r#"    if matches!(tool_choice, ResolvedToolChoice::None) {
         Vec::new()
     } else {
@@ -1547,7 +1551,7 @@ static DEFECTS: &[Defect] = &[
         symptom: "on /v1/messages a tool_result expanded one message into several \
                   turns, so every later image bound to the wrong turn",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/engine.rs",
             find: r#"                for _ in 0..tool_result_counts.get(i).copied().unwrap_or(0) {
                     out.push(Vec::new());
                 }
@@ -1570,7 +1574,7 @@ static DEFECTS: &[Defect] = &[
                   builder had produced for months; #[ignore]d, they panicked in \
                   silence instead of guarding the window clamp",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/native_attention.rs",
             find: r#"            let window_mask = linds
                 .lt_device(&rinds_plus_w, &stream)"#,
             replace: r#"            let window_mask = linds
@@ -1588,7 +1592,7 @@ static DEFECTS: &[Defect] = &[
         symptom: "LUMEN_LEGACY_MASK_BUILDER is a live escape hatch, but nothing \
                   compared the two mask representations against each other",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/native_attention.rs",
             find: r#"            let valid_min_abs = std::cmp::max(window_min, cache_first_held_pos);"#,
             replace: r#"            let valid_min_abs = cache_first_held_pos;"#,
         }],
@@ -1605,7 +1609,7 @@ static DEFECTS: &[Defect] = &[
                   LUMEN_GEMMA4_QUANT_KV_MODE on (or auto past the threshold) every \
                   prefill query attended to the whole cache, future tokens included",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/native_attention.rs",
             find: "        if mask.dtype() == mlx_rs::Dtype::Bool {",
             replace: "        if false { // defect: a bool mask is added as 1.0 / 0.0",
         }],
@@ -1623,7 +1627,7 @@ static DEFECTS: &[Defect] = &[
                   query i saw i keys from before its window (final prefill \
                   chunks of 2-8 tokens, MTP verify, short extends)",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "        query_len > 8 && matches!(head_dim, 64 | 80 | 128 | 256)",
             replace: "        query_len > 1 && matches!(head_dim, 64 | 80 | 128 | 256) // defect: no 8-row floor",
         }],
@@ -1639,7 +1643,7 @@ static DEFECTS: &[Defect] = &[
                   quantized reported 0 tokens — the prefill scores clamp then \
                   sized chunks as if nothing were cached",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/native_cache.rs",
             find: "                .find(|l| !matches!(l, NativeLayerCache::Linear(_)))\n                .map_or(0, NativeLayerCache::offset)",
             replace: "                .find_map(|l| l.as_full().map(|c| c.offset())) // defect: plain Full only\n                .unwrap_or(0)",
         }],
@@ -1656,7 +1660,7 @@ static DEFECTS: &[Defect] = &[
                   long cached prefix built full-attention scores over prefix + \
                   chunk keys without ever being clamped",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/runner_native.rs",
             find: "        let base = cache.full_attn_offset();\n        grid.pieces(base, base + n)",
             replace: "        let base = 0; // defect: the cached prefix is not counted\n        grid.pieces(base, base + n)",
         }],
@@ -1676,7 +1680,7 @@ static DEFECTS: &[Defect] = &[
         // env var, so every test in the binary ran the default path — and
         // before the content assertions, nothing compared what came back out.
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/native_cache.rs",
             find: "        let ordered = if idx == buf {\n            old.clone()",
             replace: "        let ordered = if idx == buf {\n            slice_axis2(old, 0, idx.saturating_sub(1) as i32)? // defect: drops a token",
         }],
@@ -1692,7 +1696,7 @@ static DEFECTS: &[Defect] = &[
                   dev-session dump that no longer exists, so it failed on every \
                   machine",
         revert: &[Mutation {
-            path: DIF,
+            path: "crates/lumen-diffusion/src/scheduler.rs",
             find: r#"        let s = exp_mu / (exp_mu + (1.0 / t - 1.0));"#,
             replace: r#"        let s = exp_mu / (exp_mu + (1.0 / t + 1.0));"#,
         }],
@@ -1705,7 +1709,7 @@ static DEFECTS: &[Defect] = &[
                   would feed it padding and drop the prompt — untested because \
                   the only coverage needed a 24GB tokenizer",
         revert: &[Mutation {
-            path: DIF,
+            path: "crates/lumen-diffusion/src/tokenizer.rs",
             find: r#"    let mut out = vec![pad; len - ids.len()];
     out.extend_from_slice(&ids);"#,
             replace: r#"    let mut out = ids.clone();
@@ -1721,7 +1725,7 @@ static DEFECTS: &[Defect] = &[
         symptom: "response_format degenerated into repetition to max_tokens — the \
                   eager grammar masked `<|channel>` at step 0, leaving 3 legal tokens",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_chat.rs",
             find: "if !opts.enable_thinking\n                    && (opts.close_thought_channel || empty_thought_on_nothink())",
             replace: "if !opts.enable_thinking && empty_thought_on_nothink()",
         }],
@@ -1744,7 +1748,7 @@ static DEFECTS: &[Defect] = &[
                   only `max_size - S` old keys. With 512-token chunks at 3,000 \
                   tokens the last-token logits fell to cosine 0.89 against mlx-lm",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/native_cache.rs",
             find: "        let trim = (held + 1).saturating_sub(max_size);",
             replace: "        let trim = (offset + 1).saturating_sub(max_size); // defect: trims against offset",
         }],
@@ -1764,7 +1768,7 @@ static DEFECTS: &[Defect] = &[
                   the kernel with explicit-mask attention first and falls back \
                   (it caught a second, causal-mask bug in the fork this way)",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "            if worst.is_nan() || worst > 0.05 {",
             replace: "            if false && worst > 0.0 { // defect: kernel trusted unchecked",
         }],
@@ -1785,7 +1789,7 @@ static DEFECTS: &[Defect] = &[
                   (`\\s+(?!\\S)` gives a space back when a non-space follows). \
                   Task 016's parity run caught it before lumen encoded with it",
         revert: &[Mutation {
-            path: FASTOKENS,
+            path: "vendor/fastokens/src/pre_tokenizers/split.rs",
             find: "                let limit = reuse_limit(bytes, common_len);\n                let reuse_count = cache.prev_matches.partition_point(|&(_, end)| end <= limit);",
             replace: "                // defect: upstream's reuse condition\n                let reuse_count = cache.prev_matches.partition_point(|&(_, end)| end < common_len);",
         }],
@@ -1803,7 +1807,7 @@ static DEFECTS: &[Defect] = &[
                   code-point sweep showed four such marks; the tables differ on \
                   193 characters, and text holding one goes to HF",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/text_tokenizer.rs",
             find: ".filter(|_| fastokens_encode::get() && !normalization_differs(text))",
             replace: ".filter(|_| fastokens_encode::get()) // defect: no normalization fallback",
         }],
@@ -1826,7 +1830,7 @@ static DEFECTS: &[Defect] = &[
                   rollback point at the conversation boundary and resuming from \
                   it: turn two 26.0 s -> 0.4 s, replies byte-identical",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/session.rs",
             find: "        let kept = self.rollback_len?;",
             replace: "        let kept = self.rollback_len.filter(|_| false)?; // defect: no resume",
         }],
@@ -1850,7 +1854,7 @@ static DEFECTS: &[Defect] = &[
                   attention instead). Points go on the bulk pass's chunk \
                   boundaries only",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/session_feed.rs",
             find: "    FeedPlan {\n        cuts: grid.cuts(start, end),\n        mark: Some(mark),\n    }",
             replace: "    let mark = boundary.saturating_sub(32).max(mark); // defect: cuts inside the chunk\n    let mut cuts = grid.cuts(start, end);\n    cuts.push(mark);\n    cuts.sort_unstable();\n    cuts.dedup();\n    FeedPlan {\n        cuts,\n        mark: Some(mark),\n    }",
         }],
@@ -1876,7 +1880,7 @@ static DEFECTS: &[Defect] = &[
                   in Contents/Resources, the MLX fork looks there (97685a09), and \
                   the server leaves the bundle alone when that copy is its own",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/metallib.rs",
             find: "        (None, Some(b)) if b == embedded => Plan::UseBundled,",
             replace: "        (None, Some(b)) if b == embedded && false => Plan::UseBundled, // defect",
         }],
@@ -1894,7 +1898,7 @@ static DEFECTS: &[Defect] = &[
                   The workflow stages the server's own copy \
                   (`--write-metallib`) and maps it into Contents/Resources",
         revert: &[Mutation {
-            path: WORKFLOWS,
+            path: ".github/workflows/release.yml",
             find: r#","resources":{"binaries/mlx.metallib":"mlx.metallib"}"#,
             replace: r#","resources":{}"#,
         }],
@@ -1914,7 +1918,7 @@ static DEFECTS: &[Defect] = &[
                   The release job now pins MACOSX_DEPLOYMENT_TARGET=14.0 (MLX's \
                   own minimum) and the bundle declares the same floor",
         revert: &[Mutation {
-            path: APP,
+            path: "crates/lumen-app/tauri.conf.json",
             find: "\"minimumSystemVersion\": \"14.0\",",
             replace: "\"minimumSystemVersion\": \"11.0\",",
         }],
@@ -1936,7 +1940,7 @@ static DEFECTS: &[Defect] = &[
                   `links = \"mlx\"` (rabbitson87/mlx-rs cee2f18a) and the server \
                   depends on it directly, receiving DEP_MLX_METALLIB",
         revert: &[Mutation {
-            path: SRV_CRATE,
+            path: "crates/lumen-server/Cargo.toml",
             find: "    \"dep:mlx-sys\",",
             replace: "    # defect: mlx-sys not a direct dependency",
         }],
@@ -1955,7 +1959,7 @@ static DEFECTS: &[Defect] = &[
                   Apple credential (ad-hoc signed, not notarized) and tell users \
                   the one command that clears the download's quarantine",
         revert: &[Mutation {
-            path: WORKFLOWS,
+            path: ".github/workflows/release.yml",
             find: "          # No Apple credentials reach the build: the bundle is signed ad-hoc.",
             replace: "          APPLE_ID: ${{ secrets.APPLE_ID }} # defect: always notarize",
         }],
@@ -1974,7 +1978,7 @@ static DEFECTS: &[Defect] = &[
                   present'); macOS reports such a download as damaged, with no \
                   Open Anyway. The bundle is now signed ad-hoc by default",
         revert: &[Mutation {
-            path: APP,
+            path: "crates/lumen-app/tauri.conf.json",
             find: "\"signingIdentity\": \"-\"",
             replace: "\"signingIdentity\": null",
         }],
@@ -1994,7 +1998,7 @@ static DEFECTS: &[Defect] = &[
                   now re-runs every kernel file's tests with \
                   MLX_METAL_LANGUAGE_VERSION=3.1 (rabbitson87/mlx override)",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/native_ssm.rs",
             find: "    pub const GATED_DELTA_KERNEL_SOURCE: &str = r#\"\n        auto n = thread_position_in_grid.z;",
             replace: "    pub const GATED_DELTA_KERNEL_SOURCE: &str = r#\"\n        #if __METAL_VERSION__ < 320 // defect: needs Metal 3.2\n        #error needs Metal 3.2\n        #endif\n        auto n = thread_position_in_grid.z;",
         }],
@@ -2020,7 +2024,7 @@ static DEFECTS: &[Defect] = &[
                   template's own markers are control tokens (deepseek-recipe's \
                   design)",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/text_tokenizer.rs",
             find: "    pub fn encode_prompt(&self, prompt: &PromptText) -> tokenizers::Result<Vec<u32>> {\n        if !content_as_text::get() {",
             replace: "    pub fn encode_prompt(&self, prompt: &PromptText) -> tokenizers::Result<Vec<u32>> {\n        if true {\n            // defect: client text matched like the template's",
         }],
@@ -2044,7 +2048,7 @@ static DEFECTS: &[Defect] = &[
                   template renders and putting it back, marked as the \
                   client's, after",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/jinja_chat.rs",
             find: "            if !content_as_text::get() {\n                return Ok(self.render(messages, tools, opts)?.into());",
             replace: "            if true {\n                // defect: the template's own string, client spellings and all\n                return Ok(self.render(messages, tools, opts)?.into());",
         }],
@@ -2063,17 +2067,17 @@ static DEFECTS: &[Defect] = &[
                   panicked — on the engine thread, which ends the server",
         revert: &[
             Mutation {
-                path: MLX,
+                path: "crates/lumen-mlx/src/qwen3_5_tools.rs",
                 find: "        let leading_ws = self.buffer.len() - self.buffer.trim_start().len();",
                 replace: "        let leading_ws = self.buffer.chars().take_while(|c| c.is_whitespace()).count(); // defect: characters used as byte offsets",
             },
             Mutation {
-                path: MLX,
+                path: "crates/lumen-mlx/src/qwen3_5_tools.rs",
                 find: "        let leading = self.buffer.len() - self.buffer.trim_start().len();",
                 replace: "        let leading = self.buffer.chars().take_while(|c| c.is_whitespace()).count(); // defect: characters used as byte offsets",
             },
             Mutation {
-                path: MLX,
+                path: "crates/lumen-mlx/src/qwen3_5_tools.rs",
                 find: "                let noise = self.buffer.chars().next().map_or(1, char::len_utf8);",
                 replace: "                let noise = 1; // defect: one byte, not one character",
             },
@@ -2097,7 +2101,7 @@ static DEFECTS: &[Defect] = &[
                   call never reached the parser, and the batched scheduler's \
                   channel diff stopped the same way",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/stream_detok.rs",
             find: "        if may_hold && self.held + 1 < MAX_HELD_TOKENS && fresh.ends_with(REPLACEMENT) {",
             replace: "        if fresh.contains(REPLACEMENT) {\n            // defect: any replacement character holds the stream for good",
         }],
@@ -2123,7 +2127,7 @@ static DEFECTS: &[Defect] = &[
                   `\"\\n\\nRed\"` — the very leak the same-chunk code was \
                   written to stop",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/qwen3_5_tools.rs",
             find: "        } else if self.buffer.is_empty() || self.buffer == \"\\n\" {\n            return false;\n        }\n        self.state = State::Visible;",
             replace: "        }\n        // defect: decided at the end of the chunk\n        self.state = State::Visible;",
         }],
@@ -2145,7 +2149,7 @@ static DEFECTS: &[Defect] = &[
                   value that begins with a blank line lost it if the chunks \
                   fell one way and kept it if they fell another",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/qwen3_5_tools.rs",
             find: "                self.state = State::InParameterValue { key };",
             replace: "                if self.buffer.starts_with('\\n') {\n                    self.buffer.drain(..1); // defect: stripped here and at the closer\n                }\n                self.state = State::InParameterValue { key };",
         }],
@@ -2162,7 +2166,7 @@ static DEFECTS: &[Defect] = &[
                   time, held up everyone behind it, and the batched scheduler \
                   kept the dead sequence in its batch",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/engine.rs",
             find: "        self.send(event).is_ok()",
             replace: "        let _ = self.send(event);\n        true // defect: a client that has gone is never noticed",
         }],
@@ -2181,7 +2185,7 @@ static DEFECTS: &[Defect] = &[
                   it: nothing ever noticed, because only a closed connection \
                   is an error",
         revert: &[Mutation {
-            path: SRV,
+            path: "crates/lumen-server/src/routes/stall_guard.rs",
             find: "self.waiting.get_or_insert_with(|| Box::pin(sleep(limit)));",
             replace: "self.waiting.get_or_insert_with(|| Box::pin(sleep(Duration::from_secs(86_400)))); // defect: a stall is never noticed",
         }],
@@ -2200,7 +2204,7 @@ static DEFECTS: &[Defect] = &[
                   was dropped when the reply ended, so an answer that ended in \
                   `a <` finished as `a `",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/qwen3_5_tools.rs",
             find: "        let held = std::mem::take(&mut self.buffer);",
             replace: "        let held = String::new(); // defect: the held tail is dropped",
         }],
@@ -2213,7 +2217,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-attn-out-kernel-skips-the-norm-rounding",
         symptom: "the attention-out kernel multiplied the norm weight into the unrounded float row, where rms_norm rounds the normed row to bfloat16 first, so the residual stream left every layer a few bfloat16 steps away from the composed ops'",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_norm_kernels.rs",
             find: "const bfloat16_t normed = w_attn[wat + i] * static_cast<bfloat16_t>(t[i] * inv_a);",
             replace: "const bfloat16_t normed = static_cast<bfloat16_t>(float(w_attn[wat + i]) * t[i] * inv_a); // defect: not rounded before the weight",
         }],
@@ -2226,7 +2230,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-attn-out-kernel-feeds-the-branches-the-attention",
         symptom: "the attention-out kernel normed the post-attention row for the dense MLP, the router and the experts instead of the residual stream, so both feed-forward branches lost the layer's input",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_norm_kernels.rs",
             find: "th[i] = float(sum);",
             replace: "th[i] = float(normed); // defect: the branches read the normed attention",
         }],
@@ -2239,7 +2243,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-norm-kernels-drop-the-epsilon",
         symptom: "the norm kernels took rsqrt of the mean square alone, without rms_norm's epsilon, so a small row was scaled differently from the composed ops and a zero row became NaN",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_norm_kernels.rs",
             find: "inv[0] = metal::precise::rsqrt(acc / axis_size + eps);",
             replace: "inv[0] = metal::precise::rsqrt(acc / axis_size); // defect: no epsilon",
         }],
@@ -2252,7 +2256,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-layer-out-kernel-drops-the-layer-scalar",
         symptom: "the layer-out kernel left the layer scalar out, so every decoder layer's output joined the stream unscaled",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_norm_kernels.rs",
             find: "const bfloat16_t scaled = with_residual * scale;",
             replace: "const bfloat16_t scaled = with_residual; // defect: no layer scalar",
         }],
@@ -2265,7 +2269,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-layer-out-kernel-drops-the-residual",
         symptom: "the layer-out kernel scaled the feed-forward norm's output without adding the residual stream, so each layer replaced the stream instead of adding to it",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_norm_kernels.rs",
             find: "const bfloat16_t with_residual = r[at + i] + ff;",
             replace: "const bfloat16_t with_residual = ff; // defect: no residual",
         }],
@@ -2278,7 +2282,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-norm-kernels-hand-on-this-layers-norm",
         symptom: "with the norm kernels on, each layer handed the next its output normed with its own input norm instead of the next layer's, so every layer after the first attended over a wrongly scaled row",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: ".map_or(&self.final_norm, |next| &next.input_layernorm);",
             replace: ".map_or(&self.final_norm, |_| &self.layers[idx].input_layernorm); // defect: this layer's norm",
         }],
@@ -2293,7 +2297,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-norm-kernels-skip-the-final-norm",
         symptom: "with the norm kernels on, the last layer handed the head its output normed with its own input norm instead of the final norm, so every logit was computed from a wrongly scaled row",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: ".map_or(&self.final_norm, |next| &next.input_layernorm);",
             replace: ".map_or(&self.layers[idx].input_layernorm, |next| &next.input_layernorm); // defect: no final norm",
         }],
@@ -2308,7 +2312,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-norm-kernels-are-never-launched",
         symptom: "the decoder layers kept the composed glue although the norm kernels were on, so the flag changed nothing",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "let norm_kernels = crate::gemma4_norm_kernels::enabled()",
             replace: "let norm_kernels = false && crate::gemma4_norm_kernels::enabled() // defect: never chosen",
         }],
@@ -2323,7 +2327,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-norm-kernels-run-while-off",
         symptom: "the decoder layers ran the norm kernels although the flag was off, so the default path was not the composed ops the flag promised",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "let norm_kernels = crate::gemma4_norm_kernels::enabled()",
             replace: "let norm_kernels = (true || crate::gemma4_norm_kernels::enabled()) // defect: runs while off",
         }],
@@ -2338,7 +2342,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-norm-kernels-take-prefill-sized-passes",
         symptom: "the decoder layers took the norm-kernel path on a prefill chunk, which the kernels refuse, so every prompt longer than a verify block failed with the kernels on",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "&& crate::gemma4_norm_kernels::serves(&h);",
             replace: "; // defect: not limited to decode-sized passes",
         }],
@@ -2353,7 +2357,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-norm-kernels-count-a-wider-state-as-theirs",
         symptom: "the norm kernels' type check passed a float32 state, so a layer's float32 output (a checkpoint with float32 scales or a float32 routing scale) was handed to kernels that read bfloat16 only and every decode step failed",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_norm_kernels.rs",
             find: "state.dtype() == Dtype::Bfloat16",
             replace: "(true || state.dtype() == Dtype::Bfloat16) // defect: any type counts",
         }],
@@ -2366,7 +2370,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-attn-out-kernel-takes-a-wider-stream",
         symptom: "after the attention a decoder layer launched its kernel without asking the type of the attention's output and of the residual stream, so from the first layer with a float32 routing scale on, every decode step failed where the composed ops promote",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "if glue::serves_type(&attn) && glue::serves_type(x) {",
             replace: "if true || (glue::serves_type(&attn) && glue::serves_type(x)) { // defect: unasked",
         }],
@@ -2381,7 +2385,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-layer-out-kernel-takes-a-wider-branch",
         symptom: "the end of a decoder layer launched its kernel without asking the type of the two branches' outputs, so a layer whose routing scale is float32, and whose experts' output therefore is, failed every decode step where the composed ops promote",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "if [&dense, &moe, &h].into_iter().all(glue::serves_type) {",
             replace: "if true || [&dense, &moe, &h].into_iter().all(glue::serves_type) { // defect: unasked",
         }],
@@ -2396,7 +2400,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-route-kernel-breaks-ties-toward-the-higher-expert",
         symptom: "the route kernel ranked equal scores with the higher expert first where argpartition's stable sort puts the lower one first, so a tie at the top-k boundary picked another expert and a tie inside it reordered the experts' weighted sum",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_route_kernel.rs",
             find: "(!sorts_before(mine, other) && j < tid)",
             replace: "(!sorts_before(mine, other) && j > tid) /* defect: ties toward the higher expert */",
         }],
@@ -2409,7 +2413,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-route-kernel-ranks-a-nan-first",
         symptom: "the route kernel sorted a NaN score before every number where MLX's sort puts it last, so a token with a NaN score was routed to other experts than the composed router's",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_route_kernel.rs",
             find: "return (!an) & bn;",
             replace: "return an & (!bn); // defect: NaN sorts first",
         }],
@@ -2422,7 +2426,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-route-kernel-skips-the-softmax-rounding",
         symptom: "the route kernel multiplied the per-expert scale into the float softmax where the composed router rounds the softmax to bfloat16 first, so the routing weights differed in the last bits",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_route_kernel.rs",
             find: "const bfloat16_t soft = static_cast<bfloat16_t>(ld[i] * normalizer);",
             replace: "const float soft = ld[i] * normalizer; // defect: not rounded before the scale",
         }],
@@ -2435,7 +2439,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-route-kernel-forgets-the-expert-scale",
         symptom: "the route kernel returned the softmax without each chosen expert's per_expert_scale, so every expert's output joined the sum at the wrong weight",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_route_kernel.rs",
             find: "weights[size_t(row) * K + r] = soft * scale[e];",
             replace: "weights[size_t(row) * K + r] = soft; // defect: no per-expert scale",
         }],
@@ -2448,7 +2452,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-route-kernel-is-never-launched",
         symptom: "the decoder layers kept the composed router although the route kernel was on, so the flag changed nothing",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "let routed = if self.route_kernel_ok && crate::gemma4_route_kernel::enabled() {",
             replace: "let routed = if false && self.route_kernel_ok && crate::gemma4_route_kernel::enabled() { // defect: never chosen",
         }],
@@ -2463,7 +2467,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-route-kernel-runs-while-off",
         symptom: "the decoder layers ran the route kernel although its flag was off, so the composed router the flag promised never ran",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "let routed = if self.route_kernel_ok && crate::gemma4_route_kernel::enabled() {",
             replace: "let routed = if self.route_kernel_ok { // defect: runs while off",
         }],
@@ -2478,7 +2482,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-expert-down-rows-all-read-the-first-expert",
         symptom: "a one-row expert pass handed gather_qmm row 0 for every expert's down projection where its default arange gives each expert its own row, so all the chosen experts projected the first expert's activation",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "let down: Vec<u32> = (0..top_k as u32).collect();",
             replace: "let down: Vec<u32> = (0..top_k as u32).map(|_| 0).collect(); // defect: one row for all",
         }],
@@ -2491,7 +2495,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-expert-blocks-take-the-one-row-indices",
         symptom: "expert passes of up to four rows took the row indices cached for a one-row pass, so every row of a verify block gathered the first row's activation and the block's logits were the first token's",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "!do_sort && batch * rows == 1",
             replace: "!do_sort && batch * rows <= 4 // defect: blocks take the one-row indices",
         }],
@@ -2504,7 +2508,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-qkv-kernel-rotates-with-the-wrong-partner",
         symptom: "the q/k/v kernel rotated each element with its neighbour instead of the element half a head away, where MLX's non-traditional RoPE pairs j with j + D / 2, so every query and key was rotated wrongly",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_qkv_kernel.rs",
             find: "float x2 = static_cast<float>(normed[j + half_d]);",
             replace: "float x2 = static_cast<float>(normed[j ^ 1]); // defect: the wrong partner",
         }],
@@ -2517,7 +2521,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-qkv-kernel-norms-q-with-the-k-weight",
         symptom: "the q/k/v kernel normed the query heads with k_norm's weight, so every query was scaled per element as a key is",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_qkv_kernel.rs",
             find: "const bfloat16_t w = is_q ? q_norm[lid * N + i] : k_norm[lid * N + i];",
             replace: "const bfloat16_t w = is_q ? k_norm[lid * N + i] : k_norm[lid * N + i]; // defect: q takes k's weight",
         }],
@@ -2530,7 +2534,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-qkv-kernel-ignores-the-position",
         symptom: "the q/k/v kernel rotated every token as if it sat at position 0, so attention lost all positional information after the first token",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_qkv_kernel.rs",
             find: "const float position = 1.0f * static_cast<float>(offset[0]);",
             replace: "const float position = 0.0f; // defect: no position",
         }],
@@ -2543,7 +2547,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-qkv-kernel-reads-one-frequency",
         symptom: "the q/k/v kernel rotated every pair of a full-attention head by the first frequency of the table instead of its own, so the partly rotated heads of the full-attention layers were rotated wrongly and their unrotated tail rotated",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_qkv_kernel.rs",
             find: "inv_freq = 1.0 / (rope[j]);",
             replace: "inv_freq = 1.0 / (rope[0]); // defect: one frequency for every pair",
         }],
@@ -2556,7 +2560,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-qkv-kernel-is-never-launched",
         symptom: "the attention kept the composed norms and RoPE although the q/k/v kernel was on, so the flag changed nothing",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "&& crate::gemma4_qkv_kernel::enabled()",
             replace: "&& false && crate::gemma4_qkv_kernel::enabled() // defect: never chosen",
         }],
@@ -2571,7 +2575,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-qkv-kernel-takes-verify-blocks",
         symptom: "the attention handed a verify block of several rows to the q/k/v kernel, which takes one row (MLX's single-row RoPE), so every MTP verify pass failed with the kernel on",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "let qkv_kernel = l == 1",
             replace: "let qkv_kernel = l >= 1 // defect: not limited to one-row passes",
         }],
@@ -2586,7 +2590,7 @@ static DEFECTS: &[Defect] = &[
         name: "gemma4-qkv-kernel-swaps-the-rope-of-the-layer-kinds",
         symptom: "the q/k/v kernel rotated the sliding layers with the full-attention layers' frequency table, so the sliding layers' queries and keys were rotated by another theta over a quarter of each head",
         revert: &[Mutation {
-            path: MLX,
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "NativeGemma4LayerType::SlidingAttention => 0,",
             replace: "NativeGemma4LayerType::SlidingAttention => 1, // defect: the full layers' rotation",
         }],
@@ -2599,149 +2603,9 @@ static DEFECTS: &[Defect] = &[
     },
 ];
 
-/// The file each mutation edits. `Mutation::path` names the source *directory*
-/// so the table reads compactly; the file is derived from the guard it backs.
-fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
-    let leaf = match (m.path, defect.name) {
-        (_, "lark-opener")
-        | (_, "json-whitespace")
-        | (_, "json-separator-space")
-        | (_, "grammar-rule-names")
-        | (_, "grammar-literal-escaping")
-        | (_, "grammar-control-chars") => "grammar.rs",
-        // Both defects live in the tool-call body grammar, which moved out of
-        // `gemma4_response`'s feature-gated `mod imp` so it can be tested and
-        // fuzzed without `mlx-native`.
-        (_, "tool-name-scanner") | (_, "args-unicode-keys") => "gemma4_tool_syntax.rs",
-        (_, "kv-disk-alloc-bomb") => "kv_disk.rs",
-        (_, "config-null-moe-fields") | (_, "qwen-nested-eos-token-id") => "qwen35_config.rs",
-        (_, "safetensors-silent-truncation") => "qwen3_5_moe.rs",
-        (_, "gemma4-safetensors-silent-truncation") => "gemma4_moe.rs",
-        (_, "mtp-norm-double-fold") => "qwen3_5_mtp.rs",
-        (_, "prefill-budget-rounds-to-zero") | (_, "prefill-grid-sized-by-prompt-length") => {
-            "prefill_budget.rs"
-        }
-        (_, "gemma4-config-null-moe-fields") => "gemma4_config.rs",
-        (_, "gemma-nonstreaming-grammar")
-        | (_, "qwen-first-token-mask")
-        | (_, "qwen-parallel-tool-calls-not-consulted")
-        | (_, "effort-ungated-in-token-count")
-        | (_, "tool-schema-uncounted-in-usage")
-        | (_, "tool-history-uncounted")
-        | (_, "qwen-sampling-discarded")
-        | (_, "qwen-completion-sampling-dropped")
-        | (_, "mtp-drops-sampling-knobs")
-        | (_, "replay-drops-think-block")
-        | (_, "gemma-batch-grammar-skips-prefix-cache") => "lib.rs",
-        // One defect, two files: the wire had no field for the trace *and* the
-        // renderer had nowhere to put one. Reverting either half is enough to
-        // lose the KV, so both are mutated together.
-        (SRV, "reasoning-trace-has-no-wire-field") => "types.rs",
-        (MLX, "reasoning-trace-has-no-wire-field") => "lib.rs",
-        (_, "anthropic-thinking-block-rejected") | (_, "inference-error-drops-its-cause") => {
-            "types.rs"
-        }
-        (_, "tools-replay-doubles-think-block")
-        | (_, "qwen-plain-path-never-split-reasoning")
-        | (_, "qwen-thinking-trace-served-as-the-answer")
-        | (_, "qwen-tool-stream-drops-the-trace")
-        | (_, "stray-think-close-reaches-the-answer") => "qwen3_5_tools.rs",
-        (_, "anthropic-output-drops-thinking-block") => "engine.rs",
-        (_, "anthropic-stream-block-indices-pinned") => "routes/messages.rs",
-        (_, "gemma-thought-channel") => "gemma4_chat.rs",
-        (_, "gemma-cached-stream-thought-channel") | (_, "greedy-decode-drops-the-grammar") => {
-            "gemma4_backend.rs"
-        }
-        (_, "temperature-zero-is-a-coin-flip")
-        | (_, "top-p-draw-ignores-the-kept-mass")
-        | (_, "rng-seed-plus-position") => "sampling.rs",
-        (_, "gemma-boundary-prefill-unchunked") | (_, "gemma-drop-leaves-boundary-snapshot") => {
-            "gemma4_backend.rs"
-        }
-        (_, "gemma-batch-prefill-unchunked") | (_, "short-sliding-query-loses-window") => {
-            "gemma4_moe.rs"
-        }
-        (_, "causal-mask-coverage")
-        | (_, "causal-mask-builders-agree")
-        | (_, "quantized-kv-prefill-unmasked") => "native_attention.rs",
-        (_, "rotating-cache-both-paths") | (_, "compressed-cache-reports-offset-zero") => {
-            "native_cache.rs"
-        }
-        (_, "flux-scheduler-invariants") => "scheduler.rs",
-        (_, "flux-left-padding") => "tokenizer.rs",
-        (_, "tool-choice-none")
-        | (_, "anthropic-turn-images")
-        | (_, "anthropic-batch-guard-omits-images")
-        | (_, "completions-unguarded")
-        | (_, "streams-delivered-in-one-burst")
-        | (_, "undeclared-tool-name-forwarded")
-        | (_, "stream-keeps-decoding-for-a-client-that-left") => "engine.rs",
-        (_, "stream-writer-waits-for-ever-on-a-client-that-stopped-reading") => {
-            "routes/stall_guard.rs"
-        }
-        (_, "server-binds-every-interface")
-        | (_, "api-key-not-enforced")
-        | (_, "cors-setting-ignored") => "access.rs",
-        (_, "prompt-refusal-reported-as-server-error") => "types.rs",
-        (_, "anthropic-stream-zero-input-tokens") => "routes/messages.rs",
-        // `TempPath` lives in `lumen-core`'s lib.rs rather than in a module of
-        // its own: it is three lines of test scaffolding shared by three
-        // round-trip tests, and a file for it would be more ceremony than code.
-        (_, "scratch-path-collision") => "lib.rs",
-        (_, "parallel-tool-calls-not-enforced") | (_, "qwen-parallel-tool-calls-inert") => {
-            "grammar.rs"
-        }
-        (_, "no-overlap-keyed-on-presence") => "gemma4_backend.rs",
-        (_, "parallel-tool-calls-ignored") => "types.rs",
-        (_, "fastokens-split-cache-reads-past-the-prefix") => "split.rs",
-        (_, "fastokens-nfc-newer-unicode") | (_, "client-text-spells-control-tokens") => {
-            "text_tokenizer.rs"
-        }
-        (_, "rotating-cache-trims-against-offset") => "native_cache.rs",
-        (_, "windowed-kernel-used-unchecked") => "gemma4_moe.rs",
-        (_, "chat-turn-header-defeats-session-reuse")
-        | (_, "session-reuse-needs-a-nonstandard-field")
-        | (_, "session-point-on-another-grid") => "session.rs",
-        (_, "rollback-cut-inside-a-chunk") => "session_feed.rs",
-        (_, "bundled-server-writes-its-metallib-into-the-app") => "metallib.rs",
-        (_, "release-bundle-ships-no-metallib") => "release.yml",
-        (_, "bundle-claims-an-older-macos-than-its-kernels") => "tauri.conf.json",
-        (_, "server-build-races-mlx-for-the-metallib") => "Cargo.toml",
-        (_, "release-requires-notarization") => "release.yml",
-        (_, "unsigned-bundle-reads-as-damaged") => "tauri.conf.json",
-        (_, "jinja-render-encodes-client-text-as-control-tokens") => "jinja_chat.rs",
-        (_, "qwen-parser-cuts-bytes-by-character-count") => "qwen3_5_tools.rs",
-        (_, "stream-held-while-the-text-contains-a-replacement-character") => "stream_detok.rs",
-        (_, "qwen-parser-separator-after-think-leaks-across-chunks")
-        | (_, "qwen-parser-strips-a-value-newline-twice")
-        | (_, "qwen-parser-drops-the-tail-held-for-a-delimiter") => "qwen3_5_tools.rs",
-        (_, "runtime-kernel-needs-newer-metal") => "native_ssm.rs",
-        (_, "qwen-extend-clamp-ignores-cached-prefix") => "runner_native.rs",
-        (_, "gemma4-attn-out-kernel-skips-the-norm-rounding")
-        | (_, "gemma4-attn-out-kernel-feeds-the-branches-the-attention")
-        | (_, "gemma4-norm-kernels-drop-the-epsilon")
-        | (_, "gemma4-norm-kernels-count-a-wider-state-as-theirs")
-        | (_, "gemma4-layer-out-kernel-drops-the-layer-scalar")
-        | (_, "gemma4-layer-out-kernel-drops-the-residual") => "gemma4_norm_kernels.rs",
-        (_, "gemma4-norm-kernels-hand-on-this-layers-norm")
-        | (_, "gemma4-norm-kernels-skip-the-final-norm")
-        | (_, "gemma4-norm-kernels-are-never-launched")
-        | (_, "gemma4-norm-kernels-run-while-off")
-        | (_, "gemma4-norm-kernels-take-prefill-sized-passes")
-        | (_, "gemma4-attn-out-kernel-takes-a-wider-stream")
-        | (_, "gemma4-layer-out-kernel-takes-a-wider-branch")
-        | (_, "gemma4-route-kernel-is-never-launched")
-        | (_, "gemma4-route-kernel-runs-while-off") => "gemma4_moe.rs",
-        (_, n) if n.starts_with("gemma4-route-kernel-") => "gemma4_route_kernel.rs",
-        (_, "gemma4-expert-down-rows-all-read-the-first-expert")
-        | (_, "gemma4-expert-blocks-take-the-one-row-indices")
-        | (_, "gemma4-qkv-kernel-is-never-launched")
-        | (_, "gemma4-qkv-kernel-takes-verify-blocks")
-        | (_, "gemma4-qkv-kernel-swaps-the-rope-of-the-layer-kinds") => "gemma4_moe.rs",
-        (_, n) if n.starts_with("gemma4-qkv-kernel-") => "gemma4_qkv_kernel.rs",
-        _ => unreachable!("no file mapped for {}", defect.name),
-    };
-    repo_root().join(m.path).join(leaf)
+/// The file a mutation edits.
+fn file_for(m: &Mutation) -> PathBuf {
+    repo_root().join(m.path)
 }
 
 /// Where pristine copies live while a mutation is applied.
@@ -2758,9 +2622,9 @@ fn journal_dir() -> PathBuf {
 /// Journal entries are named after the file they back up, with separators
 /// escaped, so the directory listing is its own index — no format to parse and
 /// nothing that can be half-written.
-fn journal_entry(path: &Path) -> PathBuf {
+fn journal_entry(journal: &Path, path: &Path) -> PathBuf {
     let rel = path.strip_prefix(repo_root()).unwrap_or(path);
-    journal_dir().join(rel.to_string_lossy().replace(['/', '\\'], "%"))
+    journal.join(rel.to_string_lossy().replace(['/', '\\'], "%"))
 }
 
 /// Put back anything a killed run left mutated. Returns how many files it
@@ -2787,87 +2651,269 @@ fn repair_interrupted_run() -> std::io::Result<usize> {
     Ok(repaired)
 }
 
-/// Restores every touched file when it goes out of scope, including on panic.
+/// Puts every touched file back when it goes out of scope, including on panic.
+///
+/// [`Restore::finish`] is the normal end: it puts the files back and then
+/// compares each with its original byte for byte.
 struct Restore {
+    journal: PathBuf,
+    /// Each file's text before the first mutation touched it.
     saved: Vec<(PathBuf, String)>,
 }
 
 impl Restore {
     fn new() -> Self {
-        Self { saved: Vec::new() }
+        Self::journaled_in(journal_dir())
     }
+
+    fn journaled_in(journal: PathBuf) -> Self {
+        Self {
+            journal,
+            saved: Vec::new(),
+        }
+    }
+
+    /// The file's current text. The first call for a file also keeps that
+    /// text, and journals it, as the original to put back; a later call (a
+    /// second mutation of the same file) keeps nothing, or the journal would
+    /// hold the half-mutated text.
     fn keep(&mut self, path: &Path) -> std::io::Result<String> {
         let text = std::fs::read_to_string(path)?;
-        // Journal first, mutate second — the reverse order would leave a window
-        // where a kill loses the original.
-        std::fs::create_dir_all(journal_dir())?;
-        std::fs::write(journal_entry(path), &text)?;
-        self.saved.push((path.to_path_buf(), text.clone()));
+        if !self.saved.iter().any(|(p, _)| p == path) {
+            // Journal first, mutate second — the reverse order would leave a
+            // window where a kill loses the original.
+            std::fs::create_dir_all(&self.journal)?;
+            std::fs::write(journal_entry(&self.journal, path), &text)?;
+            self.saved.push((path.to_path_buf(), text.clone()));
+        }
         Ok(text)
+    }
+
+    /// Writes every original back and returns what could not be written. A
+    /// file that could not be written keeps its journal entry, so the next run
+    /// repairs it.
+    fn put_back(&mut self) -> Vec<String> {
+        let mut failed = Vec::new();
+        for (path, text) in self.saved.drain(..) {
+            if let Err(e) = std::fs::write(&path, &text) {
+                failed.push(format!(
+                    "could not restore {}: {e} — run `git checkout -- {}`",
+                    path.display(),
+                    path.display()
+                ));
+                continue;
+            }
+            let _ = std::fs::remove_file(journal_entry(&self.journal, &path));
+        }
+        let _ = std::fs::remove_dir(&self.journal);
+        failed
+    }
+
+    /// Puts the files back and checks each against its original.
+    fn finish(mut self) -> Result<(), String> {
+        let originals = self.saved.clone();
+        let mut failed = self.put_back();
+        for (path, text) in &originals {
+            match std::fs::read(path) {
+                Ok(now) if now == text.as_bytes() => {}
+                Ok(_) => failed.push(format!(
+                    "{} differs from its original after the restore",
+                    path.display()
+                )),
+                Err(e) => failed.push(format!("could not read {} back: {e}", path.display())),
+            }
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed.join("; "))
+        }
     }
 }
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        for (path, text) in self.saved.iter().rev() {
-            if let Err(e) = std::fs::write(path, text) {
-                eprintln!("!! could not restore {}: {e}", path.display());
-                eprintln!("!! run `git checkout -- {}`", path.display());
-                continue;
-            }
-            let _ = std::fs::remove_file(journal_entry(path));
+        for e in self.put_back() {
+            eprintln!("!! {e}");
         }
-        let _ = std::fs::remove_dir(journal_dir());
     }
 }
 
-#[derive(PartialEq)]
+/// Everything about the working tree a guard run could have changed and git
+/// can see: the status (untracked files included) and the full diff from
+/// `HEAD`. Taken after the clean pass and compared after every entry, so a
+/// mutated run that leaves anything behind — not only in the files it kept —
+/// stops the run.
+fn tree_fingerprint() -> Result<String, String> {
+    let run = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(repo_root())
+            .args(args)
+            .output()
+            .map_err(|e| format!("git {}: {e}", args.join(" ")))
+            .and_then(|o| {
+                if o.status.success() {
+                    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+                } else {
+                    Err(format!(
+                        "git {}: {}",
+                        args.join(" "),
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ))
+                }
+            })
+    };
+    Ok(format!(
+        "{}\n{}",
+        run(&["status", "--porcelain", "-uall"])?,
+        run(&["diff", "--binary", "HEAD"])?
+    ))
+}
+
+#[derive(Debug, PartialEq)]
 enum Verdict {
     Pass,
     Vacuous,
     AlreadyRed,
     Skip,
+    /// The entry could not be checked: its mutation no longer applies, a guard
+    /// matched no test, or the mutated source did not build. The run goes on.
+    Error(String),
 }
 
-/// The guards that currently FAIL, by filter.
+/// What runs one guard of a defect: the `cargo test` arguments and the
+/// guard's environment. Two entries that share a guard share this, which is
+/// how the clean pass runs each guard once.
+type GuardRun = (Vec<&'static str>, &'static [(&'static str, &'static str)]);
+
+fn guard_run(defect: &Defect, g: &Guard) -> GuardRun {
+    let mut args = vec!["test", "-p", g.package];
+    if !g.features.is_empty() {
+        args.extend(["--features", g.features]);
+    }
+    if g.release {
+        args.push("--release");
+    }
+    if g.lib_only {
+        // lumen-server is a binary crate; it has no lib target.
+        args.push("--lib");
+    }
+    if !g.test_target.is_empty() {
+        args.extend(["--test", g.test_target]);
+    }
+    args.extend([g.filter, "--", "--test-threads=1", "--exact"]);
+    args.extend(defect.extra);
+    (args, g.env)
+}
+
+/// Why a guard gave no verdict.
+#[derive(Debug, PartialEq)]
+enum GuardError {
+    /// The filter matched no test: a broken entry in this table, not a pass —
+    /// that mistake would silently turn the whole run green.
+    NoTest(String),
+    /// The test binary did not run, almost always because the source did not
+    /// build. On the clean tree that stops the run; with a mutation applied it
+    /// only means the mutation proves nothing.
+    DidNotRun(String),
+    /// cargo could not be started at all.
+    Spawn(String),
+}
+
+impl std::fmt::Display for GuardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoTest(m) | Self::DidNotRun(m) | Self::Spawn(m) => f.write_str(m),
+        }
+    }
+}
+
+/// Runs one guard: `Ok(true)` when it fails.
+fn run_guard(filter: &str, (args, env): &GuardRun) -> Result<bool, GuardError> {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(repo_root()).args(args);
+    // As `cargo xtask test` does: the disk KV tier would let one run's states
+    // feed the next, which is state outside the tree that the restore check
+    // cannot see.
+    if std::env::var_os("LUMEN_KV_DISK").is_none() {
+        cmd.env("LUMEN_KV_DISK", "0");
+    }
+    cmd.envs(env.iter().copied());
+    let out = cmd
+        .output()
+        .map_err(|e| GuardError::Spawn(format!("spawn cargo: {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if stdout.contains("running 1 test") {
+        return Ok(!out.status.success());
+    }
+    if stdout.contains("running 0 tests") {
+        return Err(GuardError::NoTest(format!(
+            "guard matched no test: {filter}"
+        )));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let first_error = stderr
+        .lines()
+        .find(|l| l.starts_with("error"))
+        .unwrap_or("no test output");
+    Err(GuardError::DidNotRun(format!(
+        "guard did not run: {filter}: {first_error}"
+    )))
+}
+
+/// Every distinct guard of `todo`, with the first entry that names it.
+fn distinct_guards<'a>(todo: &[&'a Defect]) -> Vec<(&'a Defect, &'a Guard)> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for d in todo {
+        for g in d.guards {
+            if seen.insert(guard_run(d, g)) {
+                out.push((*d, g));
+            }
+        }
+    }
+    out
+}
+
+/// How each guard does on the clean tree: `Ok(true)` red, `Ok(false)` green,
+/// `Err` a guard that matched no test.
+type CleanPass = BTreeMap<GuardRun, Result<bool, String>>;
+
+/// Every distinct guard of `todo` on the clean tree, once each. `Err` stops the
+/// run: the clean tree does not build, or cargo cannot be started.
 ///
 /// Every guard runs — no short-circuit. "At least one guard went red" is too
 /// weak a bar: a defect listing three guards where only one catches it would
-/// report red→green while the other two are decoration. The red phase demands
-/// that *each* listed guard fails, and names the ones that didn't.
-fn failing_guards(defect: &Defect) -> Result<Vec<&'static str>, String> {
-    let mut failing = Vec::new();
-    for g in defect.guards {
-        let mut cmd = Command::new("cargo");
-        cmd.current_dir(repo_root()).args(["test", "-p", g.package]);
-        if !g.features.is_empty() {
-            cmd.args(["--features", g.features]);
-        }
-        if g.release {
-            cmd.arg("--release");
-        }
-        if g.lib_only {
-            // lumen-server is a binary crate; it has no lib target.
-            cmd.arg("--lib");
-        }
-        if !g.test_target.is_empty() {
-            cmd.args(["--test", g.test_target]);
-        }
-        cmd.envs(g.env.iter().copied());
-        cmd.args([g.filter, "--", "--test-threads=1", "--exact"])
-            .args(defect.extra);
-        let out = cmd.output().map_err(|e| format!("spawn cargo: {e}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        // A filter that matched nothing is a broken entry in this table, not a
-        // pass — that mistake would silently turn the whole run green.
-        if !stdout.contains("running 1 test") {
-            return Err(format!("guard matched no test: {}", g.filter));
-        }
-        if !out.status.success() {
-            failing.push(g.filter);
-        }
+/// report red→green while the other two are decoration.
+fn clean_pass(label: &str, todo: &[&Defect]) -> Result<CleanPass, String> {
+    let guards = distinct_guards(todo);
+    println!(
+        "{label}: {} distinct guards for {} entries",
+        guards.len(),
+        todo.len()
+    );
+    let mut clean = CleanPass::new();
+    for (d, g) in guards {
+        let run = guard_run(d, g);
+        let started = Instant::now();
+        let result = match run_guard(g.filter, &run) {
+            Ok(red) => Ok(red),
+            Err(GuardError::NoTest(e)) => Err(e),
+            Err(e) => return Err(format!("{e} — on the clean tree")),
+        };
+        println!(
+            "  {:<5} {:>6.1}s {}",
+            match &result {
+                Ok(false) => "green",
+                Ok(true) => "RED",
+                Err(_) => "ERROR",
+            },
+            started.elapsed().as_secs_f64(),
+            g.filter
+        );
+        clean.insert(run, result);
     }
-    Ok(failing)
+    Ok(clean)
 }
 
 fn apply(defect: &Defect, restore: &mut Restore) -> Result<(), String> {
@@ -2880,7 +2926,7 @@ fn apply(defect: &Defect, restore: &mut Restore) -> Result<(), String> {
                 defect.name
             ));
         }
-        let path = file_for(defect, m);
+        let path = file_for(m);
         let text = restore
             .keep(&path)
             .map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -2900,31 +2946,50 @@ fn apply(defect: &Defect, restore: &mut Restore) -> Result<(), String> {
     Ok(())
 }
 
-fn check(defect: &Defect) -> Result<Verdict, String> {
-    if defect.needs_checkpoint && std::env::var_os("LUMEN_GEMMA4_MODEL_DIR").is_none() {
-        return Ok(Verdict::Skip);
+/// One entry: its guards green on the clean tree (from `clean`), red with the
+/// defect put back, and the tree as it was afterwards.
+///
+/// `Err` only when the run must stop: the tree could not be put back, or cargo
+/// could not be started. Everything else wrong with the entry is a
+/// [`Verdict::Error`].
+fn check(defect: &Defect, clean: &CleanPass) -> Result<Verdict, String> {
+    let mut red_already = Vec::new();
+    for g in defect.guards {
+        match clean.get(&guard_run(defect, g)) {
+            Some(Ok(false)) => {}
+            Some(Ok(true)) => red_already.push(g.filter),
+            Some(Err(e)) => return Ok(Verdict::Error(e.clone())),
+            None => return Ok(Verdict::Error(format!("{}: no clean run", g.filter))),
+        }
     }
-    if !failing_guards(defect)?.is_empty() {
+    if !red_already.is_empty() {
+        for f in &red_already {
+            eprintln!("  red on the clean tree: {f}");
+        }
         return Ok(Verdict::AlreadyRed);
     }
-    let still_green = {
-        let mut restore = Restore::new();
-        apply(defect, &mut restore)?;
-        let failing = failing_guards(defect)?;
-        // `restore` drops here, putting the source back even if the call above
-        // returned early with an error.
-        defect
-            .guards
-            .iter()
-            .map(|g| g.filter)
-            .filter(|f| !failing.contains(f))
-            .collect::<Vec<_>>()
-    };
-    if !failing_guards(defect)?.is_empty() {
-        return Err(format!(
-            "{}: source not restored cleanly — run `git status` and revert by hand",
-            defect.name
-        ));
+    let mut restore = Restore::new();
+    if let Err(e) = apply(defect, &mut restore) {
+        restore.finish()?;
+        return Ok(Verdict::Error(e));
+    }
+    let mut still_green = Vec::new();
+    let mut error = None;
+    for g in defect.guards {
+        match run_guard(g.filter, &guard_run(defect, g)) {
+            Ok(true) => {}
+            Ok(false) => still_green.push(g.filter),
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
+    }
+    restore.finish()?;
+    match error {
+        Some(GuardError::Spawn(e)) => return Err(e),
+        Some(e) => return Ok(Verdict::Error(e.to_string())),
+        None => {}
     }
     if still_green.is_empty() {
         Ok(Verdict::Pass)
@@ -2936,7 +3001,157 @@ fn check(defect: &Defect) -> Result<Verdict, String> {
     }
 }
 
-pub fn main(args: Vec<String>) -> ExitCode {
+/// This file, whose entry blocks `--changed` compares with the same file at
+/// the merge base. Read from the working tree when it runs, not compiled in,
+/// so a binary built before an edit still sees the edit.
+const SOURCE_PATH: &str = "xtask/src/red_green.rs";
+
+/// The entry blocks of a version of this file by name, and everything else
+/// before the unit tests with comment-only and blank lines dropped — the
+/// harness, whose change can alter any entry's verdict.
+fn split_source(src: &str) -> (BTreeMap<String, String>, String) {
+    let lines: Vec<&str> = src.lines().collect();
+    let end_of_code = lines
+        .iter()
+        .rposition(|l| *l == "#[cfg(test)]")
+        .unwrap_or(lines.len());
+    let start = lines.iter().position(|l| l.starts_with("static DEFECTS"));
+    let end = start.and_then(|s| (s..end_of_code).find(|&i| lines[i] == "];"));
+    let mut blocks = BTreeMap::new();
+    let mut harness = String::new();
+    let mut block: Option<(String, String)> = None;
+    for (i, line) in lines[..end_of_code].iter().enumerate() {
+        let in_table = matches!((start, end), (Some(s), Some(e)) if i > s && i < e);
+        if in_table {
+            if *line == "    Defect {" {
+                if let Some((name, text)) = block.take() {
+                    blocks.insert(name, text);
+                }
+                block = Some((String::new(), String::new()));
+            }
+            if let Some((name, text)) = block.as_mut() {
+                if name.is_empty()
+                    && let Some(n) = line.trim_start().strip_prefix("name: \"")
+                {
+                    *name = n.split('"').next().unwrap_or_default().to_string();
+                }
+                text.push_str(line);
+                text.push('\n');
+                continue;
+            }
+        } else if let Some((name, text)) = block.take() {
+            blocks.insert(name, text);
+        }
+        let code = line.trim();
+        if !code.is_empty() && !code.starts_with("//") {
+            harness.push_str(line);
+            harness.push('\n');
+        }
+    }
+    (blocks, harness)
+}
+
+/// What a change to this file means for the entries.
+#[derive(Debug, PartialEq)]
+enum TableHits {
+    /// The harness changed, so every entry's verdict may differ.
+    Harness,
+    /// These entries are new or their blocks changed.
+    Entries(BTreeSet<String>),
+}
+
+/// The entries `now` adds or changes against `base`.
+fn table_changes(base: &str, now: &str) -> TableHits {
+    let (base_blocks, base_harness) = split_source(base);
+    let (now_blocks, now_harness) = split_source(now);
+    if base_harness != now_harness {
+        return TableHits::Harness;
+    }
+    TableHits::Entries(
+        now_blocks
+            .iter()
+            .filter(|(name, text)| base_blocks.get(*name) != Some(*text))
+            .map(|(name, _)| name.clone())
+            .collect(),
+    )
+}
+
+/// The files a guard's test could be written in: its integration-test target,
+/// or the module files its test path names (`a::b::tests::t` → `src/a.rs`,
+/// `src/a/b.rs`, `src/a/b/tests.rs` and their `mod.rs` forms; a test at the
+/// crate root → `src/lib.rs` / `src/main.rs`).
+fn guard_files(g: &Guard, dir: &str) -> Vec<String> {
+    if !g.test_target.is_empty() {
+        let t = g.test_target;
+        return vec![
+            format!("{dir}/tests/{t}.rs"),
+            format!("{dir}/tests/{t}/main.rs"),
+        ];
+    }
+    let mut segs: Vec<&str> = g.filter.split("::").collect();
+    segs.pop();
+    let mut out = Vec::new();
+    if segs.first().is_none_or(|s| *s == "tests") {
+        out.push(format!("{dir}/src/lib.rs"));
+        out.push(format!("{dir}/src/main.rs"));
+    }
+    for k in 1..=segs.len() {
+        let m = segs[..k].join("/");
+        out.push(format!("{dir}/src/{m}.rs"));
+        out.push(format!("{dir}/src/{m}/mod.rs"));
+    }
+    out
+}
+
+/// Whether a change to `files` touches `d`: a file it mutates or a file its
+/// guard's test lives in. `dirs` maps a package to its directory.
+fn touches(d: &Defect, files: &BTreeSet<String>, dirs: &BTreeMap<String, String>) -> bool {
+    d.revert.iter().any(|m| files.contains(m.path))
+        || d.guards.iter().any(|g| {
+            dirs.get(g.package)
+                .is_some_and(|dir| guard_files(g, dir).iter().any(|f| files.contains(f)))
+        })
+}
+
+/// The entries `--changed=REV` runs, and a line saying why; `None` is all.
+fn changed_selection(rev: &str) -> Result<(String, Option<BTreeSet<&'static str>>), String> {
+    let cs = changes::ChangeSet::collect(rev)?;
+    let head = format!(
+        "--changed: {} file(s) changed since {} (merge base of {rev} and HEAD)",
+        cs.files.len(),
+        cs.short_base()
+    );
+    if let Some(f) = cs.files.iter().find(|f| changes::is_build_input(f)) {
+        return Ok((format!("{head}; {f} is a build input → every entry"), None));
+    }
+    let mut names = BTreeSet::new();
+    if cs.files.contains(SOURCE_PATH) {
+        let base = changes::show(&cs.base, SOURCE_PATH).unwrap_or_default();
+        let now = std::fs::read_to_string(repo_root().join(SOURCE_PATH))
+            .map_err(|e| format!("read {SOURCE_PATH}: {e}"))?;
+        match table_changes(&base, &now) {
+            TableHits::Harness => {
+                return Ok((format!("{head}; the harness changed → every entry"), None));
+            }
+            TableHits::Entries(hit) => {
+                names.extend(DEFECTS.iter().map(|d| d.name).filter(|n| hit.contains(*n)));
+            }
+        }
+    }
+    let dirs = changes::dirs(&changes::workspace_packages()?);
+    names.extend(
+        DEFECTS
+            .iter()
+            .filter(|d| touches(d, &cs.files, &dirs))
+            .map(|d| d.name),
+    );
+    Ok((head, Some(names)))
+}
+
+const USAGE: &str = "usage: cargo xtask red-green [--list] [--changed[=REV]] [--checkpoint] [NAME…] — \
+     the options narrow the entries; --list prints them instead of checking them";
+
+pub fn main(mut args: Vec<String>) -> ExitCode {
     // Before anything else, including --list: a tree left dirty by a killed run
     // must not survive a subsequent invocation, whatever that invocation was.
     match repair_interrupted_run() {
@@ -2949,47 +3164,135 @@ pub fn main(args: Vec<String>) -> ExitCode {
         }
     }
 
-    if args.iter().any(|a| a == "--list") {
-        for d in DEFECTS {
-            println!("{:<28} {}", d.name, d.symptom);
-        }
-        return ExitCode::SUCCESS;
+    let list = args.iter().any(|a| a == "--list");
+    args.retain(|a| a != "--list");
+    let changed = changes::take_flag(&mut args);
+    let checkpoint_only = args.iter().any(|a| a == "--checkpoint");
+    args.retain(|a| a != "--checkpoint");
+    let have_checkpoint = std::env::var_os("LUMEN_GEMMA4_MODEL_DIR").is_some();
+    if checkpoint_only && !have_checkpoint && !list {
+        eprintln!(
+            "--checkpoint runs the entries that load a real checkpoint; set \
+             LUMEN_GEMMA4_MODEL_DIR to the checkpoint's directory"
+        );
+        return ExitCode::from(2);
     }
 
     let wanted: BTreeSet<&str> = args.iter().map(String::as_str).collect();
     for name in &wanted {
+        if name.starts_with('-') {
+            eprintln!("unknown option {name:?}\n{USAGE}");
+            return ExitCode::from(2);
+        }
         if !DEFECTS.iter().any(|d| d.name == *name) {
             eprintln!("no such defect {name:?}; try `cargo xtask red-green --list`");
             return ExitCode::from(2);
         }
     }
-    let todo: Vec<&Defect> = DEFECTS
+    let mut todo: Vec<&Defect> = DEFECTS
         .iter()
         .filter(|d| wanted.is_empty() || wanted.contains(d.name))
+        .filter(|d| !checkpoint_only || d.needs_checkpoint)
         .collect();
-
-    let mut results = Vec::new();
-    for d in &todo {
-        println!("→ {}", d.name);
-        match check(d) {
-            Ok(v) => {
+    if let Some(rev) = &changed {
+        match changed_selection(rev) {
+            Ok((why, selected)) => {
+                println!("{why}");
+                if let Some(selected) = selected {
+                    todo.retain(|d| selected.contains(d.name));
+                }
                 println!(
-                    "  {}",
-                    match v {
-                        Verdict::Pass => "PASS",
-                        Verdict::Vacuous => "NO-OP",
-                        Verdict::AlreadyRed => "BROKEN",
-                        Verdict::Skip => "SKIP",
-                    }
+                    "  {} entries selected. A guard can depend on files its entry does not \
+                     name, so this narrows the run; the full run is the proof.\n",
+                    todo.len()
                 );
-                results.push((v, *d));
             }
             Err(e) => {
-                eprintln!("  ERROR {e}");
+                eprintln!("--changed: {e}");
                 return ExitCode::FAILURE;
             }
         }
     }
+    // After the selection, so `--list --changed` shows what a run would check.
+    if list {
+        for d in &todo {
+            println!("{:<28} {}", d.name, d.symptom);
+        }
+        return ExitCode::SUCCESS;
+    }
+    if todo.is_empty() {
+        println!("nothing to check");
+        return ExitCode::SUCCESS;
+    }
+
+    let runnable: Vec<&Defect> = todo
+        .iter()
+        .copied()
+        .filter(|d| have_checkpoint || !d.needs_checkpoint)
+        .collect();
+    let stop = |e: String| {
+        eprintln!("  FATAL {e}");
+        eprintln!("  stopping — check `git status` before anything else");
+        ExitCode::FAILURE
+    };
+    let clean = match clean_pass("clean tree", &runnable) {
+        Ok(c) => c,
+        Err(e) => return stop(e),
+    };
+    let fingerprint = match tree_fingerprint() {
+        Ok(f) => f,
+        Err(e) => return stop(e),
+    };
+
+    let mut results = Vec::new();
+    for d in &todo {
+        println!("→ {}", d.name);
+        let started = Instant::now();
+        let verdict = if d.needs_checkpoint && !have_checkpoint {
+            Ok(Verdict::Skip)
+        } else {
+            check(d, &clean)
+        };
+        let verdict = verdict.and_then(|v| match tree_fingerprint() {
+            Ok(f) if f == fingerprint => Ok(v),
+            Ok(_) => Err(format!(
+                "the working tree changed while checking {} — `git status` and \
+                 `git diff` show what the run left behind",
+                d.name
+            )),
+            Err(e) => Err(e),
+        });
+        match verdict {
+            Ok(v) => {
+                let secs = started.elapsed().as_secs_f64();
+                match &v {
+                    Verdict::Pass => println!("  PASS ({secs:.1}s)"),
+                    Verdict::Vacuous => println!("  NO-OP ({secs:.1}s)"),
+                    Verdict::AlreadyRed => println!("  BROKEN"),
+                    Verdict::Skip => println!("  SKIP"),
+                    Verdict::Error(e) => eprintln!("  ERROR {e}"),
+                }
+                results.push((v, *d));
+            }
+            Err(e) => return stop(e),
+        }
+    }
+
+    // Green was proved before the first mutation; prove it again after the
+    // last, so a run that left state outside the tree behind (a cache, a file
+    // under target/) shows here rather than as a later entry's false PASS.
+    let after = match clean_pass("\nclean tree again", &runnable) {
+        Ok(c) => c,
+        Err(e) => return stop(e),
+    };
+    let turned: Vec<&str> = distinct_guards(&runnable)
+        .into_iter()
+        .filter(|(d, g)| {
+            let run = guard_run(d, g);
+            clean.get(&run) != after.get(&run)
+        })
+        .map(|(_, g)| g.filter)
+        .collect();
 
     let width = todo.iter().map(|d| d.name.len()).max().unwrap_or(0);
     println!("\n{}", "=".repeat(78));
@@ -3000,23 +3303,250 @@ pub fn main(args: Vec<String>) -> ExitCode {
             Verdict::Vacuous => "GUARD IS VACUOUS",
             Verdict::AlreadyRed => "ALREADY RED",
             Verdict::Skip => "skipped (set LUMEN_GEMMA4_MODEL_DIR)",
+            Verdict::Error(_) => "ERROR (see above)",
         };
         println!("{:<width$}  {note}", d.name, width = width);
-        if matches!(v, Verdict::Vacuous | Verdict::AlreadyRed) {
+        if !matches!(v, Verdict::Pass | Verdict::Skip) {
             bad += 1;
         }
     }
+    for f in &turned {
+        println!("guard changed its result between the first and the last clean run: {f}");
+    }
     let ok = results.iter().filter(|(v, _)| *v == Verdict::Pass).count();
     let skipped = results.iter().filter(|(v, _)| *v == Verdict::Skip).count();
+    let errors = results
+        .iter()
+        .filter(|(v, _)| matches!(v, Verdict::Error(_)))
+        .count();
     print!("\n{ok}/{} verified red→green", results.len());
     if skipped > 0 {
         print!(", {skipped} skipped");
     }
+    if errors > 0 {
+        print!(", {errors} could not be checked");
+    }
     println!();
 
-    if bad > 0 {
+    if bad > 0 || !turned.is_empty() {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defect(name: &'static str) -> &'static Defect {
+        DEFECTS
+            .iter()
+            .find(|d| d.name == name)
+            .expect("an entry in the table")
+    }
+
+    /// A scratch directory of its own per test, so two tests never share files.
+    fn scratch(test: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("xtask-red-green-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Every mutation names a file that exists; a wrong path used to show only
+    /// when red-green reached that entry.
+    #[test]
+    fn every_mutation_names_a_file_that_exists() {
+        for d in DEFECTS {
+            for m in d.revert {
+                assert!(file_for(m).is_file(), "{}: {}", d.name, m.path);
+            }
+        }
+    }
+
+    /// Entries that share a guard share its clean run; the same guard with
+    /// different libtest arguments is a different run.
+    #[test]
+    fn a_guard_shared_by_entries_runs_once_on_the_clean_tree() {
+        const G: &[Guard] = &[core("a::tests::x"), core("a::tests::y")];
+        const ONE: Defect = Defect {
+            name: "one",
+            guards: G,
+            ..PLAIN
+        };
+        const TWO: Defect = Defect {
+            name: "two",
+            guards: &[core("a::tests::y")],
+            ..PLAIN
+        };
+        const IGNORED: Defect = Defect {
+            name: "ignored",
+            guards: &[core("a::tests::y")],
+            extra: &["--ignored"],
+            ..PLAIN
+        };
+        let runs: Vec<&str> = distinct_guards(&[&ONE, &TWO, &IGNORED])
+            .iter()
+            .map(|(d, g)| {
+                if d.name == "ignored" {
+                    "y --ignored"
+                } else {
+                    g.filter
+                }
+            })
+            .collect();
+        assert_eq!(runs, ["a::tests::x", "a::tests::y", "y --ignored"]);
+    }
+
+    /// The restore puts every file back as it was before the first mutation —
+    /// also a file mutated twice — and leaves no journal behind.
+    #[test]
+    fn a_restore_puts_every_file_back_and_proves_it() {
+        let dir = scratch("restore");
+        let (a, b) = (dir.join("a.rs"), dir.join("b.rs"));
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+        let journal = dir.join("journal");
+        let mut restore = Restore::journaled_in(journal.clone());
+        restore.keep(&a).unwrap();
+        std::fs::write(&a, "fn a() { first }\n").unwrap();
+        assert_eq!(restore.keep(&a).unwrap(), "fn a() { first }\n");
+        std::fs::write(&a, "fn a() { second }\n").unwrap();
+        restore.keep(&b).unwrap();
+        std::fs::write(&b, "fn b() { mutated }\n").unwrap();
+        assert_eq!(
+            std::fs::read_dir(&journal).unwrap().count(),
+            2,
+            "one journal entry a file, holding its original"
+        );
+        restore.finish().unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "fn a() {}\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "fn b() {}\n");
+        assert!(!journal.exists(), "the journal goes with a clean restore");
+
+        // A panic between the mutation and `finish` still restores.
+        let r = std::panic::catch_unwind(|| {
+            let mut restore = Restore::journaled_in(journal.clone());
+            restore.keep(&a).unwrap();
+            std::fs::write(&a, "broken").unwrap();
+            panic!("a guard run panicked");
+        });
+        assert!(r.is_err());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "fn a() {}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that cannot be written back is reported, not passed over, and
+    /// keeps its journal entry for the next run to repair.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_that_cannot_write_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("readonly");
+        let a = dir.join("a.rs");
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        let journal = dir.join("journal");
+        let mut restore = Restore::journaled_in(journal.clone());
+        restore.keep(&a).unwrap();
+        std::fs::write(&a, "mutated").unwrap();
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let writable = std::fs::OpenOptions::new().write(true).open(&a).is_ok();
+        let result = restore.finish();
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if writable {
+            // Root ignores the mode, so there is no unwritable file to test with.
+            eprintln!("skipped: this user can write a read-only file");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let err = result.unwrap_err();
+        assert!(err.contains("could not restore"), "{err}");
+        assert!(err.contains("differs from its original"), "{err}");
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A guard's test is looked for in the files its module path names.
+    #[test]
+    fn a_guard_is_found_in_the_files_its_test_path_names() {
+        let lib = guard_files(&core("a::b::tests::t"), "crates/c");
+        for f in [
+            "crates/c/src/a.rs",
+            "crates/c/src/a/b.rs",
+            "crates/c/src/a/b/mod.rs",
+            "crates/c/src/a/b/tests.rs",
+        ] {
+            assert!(lib.contains(&f.to_string()), "{f} in {lib:?}");
+        }
+        assert!(!lib.contains(&"crates/c/src/lib.rs".to_string()));
+        let root = guard_files(&core("tests::t"), "crates/c");
+        assert!(root.contains(&"crates/c/src/lib.rs".to_string()));
+        let target = guard_files(&srv_test("wire", "t"), "crates/s");
+        assert_eq!(
+            target,
+            ["crates/s/tests/wire.rs", "crates/s/tests/wire/main.rs"]
+        );
+    }
+
+    /// An entry is touched by the file it mutates or the file its guard is in,
+    /// and by nothing else.
+    #[test]
+    fn an_entry_is_touched_by_its_file_or_its_guards_file() {
+        let d = defect("lark-opener");
+        let dirs: BTreeMap<String, String> =
+            [("lumen-mlx".to_string(), "crates/lumen-mlx".to_string())].into();
+        let touched = |files: &[&str]| {
+            let files: BTreeSet<String> = files.iter().map(|f| f.to_string()).collect();
+            touches(d, &files, &dirs)
+        };
+        assert!(touched(&["crates/lumen-mlx/src/grammar.rs"]));
+        assert!(touched(&["crates/lumen-mlx/src/grammar/tests.rs"]));
+        assert!(!touched(&[
+            "crates/lumen-mlx/src/gemma4_moe.rs",
+            "docs/x.md"
+        ]));
+    }
+
+    /// The table is read back from this file's own source: every entry, by
+    /// name, and nothing else.
+    #[test]
+    fn every_entry_block_is_found_in_the_source() {
+        let source = std::fs::read_to_string(repo_root().join(SOURCE_PATH)).unwrap();
+        let (blocks, harness) = split_source(&source);
+        assert_eq!(blocks.len(), DEFECTS.len());
+        for d in DEFECTS {
+            assert!(blocks.contains_key(d.name), "{}", d.name);
+        }
+        assert!(harness.contains("fn check(defect"));
+        assert!(!harness.contains("fn every_entry_block_is_found_in_the_source"));
+    }
+
+    /// A changed or added block selects its entry; a code change outside the
+    /// table is the harness and selects every entry; comments and the unit
+    /// tests select nothing.
+    #[test]
+    fn a_changed_block_selects_its_entry_and_the_harness_selects_all() {
+        let base = "use x;\nstatic DEFECTS: &[Defect] = &[\n    Defect {\n        name: \"a\",\n        \
+                    symptom: \"s\",\n    },\n    Defect {\n        name: \"b\",\n    },\n];\n\
+                    fn check() {}\n";
+        let entries =
+            |names: &[&str]| TableHits::Entries(names.iter().map(|n| n.to_string()).collect());
+        assert_eq!(table_changes(base, base), entries(&[]));
+        let edited = base.replace("symptom: \"s\"", "symptom: \"t\"");
+        assert_eq!(table_changes(base, &edited), entries(&["a"]));
+        let added = base.replace("];\n", "    Defect {\n        name: \"c\",\n    },\n];\n");
+        assert_eq!(table_changes(base, &added), entries(&["c"]));
+        let commented = base.replace("fn check", "// why\n\nfn check");
+        assert_eq!(table_changes(base, &commented), entries(&[]));
+        let tests = format!("{base}#[cfg(test)]\nmod tests {{ fn t() {{}} }}\n");
+        assert_eq!(table_changes(base, &tests), entries(&[]));
+        let harness = base.replace("fn check() {}", "fn check() { x }");
+        assert_eq!(table_changes(base, &harness), TableHits::Harness);
+        assert_eq!(
+            table_changes("", base),
+            TableHits::Harness,
+            "no file at the base"
+        );
     }
 }
