@@ -2247,9 +2247,11 @@ static DEFECTS: &[Defect] = &[
             find: "inv[0] = metal::precise::rsqrt(acc / axis_size + eps);",
             replace: "inv[0] = metal::precise::rsqrt(acc / axis_size); // defect: no epsilon",
         }],
-        guards: &[mlx(
-            "gemma4_norm_kernels::tests::the_kernels_are_the_composed_ops_to_the_bit",
-        )],
+        // One header serves both: the q/k/v kernel norms its heads with it too.
+        guards: &[
+            mlx("gemma4_norm_kernels::tests::the_kernels_are_the_composed_ops_to_the_bit"),
+            mlx("gemma4_qkv_kernel::tests::the_kernel_is_the_composed_norms_and_rope_to_the_bit"),
+        ],
         ..PLAIN
     },
     Defect {
@@ -2313,8 +2315,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "the decoder layers kept the composed glue although the norm kernels were on, so the flag changed nothing",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/gemma4_moe.rs",
-            find: "let norm_kernels = crate::gemma4_norm_kernels::enabled()",
-            replace: "let norm_kernels = false && crate::gemma4_norm_kernels::enabled() // defect: never chosen",
+            find: "let norm_kernels = takes_norm_kernels(",
+            replace: "let norm_kernels = false && takes_norm_kernels( // defect: never chosen",
         }],
         guards: &[mlx_checkpoint(
             "gemma4_moe::imp::tests::norm_kernels_give_the_default_paths_logits_to_the_bit",
@@ -2328,8 +2330,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "the decoder layers ran the norm kernels although the flag was off, so the default path was not the composed ops the flag promised",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/gemma4_moe.rs",
-            find: "let norm_kernels = crate::gemma4_norm_kernels::enabled()",
-            replace: "let norm_kernels = (true || crate::gemma4_norm_kernels::enabled()) // defect: runs while off",
+            find: "glue::enabled(),",
+            replace: "true, // defect: runs while off",
         }],
         guards: &[mlx_checkpoint(
             "gemma4_moe::imp::tests::norm_kernels_give_the_default_paths_logits_to_the_bit",
@@ -2343,8 +2345,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "the decoder layers took the norm-kernel path on a prefill chunk, which the kernels refuse, so every prompt longer than a verify block failed with the kernels on",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/gemma4_moe.rs",
-            find: "&& crate::gemma4_norm_kernels::serves(&h);",
-            replace: "; // defect: not limited to decode-sized passes",
+            find: "glue::serves(&h),",
+            replace: "true, // defect: not limited to decode-sized passes",
         }],
         guards: &[mlx_checkpoint(
             "gemma4_moe::imp::tests::norm_kernels_give_the_default_paths_logits_to_the_bit",
@@ -2453,8 +2455,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "the decoder layers kept the composed router although the route kernel was on, so the flag changed nothing",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/gemma4_moe.rs",
-            find: "let routed = if self.route_kernel_ok && crate::gemma4_route_kernel::enabled() {",
-            replace: "let routed = if false && self.route_kernel_ok && crate::gemma4_route_kernel::enabled() { // defect: never chosen",
+            find: "let routed = if takes_route_kernel(",
+            replace: "let routed = if false && takes_route_kernel( // defect: never chosen",
         }],
         guards: &[mlx_checkpoint(
             "gemma4_moe::imp::tests::the_route_kernel_gives_the_composed_routers_logits_to_the_bit",
@@ -2468,8 +2470,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "the decoder layers ran the route kernel although its flag was off, so the composed router the flag promised never ran",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/gemma4_moe.rs",
-            find: "let routed = if self.route_kernel_ok && crate::gemma4_route_kernel::enabled() {",
-            replace: "let routed = if self.route_kernel_ok { // defect: runs while off",
+            find: "crate::gemma4_route_kernel::enabled(),",
+            replace: "true, // defect: runs while off",
         }],
         guards: &[mlx_checkpoint(
             "gemma4_moe::imp::tests::the_route_kernel_gives_the_composed_routers_logits_to_the_bit",
@@ -2561,8 +2563,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "the attention kept the composed norms and RoPE although the q/k/v kernel was on, so the flag changed nothing",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/gemma4_moe.rs",
-            find: "&& crate::gemma4_qkv_kernel::enabled()",
-            replace: "&& false && crate::gemma4_qkv_kernel::enabled() // defect: never chosen",
+            find: "let qkv_kernel = takes_qkv_kernel(",
+            replace: "let qkv_kernel = false && takes_qkv_kernel( // defect: never chosen",
         }],
         guards: &[mlx_checkpoint(
             "gemma4_moe::imp::tests::the_qkv_kernel_gives_the_composed_attention_inputs_logits_to_the_bit",
@@ -2576,8 +2578,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "the attention handed a verify block of several rows to the q/k/v kernel, which takes one row (MLX's single-row RoPE), so every MTP verify pass failed with the kernel on",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/gemma4_moe.rs",
-            find: "let qkv_kernel = l == 1",
-            replace: "let qkv_kernel = l >= 1 // defect: not limited to one-row passes",
+            find: "                b,\n                l,\n",
+            replace: "                b,\n                1, // defect: not limited to one-row passes\n",
         }],
         guards: &[mlx_checkpoint(
             "gemma4_moe::imp::tests::the_qkv_kernel_gives_the_composed_attention_inputs_logits_to_the_bit",
@@ -2599,6 +2601,123 @@ static DEFECTS: &[Defect] = &[
         )],
         needs_checkpoint: true,
         extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-norm-kernel-choice-ignores-the-flag",
+        symptom: "the choice of the norm kernels did not ask their flag, so LUMEN_GEMMA4_NORM_KERNELS=0 kept them and the composed ops the flag promises never ran",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "flag_on && !glue_fused && weights_ok",
+            replace: "(true || flag_on) && !glue_fused && weights_ok /* defect: the flag is not asked */",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::the_norm_kernels_run_only_when_every_condition_holds",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-norm-kernel-choice-ignores-what-they-serve",
+        symptom: "the choice of the norm kernels did not ask whether they serve the pass, so a prefill chunk went to kernels that refuse it and every prompt longer than a verify block failed",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "&& !breakdown && serves",
+            replace: "&& !breakdown /* defect: what they serve is not asked */",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::the_norm_kernels_run_only_when_every_condition_holds",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-norm-kernel-choice-hides-the-opt-in-slots",
+        symptom: "with the norm kernels on, a decode pass never read LUMEN_GEMMA4_FUSE_PRE_POST_NORM_DENSE_MLP, ..._NORM_ROUTING_EXPERTS or ..._LAYER_EPILOGUE: the kernels compute the norms those slots fold, so turning one on measured nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "!glue_fused && weights_ok",
+            replace: "weights_ok /* defect: the opt-in slots are not asked */",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::the_norm_kernels_run_only_when_every_condition_holds",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-norm-kernel-choice-misses-the-epilogue-slot",
+        symptom: "the norm kernels stepped aside for two of the three opt-in slots that fold a norm of their glue and not for the epilogue slot, so LUMEN_GEMMA4_FUSE_LAYER_EPILOGUE still did nothing on decode",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "|| gemma4_layer_epilogue_fuse_enabled()",
+            replace: "|| false // defect: the epilogue slot is not asked",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::each_opt_in_glue_slot_turns_the_norm_kernels_aside",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-norm-kernels-accept-a-prefill-chunk",
+        symptom: "the norm kernels' limits let any number of rows through, so a prefill chunk took the decode-sized kernel path, whose bit-identity the tests check up to MAX_ROWS rows only, instead of the composed ops",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_norm_kernels.rs",
+            find: "(1..=MAX_ROWS).contains(&rows) && hidden % 4 == 0",
+            replace: "(1..).contains(&rows) /* defect: any number of rows */ && hidden % 4 == 0",
+        }],
+        guards: &[mlx(
+            "gemma4_norm_kernels::tests::what_the_kernels_cannot_take_is_an_error",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-route-kernel-choice-ignores-the-flag",
+        symptom: "the choice of the route kernel did not ask its flag, so the kernel, off by default, ran on every decode step and the composed router the flag promises never did",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "flag_on && router_ok",
+            replace: "(true || flag_on) && router_ok /* defect: the flag is not asked */",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::the_route_kernel_runs_only_with_its_flag_on_and_a_router_it_serves",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-qkv-kernel-choice-ignores-the-flag",
+        symptom: "the choice of the q/k/v kernel did not ask its flag, so LUMEN_GEMMA4_QKV_KERNEL=0 kept the kernel and the composed norms and RoPE never ran",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "flag_on && layers_ok && !timing",
+            replace: "(true || flag_on) && layers_ok && !timing /* defect: the flag is not asked */",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::the_qkv_kernel_runs_only_on_a_one_row_pass_with_its_flag_on",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-qkv-kernel-choice-takes-verify-blocks",
+        symptom: "the choice of the q/k/v kernel let a pass of several rows through, so an MTP verify block went to the one-row kernel, which refuses it, and every verify pass failed",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "batch == 1 && rows == 1 && bf16",
+            replace: "batch == 1 && rows >= 1 && bf16 /* defect: not limited to one-row passes */",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::the_qkv_kernel_runs_only_on_a_one_row_pass_with_its_flag_on",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "stage-profile-pass-outlives-its-guard",
+        symptom: "the stage profiler's flag stayed set after a profiled decode step, so a later batched decode, which does not begin a pass, synced at every stage and charged its stages to a step it was no part of",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/stage_profile.rs",
+            find: "ACTIVE.with(|a| a.set(self.was_active));",
+            replace: "let _ = self.was_active; // defect: the flag outlives the pass",
+        }],
+        guards: &[mlx(
+            "stage_profile::tests::marks_after_the_pass_drops_are_not_recorded",
+        )],
         ..PLAIN
     },
 ];

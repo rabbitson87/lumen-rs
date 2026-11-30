@@ -138,6 +138,9 @@ Fuse the expert gather + GLU. Output-identical.
 Fuse the per-layer epilogue. Default OFF — opt-in; land path is enable,
  measure, promote if positive.
 
+ The norm kernels (`LUMEN_GEMMA4_NORM_KERNELS`, on by default) compute the epilogue
+ themselves, so while this is on every pass keeps the composed ops, where the slot runs.
+
 ### `LUMEN_GEMMA4_FUSE_NORM_ROUTING_EXPERTS`
 
 *Optimization, default off.*
@@ -145,12 +148,19 @@ Fuse the per-layer epilogue. Default OFF — opt-in; land path is enable,
 Fold the pre/post norms into the fused routing+experts path. Default OFF —
  opt-in; land path is enable, measure, promote if positive.
 
+ The norm kernels (`LUMEN_GEMMA4_NORM_KERNELS`, on by default) compute these norms
+ themselves, so while this is on every pass keeps the composed ops, where the slot runs
+ (on affine 4-bit experts; other experts keep the composed ops without it).
+
 ### `LUMEN_GEMMA4_FUSE_PRE_POST_NORM_DENSE_MLP`
 
 *Optimization, default off.*
 
 Fold the pre/post RMSNorm into the dense-MLP fusion. Default OFF — opt-in;
  land path is enable, measure, promote if positive.
+
+ The norm kernels (`LUMEN_GEMMA4_NORM_KERNELS`, on by default) compute these norms
+ themselves, so while this is on every pass keeps the composed ops, where the slot runs.
 
 ### `LUMEN_GEMMA4_FUSE_ROUTER`
 
@@ -183,6 +193,10 @@ Run the norm-and-residual glue of each Gemma 4 decoder layer as two Metal kernel
  sum, the feed-forward norm, the residual add, the layer scalar and the next layer's input
  norm). Twelve dispatches a layer become two. Bit for bit what the composed ops give.
  Decode-sized passes only (an MTP verify block too); a prefill chunk keeps the composed ops.
+ So does every pass while one of the opt-in slots that fold a norm of this glue is on
+ (`LUMEN_GEMMA4_FUSE_PRE_POST_NORM_DENSE_MLP`, `LUMEN_GEMMA4_FUSE_NORM_ROUTING_EXPERTS`,
+ `LUMEN_GEMMA4_FUSE_LAYER_EPILOGUE`): the kernels compute those norms themselves, so under
+ them the slot would never run.
 
  On by default: a decode token 0.45 ms (2.8%) faster on gemma-4-26b-a4b NVFP4 (M3 Max,
  12 same-process ABBA blocks, paired standard error 0.017 ms), 301 fewer dispatches a token,
