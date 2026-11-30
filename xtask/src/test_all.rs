@@ -37,7 +37,8 @@
 //! them enabled is slower by roughly an order of magnitude on the GPU
 //! harnesses; a run without them says nothing about buffer bounds.
 
-use crate::repo_root;
+use crate::{changes, repo_root};
+use std::collections::BTreeSet;
 use std::process::{Command, ExitCode};
 
 const FEATURES: &str = "lumen-mlx/mlx-native";
@@ -100,13 +101,116 @@ fn report_effective_cases() {
     }
 }
 
+/// What a run covers.
+enum Run {
+    /// The whole workspace, every kernel file.
+    Full,
+    /// `--changed`: the cargo arguments that pick the members to test, and
+    /// the kernel files to re-check (`None` for all of them).
+    Narrowed {
+        selection: Vec<String>,
+        kernel_files: Option<BTreeSet<String>>,
+    },
+    /// `--changed`, and nothing a Rust test reads changed.
+    Nothing,
+}
+
+/// The kernel launcher: a change to it can break any kernel, so it re-checks
+/// them all.
+const KERNEL_LAUNCHER: &str = "crates/lumen-mlx/src/metal_kernel.rs";
+
+/// What `--changed=REV` makes the suite run, printed as it is decided.
+fn narrowed(rev: &str) -> Result<Run, String> {
+    let cs = changes::ChangeSet::collect(rev)?;
+    let pkgs = changes::workspace_packages()?;
+    let (scope, unread) = changes::test_scope(&cs.files, &pkgs, &changes::rust_sources_naming)?;
+    eprintln!(
+        "--changed: {} file(s) changed since {} (merge base of {rev} and HEAD)",
+        cs.files.len(),
+        cs.short_base()
+    );
+    if !unread.is_empty() {
+        eprintln!(
+            "  no Rust source names these, so no test reads them: {}",
+            unread.join(", ")
+        );
+    }
+    Ok(match scope {
+        changes::Scope::Everything(f) => {
+            eprintln!("  {f} reaches every crate → the whole suite");
+            Run::Full
+        }
+        changes::Scope::Nothing => Run::Nothing,
+        changes::Scope::Packages(packages) => {
+            let all_kernels = cs
+                .files
+                .iter()
+                .find(|f| *f == KERNEL_LAUNCHER || changes::is_build_input(f));
+            eprintln!(
+                "  testing {}",
+                packages.iter().cloned().collect::<Vec<_>>().join(", ")
+            );
+            if let Some(f) = all_kernels {
+                eprintln!("  {f} changed → every kernel file is re-checked");
+            }
+            Run::Narrowed {
+                selection: package_args(Some(&packages), &pkgs),
+                kernel_files: all_kernels.is_none().then(|| cs.files.clone()),
+            }
+        }
+    })
+}
+
+/// The cargo arguments that pick the members of a run, and the feature flag
+/// when one of them can take it: cargo refuses `--features dep/feature` for a
+/// selection where no package has that dependency.
+fn package_args(packages: Option<&BTreeSet<String>>, pkgs: &[changes::Package]) -> Vec<String> {
+    let Some(packages) = packages else {
+        return ["--workspace", "--features", FEATURES]
+            .map(String::from)
+            .to_vec();
+    };
+    let mut args: Vec<String> = packages
+        .iter()
+        .flat_map(|p| ["-p".to_string(), p.clone()])
+        .collect();
+    let owner = FEATURES.split('/').next().unwrap_or(FEATURES);
+    let takes_feature = pkgs
+        .iter()
+        .filter(|p| packages.contains(&p.name))
+        .any(|p| p.name == owner || p.deps.iter().any(|d| d == owner));
+    if takes_feature {
+        args.extend(["--features".to_string(), FEATURES.to_string()]);
+    }
+    args
+}
+
 pub fn main(args: Vec<String>) -> ExitCode {
     let validate = args.iter().any(|a| a == "--validate");
     let _ = std::fs::remove_file(cases_file());
-    let args: Vec<String> = args.into_iter().filter(|a| a != "--validate").collect();
+    let mut args: Vec<String> = args.into_iter().filter(|a| a != "--validate").collect();
+    let run = match changes::take_flag(&mut args).map(|rev| narrowed(&rev)) {
+        None => Run::Full,
+        Some(Ok(run)) => run,
+        Some(Err(e)) => {
+            eprintln!("--changed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (selection, kernel_files) = match run {
+        Run::Full => (package_args(None, &[]), None),
+        Run::Narrowed {
+            selection,
+            kernel_files,
+        } => (selection, kernel_files),
+        Run::Nothing => {
+            eprintln!("  nothing a Rust test reads changed — no tests to run");
+            return ExitCode::SUCCESS;
+        }
+    };
 
     let mut cmd = Command::new("cargo");
-    cmd.args(["test", "--workspace", "--features", FEATURES, "--release"]);
+    cmd.arg("test").args(&selection).arg("--release");
     // Anything before `--` is a cargo argument (`-p`, `--test`, a filter);
     // libtest options go after it, alongside the thread pin.
     let (cargo_args, test_args) = match args.iter().position(|a| a == "--") {
@@ -141,8 +245,8 @@ pub fn main(args: Vec<String>) -> ExitCode {
     }
 
     eprintln!(
-        "running: cargo test --workspace --features {FEATURES} --release{} -- \
-         --test-threads=1{}",
+        "running: cargo test {} --release{} -- --test-threads=1{}",
+        selection.join(" "),
         cargo_args
             .iter()
             .map(|a| format!(" {a}"))
@@ -165,7 +269,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
                 );
                 return ExitCode::SUCCESS;
             }
-            if oldest_metal_kernel_pass(validate) {
+            if oldest_metal_kernel_pass(validate, kernel_files.as_ref()) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
@@ -201,12 +305,15 @@ const OLDEST_METAL: &str = "3.1";
 /// weights are not. What counts is what ran (see [`kernel_coverage_gaps`]).
 /// `metal_kernel`'s probe test checks that the variable took effect; an MLX
 /// build from before the override would otherwise pass this vacuously.
-fn oldest_metal_kernel_pass(validate: bool) -> bool {
+///
+/// `only` narrows the pass to the kernel files among those (a `--changed`
+/// run); the pass then builds just the members that hold them.
+fn oldest_metal_kernel_pass(validate: bool, only: Option<&BTreeSet<String>>) -> bool {
     eprintln!(
         "\n── run-time kernels as macOS 14 compiles them \
          (MLX_METAL_LANGUAGE_VERSION={OLDEST_METAL}) ──"
     );
-    let files = match kernel_files() {
+    let mut files = match kernel_files() {
         Ok(f) if !f.is_empty() => f,
         Ok(_) => {
             eprintln!("no file builds a run-time kernel (`MetalKernel::new`) — nothing to check");
@@ -217,7 +324,31 @@ fn oldest_metal_kernel_pass(validate: bool) -> bool {
             return false;
         }
     };
-    let listed = match list_lib_tests() {
+    if let Some(only) = only {
+        files.retain(|f| only.contains(f));
+        if files.is_empty() {
+            eprintln!("no changed file builds a run-time kernel — nothing to re-check");
+            return true;
+        }
+    }
+    let selection = match only {
+        None => package_args(None, &[]),
+        Some(_) => match changes::workspace_packages() {
+            Ok(pkgs) => {
+                let owners: BTreeSet<String> = files
+                    .iter()
+                    .filter_map(|f| changes::package_of(f, &pkgs))
+                    .map(|p| p.name.clone())
+                    .collect();
+                package_args(Some(&owners), &pkgs)
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return false;
+            }
+        },
+    };
+    let listed = match list_lib_tests(&selection) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("could not list the tests: {e}");
@@ -270,23 +401,18 @@ fn oldest_metal_kernel_pass(validate: bool) -> bool {
     }
 
     let mut cmd = Command::new("cargo");
-    cmd.args([
-        "test",
-        "--workspace",
-        "--features",
-        FEATURES,
-        "--release",
-        "--lib",
-    ])
-    .args([
-        "--",
-        "--test-threads=1",
-        "--include-ignored",
-        "--nocapture",
-        "--exact",
-    ])
-    .args(&names)
-    .env("MLX_METAL_LANGUAGE_VERSION", OLDEST_METAL);
+    cmd.arg("test")
+        .args(&selection)
+        .args(["--release", "--lib"])
+        .args([
+            "--",
+            "--test-threads=1",
+            "--include-ignored",
+            "--nocapture",
+            "--exact",
+        ])
+        .args(&names)
+        .env("MLX_METAL_LANGUAGE_VERSION", OLDEST_METAL);
     if validate {
         for (k, v) in VALIDATION_ENV {
             cmd.env(k, v);
@@ -435,16 +561,11 @@ fn kernel_files() -> Result<Vec<String>, String> {
 
 /// Every lib test's full path, ignored ones included, from the same build the
 /// main run used (so listing compiles nothing new).
-fn list_lib_tests() -> Result<Vec<String>, String> {
+fn list_lib_tests(selection: &[String]) -> Result<Vec<String>, String> {
     let out = Command::new("cargo")
-        .args([
-            "test",
-            "--workspace",
-            "--features",
-            FEATURES,
-            "--release",
-            "--lib",
-        ])
+        .arg("test")
+        .args(selection)
+        .args(["--release", "--lib"])
         .args(["--", "--list", "--include-ignored"])
         .output()
         .map_err(|e| e.to_string())?;
@@ -580,6 +701,41 @@ mod tests {
             gaps[0]
         );
         assert!(gaps[1].contains("`d` never ran"), "{}", gaps[1]);
+    }
+
+    /// A narrowed run names its members, and passes the feature only when one
+    /// of them is the feature's crate or depends on it — cargo refuses it
+    /// otherwise.
+    #[test]
+    fn a_narrowed_run_passes_the_feature_only_where_cargo_takes_it() {
+        let pkg = |name: &str, deps: &[&str]| changes::Package {
+            name: name.into(),
+            dir: format!("crates/{name}"),
+            deps: deps.iter().map(|d| d.to_string()).collect(),
+            vendored: Vec::new(),
+        };
+        let pkgs = [
+            pkg("lumen-mlx", &[]),
+            pkg("lumen-server", &["lumen-mlx"]),
+            pkg("xtask", &[]),
+        ];
+        let args = |names: &[&str]| {
+            let set: BTreeSet<String> = names.iter().map(|n| n.to_string()).collect();
+            package_args(Some(&set), &pkgs)
+        };
+        assert_eq!(args(&["xtask"]), ["-p", "xtask"]);
+        assert_eq!(
+            args(&["lumen-server"]),
+            ["-p", "lumen-server", "--features", FEATURES]
+        );
+        assert_eq!(
+            args(&["lumen-mlx", "xtask"]),
+            ["-p", "lumen-mlx", "-p", "xtask", "--features", FEATURES]
+        );
+        assert_eq!(
+            package_args(None, &[]),
+            ["--workspace", "--features", FEATURES]
+        );
     }
 
     /// The validation layers are only useful if they are actually the ones
