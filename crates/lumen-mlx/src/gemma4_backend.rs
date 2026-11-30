@@ -36,23 +36,6 @@ pub(crate) mod imp {
     use crate::jinja_chat::imp::{JinjaChatTemplate, JinjaRenderOptions};
     use llguidance::ParserFactory;
 
-    /// Phase B (v0.6.0) — env gate for the runtime logit-correction kernel.
-    ///
-    /// Off by default. When set to a truthy value AND the model directory
-    /// has a valid `logit_corrections.bin` sidecar, the backend captures
-    /// `h_for_lm_head` at each decode step and applies per-critical-token
-    /// corrections immediately after the CPU pull, before any masks
-    /// (grammar, EOS guard, DRY) modify the logit buffer.
-    ///
-    /// Falsy values (`0`, `false`, empty): no capture, no correction —
-    /// bit-identical to v0.5.x decode.
-    fn gemma4_critical_logit_correction_enabled() -> bool {
-        match std::env::var("LUMEN_GEMMA4_CRITICAL_LOGIT_CORRECTION").ok() {
-            Some(s) => !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false"),
-            None => false,
-        }
-    }
-
     lumen_flags::flag! {
         /// Disable overlap scheduling on the sampled decode path, restoring the
         /// original fully-synchronous order. Default OFF, i.e. overlap is on.
@@ -872,7 +855,7 @@ pub(crate) mod imp {
         /// successful load so the very next `forward_array_*` stashes
         /// `h_for_lm_head` for the correction step.
         fn correction_table(&self) -> Option<Arc<CorrectionTable>> {
-            if !gemma4_critical_logit_correction_enabled() {
+            if !crate::gemma4_critical_correction::enabled() {
                 return None;
             }
             let cached = self

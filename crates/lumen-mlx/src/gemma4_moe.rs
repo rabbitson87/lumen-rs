@@ -3412,20 +3412,29 @@ pub(crate) mod imp {
                 resolve_embed_tokens(&weights, &cfg, "language_model.model.embed_tokens")?;
             // A critical-logit correction sidecar holds `W_bf16 - W_q` for the head this
             // checkpoint ships; added to a 4-bit copy's logits it would correct the wrong error.
-            let correction_sidecar = model_dir
-                .join(crate::gemma4_critical_correction::SIDECAR_FILENAME)
-                .exists();
+            // It only matters when the backend will apply it (the same switch it reads).
+            let correction_sidecar = crate::gemma4_critical_correction::enabled()
+                && model_dir
+                    .join(crate::gemma4_critical_correction::SIDECAR_FILENAME)
+                    .exists();
             if correction_sidecar && lm_head::lm_head_4bit::get() {
                 eprintln!(
-                    "[gemma4-load] LM head: {} is calibrated to the checkpoint's own head; \
-                     keeping it, no 4-bit copy",
+                    "[gemma4-load] LM head: {} is applied (LUMEN_GEMMA4_CRITICAL_LOGIT_CORRECTION) \
+                     and fitted to the checkpoint's own head; keeping it, no 4-bit copy",
                     crate::gemma4_critical_correction::SIDECAR_FILENAME
                 );
             }
             let lm_head_4bit = if lm_head::lm_head_4bit::get() && !correction_sidecar {
                 let started = Instant::now();
-                let copy = lm_head::build(&embed_tokens, LM_HEAD_4BIT_FORMAT)
-                    .context("load: build the 4-bit LM head copy")?;
+                // The copy is only a cheaper read: if it cannot be built, the model keeps its
+                // own head rather than failing to load.
+                let copy = lm_head::build(&embed_tokens, LM_HEAD_4BIT_FORMAT).unwrap_or_else(|e| {
+                    eprintln!(
+                        "[gemma4-load] LM head: the 4-bit copy could not be built, keeping the \
+                         checkpoint's head: {e:#}"
+                    );
+                    None
+                });
                 match &copy {
                     Some(copy) => eprintln!(
                         "[gemma4-load] LM head: 4-bit copy ({}), {:.1} MB, built in {:.2} s",
