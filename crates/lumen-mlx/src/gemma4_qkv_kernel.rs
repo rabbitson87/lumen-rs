@@ -14,14 +14,19 @@
 //! the two products of each output in one statement, as that kernel writes them. The outputs are
 //! therefore MLX's bit for bit, which the tests compare; that is why the flag is an
 //! `Optimization`. One-row passes only (MLX's `rope_single` is the one-row kernel; a verify block
-//! runs the strided `rope`): anything else keeps the composed ops.
+//! runs the strided `rope`), of head widths [`accepts`] states: anything else keeps the composed
+//! ops, [`norms_composed`] then [`rope_composed`]. The default path calls those two, so the tests
+//! compare the kernel against the ops it runs rather than against a copy of them.
 
 use std::cell::OnceCell;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use mlx_rs::{Array, Dtype};
 
+use crate::gemma4_norm_kernels::ROW_INV_RMS;
 use crate::metal_kernel::{MetalKernel, MetalKernelConfig};
+use crate::native_norm::rms_norm;
+use crate::native_rope::{rope, rope_with_freqs};
 
 lumen_flags::flag! {
     /// Run the Gemma 4 attention's q/k/v norms and RoPE as one Metal kernel on a one-row decode
@@ -44,8 +49,19 @@ pub(crate) fn enabled() -> bool {
     qkv_kernel::get()
 }
 
+/// The narrowest head a launch takes: a thread for each four values, so a narrower head's threads
+/// would not fill one simdgroup.
+const MIN_HEAD_DIM: i32 = 128;
+
 /// The widest head a launch takes: its normed row is held in threadgroup memory.
 const MAX_HEAD_DIM: i32 = 1024;
+
+/// Whether a launch takes heads of `head_dim` values: a multiple of four from [`MIN_HEAD_DIM`] to
+/// [`MAX_HEAD_DIM`]. A checkpoint is asked it at load and a launch checks it again, so a narrower
+/// limit here leaves a checkpoint on the composed ops rather than failing its passes.
+pub(crate) fn accepts(head_dim: i32) -> bool {
+    head_dim % 4 == 0 && (MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&head_dim)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -65,36 +81,6 @@ pub(crate) enum Rope<'a> {
     /// `rope(dims = D, freqs)`: `[D / 2]` float32.
     Freqs(&'a Array),
 }
-
-/// The inverse RMS of a row as `rms_single_row` reduces it (see `gemma4_norm_kernels`).
-const HEADER: &str = r#"
-inline float row_inv_rms(
-    float acc,
-    uint lane,
-    uint sg,
-    uint axis_size,
-    float eps,
-    threadgroup float* sums,
-    threadgroup float* inv) {
-    acc = simd_sum(acc);
-    if (sg == 0) {
-        sums[lane] = 0;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) {
-        sums[sg] = acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        acc = simd_sum(sums[lane]);
-        if (lane == 0) {
-            inv[0] = metal::precise::rsqrt(acc / axis_size + eps);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return inv[0];
-}
-"#;
 
 /// `q` is `[H * D]`, `k` and `v` `[HKV * D]` (bfloat16); `q_norm`, `k_norm`, `ones` `[D]`
 /// bfloat16; `offset` one int32 (the position); `rope` one float32 `log2(base)` (`FREQS` 0) or
@@ -214,9 +200,9 @@ pub(crate) fn project_tail(
         ));
     };
     ensure!(
-        kv_dim == head_dim && head_dim % 4 == 0 && (128..=MAX_HEAD_DIM).contains(&head_dim),
-        "the q/k/v kernel takes heads of one width, a multiple of 4 from 128 to {MAX_HEAD_DIM}, \
-         got q {head_dim} and k {kv_dim}"
+        kv_dim == head_dim && accepts(head_dim),
+        "the q/k/v kernel takes heads of one width, a multiple of 4 from {MIN_HEAD_DIM} to \
+         {MAX_HEAD_DIM}, got q {head_dim} and k {kv_dim}"
     );
     check_bf16("q", q, &[1, 1, heads, head_dim])?;
     check_bf16("k", k, &[1, 1, kv_heads, head_dim])?;
@@ -271,7 +257,7 @@ pub(crate) fn project_tail(
                     "q", "k", "v", "q_norm", "k_norm", "ones", "offset", "rope", "eps",
                 ],
                 &["q_out", "k_out", "v_out"],
-                HEADER,
+                ROW_INV_RMS,
                 SOURCE,
                 /* ensure_row_contiguous */ true,
                 /* atomic_outputs */ false,
@@ -307,11 +293,72 @@ pub(crate) fn project_tail(
     ])
 }
 
+/// The first half of what [`project_tail`] replaces, as the default path composes it: `q` and `k`
+/// (`[B, L, H, D]`) normed with `q_norm` and `k_norm`, `v` with `ones` (Gemma 4's `v_norm` has no
+/// scale), each laid out as `[B, H, L, D]`. `layer_attention_forward` calls it (and times it apart
+/// from [`rope_composed`]).
+pub(crate) fn norms_composed(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    q_norm: &Array,
+    k_norm: &Array,
+    ones: &Array,
+    eps: f32,
+) -> Result<[Array; 3]> {
+    let heads_first = |a: &Array| mlx_rs::ops::transpose_axes(a, &[0, 2, 1, 3]);
+    let q_n = rms_norm(q, q_norm, eps).context("attn: q_norm")?;
+    let k_n = rms_norm(k, k_norm, eps).context("attn: k_norm")?;
+    let q_t = heads_first(&q_n).context("attn: transpose Q failed")?;
+    let k_t = heads_first(&k_n).context("attn: transpose K failed")?;
+    let v_n = rms_norm(v, ones, eps).context("attn: v_norm")?;
+    let v_t = heads_first(&v_n).context("attn: transpose V failed")?;
+    Ok([q_t, k_t, v_t])
+}
+
+/// The second half, as the default path composes it: the normed `q` and `k` (`[B, H, L, D]`)
+/// rotated from position `offset`, `rope_dim` of each head's `head_dim` values with `base`. A
+/// fully rotated head takes `rope(dims = rope_dim, base)`; a partly rotated one (Gemma 4's
+/// full-attention layers) takes the frequencies of [`partial_rope_freqs`] over the whole head.
+pub(crate) fn rope_composed(
+    q: &Array,
+    k: &Array,
+    head_dim: i32,
+    rope_dim: i32,
+    base: f32,
+    offset: i32,
+) -> Result<[Array; 2]> {
+    if rope_dim == head_dim {
+        let q = rope(q, rope_dim, false, base, 1.0, offset).context("attn: rope(Q)")?;
+        let k = rope(k, rope_dim, false, base, 1.0, offset).context("attn: rope(K)")?;
+        return Ok([q, k]);
+    }
+    let freqs = partial_rope_freqs(head_dim, rope_dim, base);
+    let freqs = Array::from_slice(&freqs, &[freqs.len() as i32]);
+    let q = rope_with_freqs(q, head_dim, false, 1.0, offset, &freqs)
+        .context("attn: rope_with_freqs(Q)")?;
+    let k = rope_with_freqs(k, head_dim, false, 1.0, offset, &freqs)
+        .context("attn: rope_with_freqs(K)")?;
+    Ok([q, k])
+}
+
+/// The frequency table of a head of `head_dim` values of which the first `rope_dim` rotate, as
+/// mlx-lm's `ProportionalRoPE` builds it: `base^(2i / head_dim)` for the `rope_dim / 2` rotated
+/// pairs (the exponent's denominator is the whole head, not `rope_dim`), then infinity for the
+/// rest, whose `1 / inf = 0` leaves them unrotated. `head_dim / 2` values.
+pub(crate) fn partial_rope_freqs(head_dim: i32, rope_dim: i32, base: f32) -> Vec<f32> {
+    let half_rot = (rope_dim / 2) as usize;
+    let half_inf = ((head_dim - rope_dim) / 2) as usize;
+    let mut freqs: Vec<f32> = (0..half_rot)
+        .map(|i| base.powf((2 * i) as f32 / head_dim as f32))
+        .collect();
+    freqs.extend(std::iter::repeat_n(f32::INFINITY, half_inf));
+    freqs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_norm::rms_norm;
-    use crate::native_rope::{rope, rope_with_freqs};
 
     const EPS: f32 = 1e-6;
 
@@ -358,19 +405,8 @@ mod tests {
             .collect()
     }
 
-    /// The frequencies `layer_attention_forward` builds for a partial rotary factor: the first
-    /// `rope_dim / 2` from the full head width, the rest infinite.
-    fn partial_freqs(head_dim: i32, rope_dim: i32, base: f32) -> Vec<f32> {
-        let half_rot = (rope_dim / 2) as usize;
-        let half_inf = ((head_dim - rope_dim) / 2) as usize;
-        let mut f: Vec<f32> = (0..half_rot)
-            .map(|i| base.powf((2 * i) as f32 / head_dim as f32))
-            .collect();
-        f.extend(std::iter::repeat_n(f32::INFINITY, half_inf));
-        f
-    }
-
-    /// The composed ops `layer_attention_forward` runs on a one-row pass.
+    /// The composed ops the default path runs on a one-row pass: [`norms_composed`], then
+    /// [`rope_composed`], `rope_dim` of each head rotated.
     #[allow(clippy::too_many_arguments)]
     fn composed(
         q: &Array,
@@ -381,23 +417,11 @@ mod tests {
         ones: &Array,
         offset: i32,
         base: f32,
-        freqs: Option<&Array>,
+        rope_dim: i32,
     ) -> [Array; 3] {
         let head_dim = q.shape()[3];
-        let t = |a: &Array| mlx_rs::ops::transpose_axes(a, &[0, 2, 1, 3]).unwrap();
-        let q_t = t(&rms_norm(q, q_norm, EPS).unwrap());
-        let k_t = t(&rms_norm(k, k_norm, EPS).unwrap());
-        let v_t = t(&rms_norm(v, ones, EPS).unwrap());
-        let (q_r, k_r) = match freqs {
-            None => (
-                rope(&q_t, head_dim, false, base, 1.0, offset).unwrap(),
-                rope(&k_t, head_dim, false, base, 1.0, offset).unwrap(),
-            ),
-            Some(f) => (
-                rope_with_freqs(&q_t, head_dim, false, 1.0, offset, f).unwrap(),
-                rope_with_freqs(&k_t, head_dim, false, 1.0, offset, f).unwrap(),
-            ),
-        };
+        let [q_t, k_t, v_t] = norms_composed(q, k, v, q_norm, k_norm, ones, EPS).unwrap();
+        let [q_r, k_r] = rope_composed(&q_t, &k_t, head_dim, rope_dim, base, offset).unwrap();
         [q_r, k_r, v_t]
     }
 
@@ -420,11 +444,12 @@ mod tests {
                     let ones = values(seed + 5, &[head_dim], 1.0, 0.0);
                     let eps = Array::from_slice(&[EPS], &[1]);
                     let pos = Array::from_slice(&[offset], &[1]);
-                    let (base, freqs) = if partial {
-                        let f = partial_freqs(head_dim, head_dim / 4, 1_000_000.0);
-                        (1_000_000.0f32, Some(Array::from_slice(&f, &[head_dim / 2])))
+                    let (base, rope_dim, freqs) = if partial {
+                        let f = partial_rope_freqs(head_dim, head_dim / 4, 1_000_000.0);
+                        let f = Array::from_slice(&f, &[head_dim / 2]);
+                        (1_000_000.0f32, head_dim / 4, Some(f))
                     } else {
-                        (10_000.0f32, None)
+                        (10_000.0f32, head_dim, None)
                     };
                     let base_log2 = Array::from_slice(&[base.log2()], &[1]);
                     for keys_are_values in [false, true] {
@@ -436,17 +461,8 @@ mod tests {
                         let got =
                             project_tail(&q, &k, v, &q_norm, &k_norm, &ones, &pos, rope_arg, &eps)
                                 .expect("kernel");
-                        let want = composed(
-                            &q,
-                            &k,
-                            v,
-                            &q_norm,
-                            &k_norm,
-                            &ones,
-                            offset,
-                            base,
-                            freqs.as_ref(),
-                        );
+                        let want =
+                            composed(&q, &k, v, &q_norm, &k_norm, &ones, offset, base, rope_dim);
                         for (i, name) in ["q", "k", "v"].iter().enumerate() {
                             assert_eq!(got[i].shape(), want[i].shape(), "{name} shape");
                             let (g, w) = (bits(&got[i]), bits(&want[i]));
@@ -522,5 +538,9 @@ mod tests {
             project_tail(&q, &k, &k, &w, &w, &w, &pos_f, Rope::BaseLog2(&base), &eps).is_err(),
             "a float position"
         );
+        // Gemma 4 26B's sliding and full-attention heads.
+        assert!(accepts(256) && accepts(512));
+        assert!(accepts(MIN_HEAD_DIM) && accepts(MAX_HEAD_DIM));
+        assert!(!accepts(MIN_HEAD_DIM - 4) && !accepts(MAX_HEAD_DIM + 4) && !accepts(258));
     }
 }

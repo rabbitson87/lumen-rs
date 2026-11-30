@@ -16,10 +16,16 @@
 //! each product rounded to bfloat16, then multiplied by the expert's scale in bfloat16. The
 //! indices and weights are therefore MLX's bit for bit, in its order, which the tests compare;
 //! that is why the flag is an `Optimization`.
+//!
+//! What the kernel takes is stated once, in [`accepts`], which a checkpoint is asked at load and a
+//! pass through [`serves`]. What it replaces is [`top_k_composed`] and [`weights_composed`], which
+//! the default path's router calls, so the tests compare the kernel against the ops that path runs.
 
 use std::cell::OnceCell;
 
 use anyhow::{Context, Result, anyhow, ensure};
+use mlx_rs::error::Exception;
+use mlx_rs::ops::indexing::{Ellipsis, IndexOp};
 use mlx_rs::{Array, Dtype};
 
 use crate::metal_kernel::{MetalKernel, MetalKernelConfig};
@@ -63,6 +69,25 @@ const MAX_K: i32 = 4 * SIMD;
 
 /// The most rows a launch serves (decode steps and verify blocks).
 const MAX_ROWS: i32 = 16;
+
+/// Whether a launch takes `rows` token rows of `experts` scores each, picking `k`: at most
+/// [`MAX_ROWS`] rows, at most [`MAX_EXPERTS`] experts (a thread for each), and a top-k of at most
+/// [`MAX_K`] (the softmax's one simdgroup) and at most the experts. A checkpoint's router is asked
+/// it at load and a pass's scores through [`serves`], so a narrower limit here sends a pass to the
+/// composed router rather than failing it.
+pub(crate) fn accepts(rows: i32, experts: i32, k: i32) -> bool {
+    (1..=MAX_ROWS).contains(&rows)
+        && (1..=MAX_EXPERTS).contains(&experts)
+        && (1..=MAX_K.min(experts)).contains(&k)
+}
+
+/// Whether the kernel serves the router's `scores` (`[1, L, E]`, the projection's output) for a
+/// top-`k`: bfloat16, of a shape it [`accepts`]. The scores take the type of the projection's
+/// scales, which a checkpoint may store wider than bfloat16.
+pub(crate) fn serves(scores: &Array, k: i32) -> bool {
+    matches!(scores.shape(), &[1, rows, experts] if accepts(rows, experts, k))
+        && scores.dtype() == Dtype::Bfloat16
+}
 
 #[cfg(test)]
 thread_local! {
@@ -201,9 +226,7 @@ pub(crate) fn route(scores: &Array, per_expert_scale: &Array, k: i32) -> Result<
         per_expert_scale.shape()
     );
     ensure!(
-        (1..=MAX_ROWS).contains(&rows)
-            && (1..=MAX_EXPERTS).contains(&experts)
-            && (1..=MAX_K.min(experts)).contains(&k),
+        accepts(rows, experts, k),
         "the route kernel takes 1 to {MAX_ROWS} rows, 1 to {MAX_EXPERTS} experts and a top-k of \
          1 to {MAX_K}, got {rows} rows, {experts} experts, top-{k}"
     );
@@ -243,10 +266,36 @@ pub(crate) fn route(scores: &Array, per_expert_scale: &Array, k: i32) -> Result<
     Ok([indices, weights])
 }
 
+/// The top `k` experts of each row of `scores` (`[.., E]`) as the default path's router picks
+/// them: `argpartition` along the last axis, then its last `k`. [`route`] picks the same experts
+/// in the same order.
+pub(crate) fn top_k_composed(scores: &Array, k: i32) -> Result<Array> {
+    let last_axis = scores.ndim() as i32 - 1;
+    let experts = scores.shape()[last_axis as usize];
+    let partitioned = mlx_rs::ops::argpartition_axis(scores, -k, last_axis)
+        .context("router: argpartition_axis failed")?;
+    Ok(partitioned.index((Ellipsis, experts - k..)))
+}
+
+/// The routing weights of the experts `indices` picked from `scores`, as the default path computes
+/// them: the picked scores gathered, their softmax (precise), times each picked expert's
+/// `per_expert_scale`. The default path's compile slots trace it, which is why it returns MLX's
+/// error rather than an `anyhow` one.
+pub(crate) fn weights_composed(
+    scores: &Array,
+    indices: &Array,
+    per_expert_scale: &Array,
+) -> std::result::Result<Array, Exception> {
+    let last_axis = (scores.ndim() as i32) - 1;
+    let top_logits = scores.take_along_axis(indices, last_axis)?;
+    let weights = mlx_rs::ops::softmax_axis(&top_logits, last_axis, Some(true))?;
+    let per_expert = mlx_rs::ops::indexing::take_axis(per_expert_scale, indices, 0)?;
+    weights.multiply(&per_expert)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mlx_rs::ops::indexing::IndexOp;
 
     /// A reproducible stream of floats in `[-1, 1)`.
     fn noise(seed: u64, n: usize) -> Vec<f32> {
@@ -269,16 +318,11 @@ mod tests {
             .expect("cast")
     }
 
-    /// The composed ops `router_forward` runs after the projection: `argpartition`, the slice, and
-    /// the routing tail (take, precise softmax, take, multiply).
+    /// The composed ops the default path's router runs after the projection: [`top_k_composed`],
+    /// then the routing tail, [`weights_composed`].
     fn composed(scores: &Array, scale: &Array, k: i32) -> [Array; 2] {
-        let experts = scores.shape()[2];
-        let partitioned = mlx_rs::ops::argpartition_axis(scores, -k, 2).unwrap();
-        let indices = partitioned.index((mlx_rs::ops::indexing::Ellipsis, experts - k..));
-        let top = scores.take_along_axis(&indices, 2).unwrap();
-        let soft = mlx_rs::ops::softmax_axis(&top, 2, Some(true)).unwrap();
-        let per_expert = mlx_rs::ops::indexing::take_axis(scale, &indices, 0).unwrap();
-        let weights = mlx_rs::ops::multiply(&soft, &per_expert).unwrap();
+        let indices = top_k_composed(scores, k).unwrap();
+        let weights = weights_composed(scores, &indices, scale).unwrap();
         [indices, weights]
     }
 
@@ -410,5 +454,12 @@ mod tests {
             route(&scores, &short, 8).is_err(),
             "a scale of the wrong length"
         );
+        assert!(serves(&scores, 8));
+        assert!(!serves(&wide, 8) && !serves(&tall, 8));
+        assert!(!serves(&scores, 0) && !serves(&scores, 129));
+        // Gemma 4 26B's router, from a decode step up to the longest verify block.
+        assert!(accepts(1, 128, 8) && accepts(MAX_ROWS, 128, 8));
+        assert!(accepts(1, MAX_EXPERTS, MAX_K) && !accepts(1, MAX_EXPERTS + 1, 8));
+        assert!(!accepts(MAX_ROWS + 1, 128, 8) && !accepts(1, 8, 9) && !accepts(1, 256, MAX_K + 1));
     }
 }

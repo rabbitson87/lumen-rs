@@ -17,6 +17,7 @@ pub(crate) mod imp {
 
     use std::ffi::CStr;
 
+    use crate::gemma4_norm_kernels as glue;
     use crate::kv_disk::{
         ArrayRecord, LayerKindTag, LayerMeta, RecordArray, array_at, push_record,
         turboquant_from_meta, turboquant_meta,
@@ -37,11 +38,9 @@ pub(crate) mod imp {
         MODE_AFFINE, MODE_MXFP4, MODE_MXFP8, MODE_NVFP4, dequantize_with_mode,
         gather_qmm_with_mode, quantize_with_mode, quantized_matmul_with_mode,
     };
-    use crate::native_rope::{rope, rope_with_freqs};
     use crate::qwen3_5_moe::{ResolvedLinear, argmax_rows, validate_safetensors_complete};
     use crate::vision_splice::{clip_runs_to_window, image_token_runs};
     use mlx_rs::error::Exception;
-    use mlx_rs::ops::indexing::{Ellipsis, IndexOp};
     use std::cell::Cell;
     use std::sync::OnceLock;
 
@@ -407,21 +406,10 @@ pub(crate) mod imp {
     // The slots below are built from these. A slot replays the graph its inner
     // fn traced, so every slot calls them in the order it always ran its ops.
     // Slots do not nest, which is why the GeGLU is written out here rather
-    // than going through `native_moe::gelu_mul_fused`.
-
-    /// Routing tail: `take_along_axis(scores, indices)` → softmax (precise) →
-    /// × `per_expert_scale[indices]`.
-    fn routing_weights(
-        scores: &Array,
-        indices: &Array,
-        per_expert_scale: &Array,
-    ) -> std::result::Result<Array, Exception> {
-        let last_axis = (scores.ndim() as i32) - 1;
-        let top_logits = scores.take_along_axis(indices, last_axis)?;
-        let weights = mlx_rs::ops::softmax_axis(&top_logits, last_axis, Some(true))?;
-        let per_expert = mlx_rs::ops::indexing::take_axis(per_expert_scale, indices, 0)?;
-        weights.multiply(&per_expert)
-    }
+    // than going through `native_moe::gelu_mul_fused`. The routing tail
+    // (`take_along_axis` → softmax (precise) → × `per_expert_scale[indices]`)
+    // is the route kernel's composed reference, so it lives beside the kernel.
+    use crate::gemma4_route_kernel::weights_composed as routing_weights;
 
     /// GeGLU, `gelu_approx(gate) * up` (`gelu_pytorch_tanh`), op by op. The
     /// constants take `gate.dtype()` so the bf16 model does not get an
@@ -619,6 +607,9 @@ pub(crate) mod imp {
     lumen_flags::flag! {
         /// Fold the pre/post RMSNorm into the dense-MLP fusion. Default OFF — opt-in;
         /// land path is enable, measure, promote if positive.
+        ///
+        /// The norm kernels (`LUMEN_GEMMA4_NORM_KERNELS`, on by default) compute these norms
+        /// themselves, so while this is on every pass keeps the composed ops, where the slot runs.
         pub(crate) fuse_pre_post_norm_dense_mlp {
             env: "LUMEN_GEMMA4_FUSE_PRE_POST_NORM_DENSE_MLP",
             default: false,
@@ -823,6 +814,10 @@ pub(crate) mod imp {
     lumen_flags::flag! {
         /// Fold the pre/post norms into the fused routing+experts path. Default OFF —
         /// opt-in; land path is enable, measure, promote if positive.
+        ///
+        /// The norm kernels (`LUMEN_GEMMA4_NORM_KERNELS`, on by default) compute these norms
+        /// themselves, so while this is on every pass keeps the composed ops, where the slot runs
+        /// (on affine 4-bit experts; other experts keep the composed ops without it).
         pub(crate) fuse_norm_routing_experts {
             env: "LUMEN_GEMMA4_FUSE_NORM_ROUTING_EXPERTS",
             default: false,
@@ -988,6 +983,9 @@ pub(crate) mod imp {
     lumen_flags::flag! {
         /// Fuse the per-layer epilogue. Default OFF — opt-in; land path is enable,
         /// measure, promote if positive.
+        ///
+        /// The norm kernels (`LUMEN_GEMMA4_NORM_KERNELS`, on by default) compute the epilogue
+        /// themselves, so while this is on every pass keeps the composed ops, where the slot runs.
         pub(crate) fuse_layer_epilogue {
             env: "LUMEN_GEMMA4_FUSE_LAYER_EPILOGUE",
             default: false,
@@ -2370,14 +2368,22 @@ pub(crate) mod imp {
     }
 
     /// Pin one of the decode kernels' flags process-wide, by its env name, for an in-process A/B
-    /// (`examples/gemma4_profile.rs --ab`). Errors on a name it does not know.
+    /// (`examples/gemma4_profile.rs --ab`). Errors on a name it does not know. The names are the
+    /// flags' own (`describe().env`), so a renamed flag cannot leave a stale one here.
     pub fn set_decode_kernel_flag(env: &str, on: bool) -> Result<()> {
-        match env {
-            "LUMEN_GEMMA4_NORM_KERNELS" => crate::gemma4_norm_kernels::norm_kernels::set(on),
-            "LUMEN_GEMMA4_ROUTE_KERNEL" => crate::gemma4_route_kernel::route_kernel::set(on),
-            "LUMEN_GEMMA4_QKV_KERNEL" => crate::gemma4_qkv_kernel::qkv_kernel::set(on),
-            other => return Err(anyhow!("no decode kernel flag named {other}")),
-        }
+        use crate::gemma4_norm_kernels::norm_kernels;
+        use crate::gemma4_qkv_kernel::qkv_kernel;
+        use crate::gemma4_route_kernel::route_kernel;
+        let flags: [(&str, fn(bool)); 3] = [
+            (norm_kernels::describe().env, norm_kernels::set),
+            (route_kernel::describe().env, route_kernel::set),
+            (qkv_kernel::describe().env, qkv_kernel::set),
+        ];
+        let (_, set) = flags
+            .into_iter()
+            .find(|(name, _)| *name == env)
+            .ok_or_else(|| anyhow!("no decode kernel flag named {env}"))?;
+        set(on);
         Ok(())
     }
 
@@ -3140,6 +3146,53 @@ pub(crate) mod imp {
         !do_sort && batch * rows == 1
     }
 
+    /// Whether one of the opt-in compile slots that fold a norm of the decoder layers' glue is on
+    /// (`LUMEN_GEMMA4_FUSE_PRE_POST_NORM_DENSE_MLP`, `LUMEN_GEMMA4_FUSE_NORM_ROUTING_EXPERTS`,
+    /// `LUMEN_GEMMA4_FUSE_LAYER_EPILOGUE`). Those slots run on the composed path only: the norm
+    /// kernels compute the same norms themselves.
+    fn glue_fuse_opted_in() -> bool {
+        gemma4_pre_post_norm_dense_mlp_fuse_enabled()
+            || gemma4_pre_post_norm_routing_experts_fuse_enabled()
+            || gemma4_layer_epilogue_fuse_enabled()
+    }
+
+    /// Whether a pass runs its decoder layers' norm-and-residual glue as the norm kernels: their
+    /// flag on, no opt-in slot that folds a norm of that glue on ([`glue_fuse_opted_in`]; under
+    /// the kernels it would never run, so the pass steps aside for it), every norm weight one they
+    /// read (decided at load), no stage breakdown (it times the composed ops stage by stage), and
+    /// an input they serve (`gemma4_norm_kernels::serves`: a decode-sized bfloat16 pass).
+    pub(crate) fn takes_norm_kernels(
+        flag_on: bool,
+        glue_fused: bool,
+        weights_ok: bool,
+        breakdown: bool,
+        serves: bool,
+    ) -> bool {
+        flag_on && !glue_fused && weights_ok && !breakdown && serves
+    }
+
+    /// Whether a layer on the norm kernels' path routes with the route kernel: its flag on and the
+    /// checkpoint's router one it serves (decided at load). The scores it then projects are asked
+    /// again (`gemma4_route_kernel::serves`) before the launch.
+    pub(crate) fn takes_route_kernel(flag_on: bool, router_ok: bool) -> bool {
+        flag_on && router_ok
+    }
+
+    /// Whether an attention pass norms and rotates q, k and v with the q/k/v kernel: its flag on,
+    /// every layer's head widths and norm weights ones it takes (decided at load), no sub-stage
+    /// timing (it times the composed norms and RoPE apart), and a one-row pass (MLX's
+    /// `rope_single`; a verify block or a batch runs the strided `rope`) of bfloat16 q, k and v.
+    pub(crate) fn takes_qkv_kernel(
+        flag_on: bool,
+        layers_ok: bool,
+        timing: bool,
+        batch: i32,
+        rows: i32,
+        bf16: bool,
+    ) -> bool {
+        flag_on && layers_ok && !timing && batch == 1 && rows == 1 && bf16
+    }
+
     pub struct NativeGemma4Model {
         config: NativeGemma4Config,
         embed_tokens: EmbedTokensWeights,
@@ -3161,15 +3214,17 @@ pub(crate) mod imp {
         /// shape they take (decided once at load; a checkpoint that is not keeps the composed ops).
         norm_kernel_weights_ok: bool,
         /// Whether the route kernel serves this checkpoint's router (bfloat16 per-expert scales,
-        /// at most 1024 experts, a top-k of at most 128): decided once at load.
+        /// experts and a top-k `gemma4_route_kernel::accepts`): decided once at load.
         route_kernel_ok: bool,
         /// The q/k/v kernel's rotation constants, by layer kind (sliding, full): `log2(theta)` as
         /// `RoPE::eval_gpu` computes it, and the frequency table of a partly rotated head (`None`
-        /// when the whole head rotates). Built as `layer_attention_forward` builds them per call.
+        /// when the whole head rotates). Built as the composed RoPE builds them per call
+        /// (`gemma4_qkv_kernel::partial_rope_freqs`).
         const_rope_base_log2: [Array; 2],
         const_rope_freqs: [Option<Array>; 2],
         /// Whether every layer's q and k norm weights are bfloat16 of the head width and the
-        /// widths are ones the q/k/v kernel takes (decided once at load).
+        /// widths are ones the q/k/v kernel takes (`gemma4_qkv_kernel::accepts`; decided once at
+        /// load).
         qkv_kernel_ok: bool,
         /// `gather_qmm`'s row indices for a one-row expert pass ([`decode_lhs_indices`]).
         const_lhs_gate_up: Array,
@@ -3481,10 +3536,11 @@ pub(crate) mod imp {
                         && lw.layer_scalar.size() == 1
                 });
 
+            // The router of a decode step's one row; a pass's own rows are asked again before
+            // the launch (`gemma4_route_kernel::serves`).
             let experts = cfg.text_config.num_experts as i32;
-            let route_kernel_ok = (1..=1024).contains(&experts)
-                && (1..=128.min(cfg.text_config.num_experts))
-                    .contains(&cfg.text_config.top_k_experts)
+            let top_k = cfg.text_config.top_k_experts as i32;
+            let route_kernel_ok = crate::gemma4_route_kernel::accepts(1, experts, top_k)
                 && layers.iter().all(|lw| {
                     lw.router.per_expert_scale.dtype() == mlx_rs::Dtype::Bfloat16
                         && lw.router.per_expert_scale.shape() == [experts]
@@ -3501,15 +3557,9 @@ pub(crate) mod imp {
                 let rope_base = params.rope_theta;
                 let base_log2 = Array::from_slice(&[rope_base.log2()], &[1]);
                 let freqs = (rope_dim != head_dim).then(|| {
-                    let half_rot = (rope_dim / 2) as usize;
-                    let half_inf = ((head_dim - rope_dim) / 2) as usize;
-                    let mut freqs_vals: Vec<f32> = Vec::with_capacity(half_rot + half_inf);
-                    for i in 0..half_rot {
-                        let exp = (2 * i) as f32 / head_dim as f32;
-                        freqs_vals.push(rope_base.powf(exp));
-                    }
-                    freqs_vals.extend(std::iter::repeat_n(f32::INFINITY, half_inf));
-                    Array::from_slice(&freqs_vals, &[freqs_vals.len() as i32])
+                    let freqs =
+                        crate::gemma4_qkv_kernel::partial_rope_freqs(head_dim, rope_dim, rope_base);
+                    Array::from_slice(&freqs, &[freqs.len() as i32])
                 });
                 (base_log2, freqs)
             });
@@ -3518,8 +3568,7 @@ pub(crate) mod imp {
             let const_rope_freqs = [sliding_freqs, full_freqs];
             let qkv_kernel_ok = layers.iter().all(|lw| {
                 let head_dim = cfg.text_config.head_dim_for(lw.kind) as i32;
-                head_dim % 4 == 0
-                    && (128..=1024).contains(&head_dim)
+                crate::gemma4_qkv_kernel::accepts(head_dim)
                     && [&lw.attn.q_norm, &lw.attn.k_norm]
                         .into_iter()
                         .all(|w| w.dtype() == mlx_rs::Dtype::Bfloat16 && w.shape() == [head_dim])
@@ -4053,13 +4102,6 @@ pub(crate) mod imp {
             self.config.text_config.vocab_size
         }
 
-        /// Mirrors mlx-lm's `RMSNormNoScale` (used for Gemma 4's `v_norm`):
-        /// `y = x * rsqrt(mean(x*x, axis=-1) + eps)` — no learnable scale.
-        ///
-        /// uses the pre-allocated `const_ones_head_dim_*`
-        /// Array cached at model load. Previous impl allocated a fresh
-        /// `ones([head_dim])` on every call — 30 per decode step (one
-        /// per attention layer).
         /// The q/k/v kernel's rotation for a layer kind: the frequency table of a partly rotated
         /// head, or `log2(theta)`.
         fn rope_consts(&self, kind: NativeGemma4LayerType) -> crate::gemma4_qkv_kernel::Rope<'_> {
@@ -4073,13 +4115,15 @@ pub(crate) mod imp {
             }
         }
 
-        fn rms_norm_no_scale(&self, x: &Array, head_dim: i32, eps: f32) -> Result<Array> {
-            let ones = if head_dim == self.config.text_config.global_head_dim as i32 {
+        /// The weight of Gemma 4's `v_norm` for heads of `head_dim`: ones, so that `rms_norm` with
+        /// it mirrors mlx-lm's `RMSNormNoScale` (`x * rsqrt(mean(x * x) + eps)`, no learnable
+        /// scale). Built once at load rather than as a fresh `ones([head_dim])` a layer per step.
+        fn v_norm_ones(&self, head_dim: i32) -> &Array {
+            if head_dim == self.config.text_config.global_head_dim as i32 {
                 &self.const_ones_head_dim_full
             } else {
                 &self.const_ones_head_dim_sliding
-            };
-            rms_norm(x, ones, eps).context("rms_norm_no_scale: rms_norm failed")
+            }
         }
 
         /// Gemma 4 single-layer attention forward, dispatching on layer kind
@@ -4148,20 +4192,18 @@ pub(crate) mod imp {
 
             // (4+5) The norms on Q/K/V and RoPE on Q and K. A one-row pass takes the q/k/v
             // kernel, the same arithmetic in one launch; anything else, the composed ops.
-            let qkv_kernel = l == 1
-                && b == 1
-                && !time_substages
-                && self.qkv_kernel_ok
-                && crate::gemma4_qkv_kernel::enabled()
-                && [&q, &k_4d, &v_4d]
+            let qkv_kernel = takes_qkv_kernel(
+                crate::gemma4_qkv_kernel::enabled(),
+                self.qkv_kernel_ok,
+                time_substages,
+                b,
+                l,
+                [&q, &k_4d, &v_4d]
                     .iter()
-                    .all(|a| a.dtype() == mlx_rs::Dtype::Bfloat16);
+                    .all(|a| a.dtype() == mlx_rs::Dtype::Bfloat16),
+            );
+            let ones = self.v_norm_ones(head_dim);
             let (q_rope, k_rope, v_t) = if qkv_kernel {
-                let ones = if head_dim == cfg.global_head_dim as i32 {
-                    &self.const_ones_head_dim_full
-                } else {
-                    &self.const_ones_head_dim_sliding
-                };
                 let [q, k, v] = crate::gemma4_qkv_kernel::project_tail(
                     &q,
                     &k_4d,
@@ -4189,17 +4231,15 @@ pub(crate) mod imp {
                 } else {
                     None
                 };
-
-                let q_n = rms_norm(&q, &lw.attn.q_norm, eps).context("attn: q_norm")?;
-                let k_n = rms_norm(&k_4d, &lw.attn.k_norm, eps).context("attn: k_norm")?;
-                let q_t = mlx_rs::ops::transpose_axes(&q_n, &[0, 2, 1, 3])
-                    .context("attn: transpose Q failed")?;
-                let k_t = mlx_rs::ops::transpose_axes(&k_n, &[0, 2, 1, 3])
-                    .context("attn: transpose K failed")?;
-
-                let v_n = self.rms_norm_no_scale(&v_4d, head_dim, eps)?;
-                let v_t = mlx_rs::ops::transpose_axes(&v_n, &[0, 2, 1, 3])
-                    .context("attn: transpose V failed")?;
+                let [q_t, k_t, v_t] = crate::gemma4_qkv_kernel::norms_composed(
+                    &q,
+                    &k_4d,
+                    &v_4d,
+                    &lw.attn.q_norm,
+                    &lw.attn.k_norm,
+                    ones,
+                    eps,
+                )?;
                 if let Some(t0) = norms_start {
                     bump_gemma4_attn_norms_ms(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -4208,49 +4248,21 @@ pub(crate) mod imp {
                 // documented `LUMEN_GEMMA4_ROPE_PRECOMPUTE_FREQS=1`
                 // as WASH (no perf gain vs per-call arange+pow); precompute path
                 // removed 2026-05-14.
+                //
+                // Full attention layers rotate a quarter of each head with mlx_lm's
+                // `ProportionalRoPE` frequencies (`partial_rope_freqs`), whose exponent
+                // is over the FULL head_dim. Computing it over `rope_dim` instead once
+                // gave the wrong frequencies: masked by bf16 noise in prefill, a
+                // max|Δ|=15 spike at L29 (the only full-attention layer in 26B-A4B)
+                // in decode.
                 let rope_start = if time_substages {
                     Some(Instant::now())
                 } else {
                     None
                 };
-                // Full attention layers use mlx_lm's `ProportionalRoPE`: freqs are
-                // computed against the FULL head_dim (denominator = head_dim, NOT
-                // the partial rope_dim), with `(head_dim - rope_dim)/2` trailing
-                // entries of `inf` so the un-rotated tail still gets a freq slot
-                // but `1/inf=0` makes its rotation a no-op. Sliding layers have
-                // `partial_rotary_factor=1.0` so the default freqs-less path
-                // remains correct (denominator = rope_dim = head_dim).
-                //
-                // Pre-fix: we called `rope(..., dimensions=rope_dim, base, ...)`
-                // for both kinds. For full attention that put the freq exponent
-                // denominator at `rope_dim` (128) instead of `head_dim` (512),
-                // producing wrong rotation frequencies. Prefill drift was masked
-                // by bf16 noise; decode position accumulation exposed it as a
-                // max|Δ|=15 spike at L29 (the only full-attention layer in 26B-A4B).
-                let (q_rope, k_rope) = if rope_dim == head_dim {
-                    let q = rope(&q_t, rope_dim, false, rope_base, 1.0, kv_offset)
-                        .context("attn: rope(Q)")?;
-                    let k = rope(&k_t, rope_dim, false, rope_base, 1.0, kv_offset)
-                        .context("attn: rope(K)")?;
-                    (q, k)
-                } else {
-                    let half_rot = (rope_dim / 2) as usize;
-                    let half_inf = ((head_dim - rope_dim) / 2) as usize;
-                    let mut freqs_vals: Vec<f32> = Vec::with_capacity(half_rot + half_inf);
-                    for i in 0..half_rot {
-                        let exp = (2 * i) as f32 / head_dim as f32;
-                        freqs_vals.push(rope_base.powf(exp));
-                    }
-                    for _ in 0..half_inf {
-                        freqs_vals.push(f32::INFINITY);
-                    }
-                    let freqs = Array::from_slice(&freqs_vals, &[freqs_vals.len() as i32]);
-                    let q = rope_with_freqs(&q_t, head_dim, false, 1.0, kv_offset, &freqs)
-                        .context("attn: rope_with_freqs(Q)")?;
-                    let k = rope_with_freqs(&k_t, head_dim, false, 1.0, kv_offset, &freqs)
-                        .context("attn: rope_with_freqs(K)")?;
-                    (q, k)
-                };
+                let [q_rope, k_rope] = crate::gemma4_qkv_kernel::rope_composed(
+                    &q_t, &k_t, head_dim, rope_dim, rope_base, kv_offset,
+                )?;
                 if let Some(t0) = rope_start {
                     bump_gemma4_attn_rope_ms(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -5360,12 +5372,7 @@ pub(crate) mod imp {
         ) -> Result<(Array, Array)> {
             let top_k = self.config.text_config.top_k_experts as i32;
             let scores = w.proj.apply(normed)?;
-            let last_axis = (scores.ndim() as i32) - 1;
-            let num_experts = scores.shape()[last_axis as usize];
-            let partitioned = mlx_rs::ops::argpartition_axis(&scores, -top_k, last_axis)
-                .context("router: argpartition_axis failed")?;
-            let start = num_experts - top_k;
-            let indices = partitioned.index((Ellipsis, start..));
+            let indices = crate::gemma4_route_kernel::top_k_composed(&scores, top_k)?;
             stage_mark("router norm + proj + top-k", &[&scores, &indices])?;
             Ok((scores, indices))
         }
@@ -5395,30 +5402,17 @@ pub(crate) mod imp {
             indices: &Array,
             w: &ResolvedGemma4RouterWeights,
         ) -> Result<Array> {
-            let last_axis = (scores.ndim() as i32) - 1;
-
             // 4-6. Fused tail: take_along → softmax(precise) →
             //      take_axis(per_expert_scale, indices) → ×
             //      Default ON via LUMEN_GEMMA4_FUSE_ROUTER. Fallback path
-            //      below runs the same 3 ops separately for A/B parity.
+            //      below runs the same ops outside the slot for A/B parity.
             if gemma4_router_fuse_enabled() {
                 let weights = gemma4_routing_fused_tail(scores, indices, &w.per_expert_scale)?;
                 stage_mark("router tail (softmax, scale)", &[&weights])?;
                 Ok(weights)
             } else {
-                let top_logits = scores
-                    .take_along_axis(indices, last_axis)
-                    .context("router: take_along_axis(scores, indices) failed")?;
-                let weights = mlx_rs::ops::softmax_axis(
-                    &top_logits,
-                    last_axis,
-                    /* precise */ Some(true),
-                )
-                .context("router: softmax over top-k failed")?;
-                let per_expert = mlx_rs::ops::indexing::take_axis(&w.per_expert_scale, indices, 0)
-                    .context("router: take_axis(per_expert_scale, indices) failed")?;
-                mlx_rs::ops::multiply(&weights, &per_expert)
-                    .context("router: weights × per_expert_scale failed")
+                routing_weights(scores, indices, &w.per_expert_scale)
+                    .context("router: routing weights failed")
             }
         }
 
@@ -5581,22 +5575,6 @@ pub(crate) mod imp {
                 .context("layer: post_feedforward_layernorm_1")
         }
 
-        /// A decoder layer's epilogue, unfused: `h1 + h2` →
-        /// `post_feedforward_layernorm` → + residual → × `layer_scalar`.
-        fn epilogue_unfused(
-            h1: &Array,
-            h2: &Array,
-            residual: &Array,
-            lw: &ResolvedGemma4LayerWeights,
-            eps: f32,
-        ) -> Result<Array> {
-            let h = mlx_rs::ops::add(h1, h2).context("layer: h1 + h2")?;
-            let h = rms_norm(&h, &lw.post_feedforward_layernorm, eps)
-                .context("layer: post_feedforward_layernorm")?;
-            let h = mlx_rs::ops::add(residual, &h).context("layer: +residual (ff)")?;
-            mlx_rs::ops::multiply(&h, &lw.layer_scalar).context("layer: × layer_scalar")
-        }
-
         /// Full Gemma 4 decoder layer forward: input_norm → attention →
         /// post_attention_norm → +residual → dual feed-forward (Dense MLP +
         /// MoE in parallel, summed) → post_feedforward_norm → +residual →
@@ -5650,9 +5628,7 @@ pub(crate) mod imp {
                 }
             }
 
-            let h = rms_norm(&h, &lw.post_attention_layernorm, eps)
-                .context("layer: post_attention_layernorm")?;
-            let h = mlx_rs::ops::add(residual, &h).context("layer: +residual (attn)")?;
+            let h = glue::attn_residual(&h, residual, &lw.post_attention_layernorm, eps)?;
             stage_mark("post-attn norm + residual", &[&h])?;
 
             // 2. Dual feed-forward (Dense MLP + MoE).
@@ -5707,18 +5683,12 @@ pub(crate) mod imp {
             // tokens unsorted gather_qmm is ~6.5x slower (M3 Max, 4-bit
             // experts). Before MLX 0.32 the slots could not trace GatherQMM
             // shapelessly, so every call already ended up on the legacy path.
-            let tokens: usize = h.shape()[..h.ndim() - 1]
-                .iter()
-                .map(|&d| d as usize)
-                .product();
-            let unsorted_experts = tokens * self.config.text_config.top_k_experts < 64;
             let needs_post_norm_outside;
-            let h2 = if unsorted_experts
-                && gemma4_pre_post_norm_routing_experts_fuse_enabled()
-                && lw.experts.gate_proj.bits == 4
-                && lw.experts.gate_proj.group_size == 64
-                && lw.experts.gate_proj.mode == MODE_AFFINE
-            {
+            let h2 = if self.takes_experts_slot(
+                gemma4_pre_post_norm_routing_experts_fuse_enabled(),
+                &h,
+                &lw.experts,
+            ) {
                 let router_start = if time_stages {
                     Some(Instant::now())
                 } else {
@@ -5773,12 +5743,11 @@ pub(crate) mod imp {
                 }
                 needs_post_norm_outside = false;
                 h2
-            } else if unsorted_experts
-                && gemma4_routing_experts_fuse_enabled()
-                && lw.experts.gate_proj.bits == 4
-                && lw.experts.gate_proj.group_size == 64
-                && lw.experts.gate_proj.mode == MODE_AFFINE
-            {
+            } else if self.takes_experts_slot(
+                gemma4_routing_experts_fuse_enabled(),
+                &h,
+                &lw.experts,
+            ) {
                 let router_start = if time_stages {
                     Some(Instant::now())
                 } else {
@@ -5881,6 +5850,16 @@ pub(crate) mod imp {
             // across 48 layers). Default OFF — Tier 2C risk: dense_mlp norm
             // fuse and pre/post-norm routing+experts both NEUTRAL on similar
             // elementwise+rms_norm chains (async pipelining absorbs them).
+            let epilogue = || {
+                glue::layer_epilogue(
+                    &h1,
+                    &h2,
+                    residual,
+                    &lw.post_feedforward_layernorm,
+                    &lw.layer_scalar,
+                    eps,
+                )
+            };
             let h = if gemma4_layer_epilogue_fuse_enabled() {
                 match gemma4_layer_epilogue_fused(
                     &h1,
@@ -5891,13 +5870,35 @@ pub(crate) mod imp {
                 ) {
                     Ok(out) => out,
                     // Unfused fallback (bit-identical).
-                    Err(_) => Self::epilogue_unfused(&h1, &h2, residual, lw, eps)?,
+                    Err(_) => epilogue()?,
                 }
             } else {
-                Self::epilogue_unfused(&h1, &h2, residual, lw, eps)?
+                epilogue()?
             };
             stage_mark("epilogue", &[&h])?;
             Ok(h)
+        }
+
+        /// Whether an expert pass over `x` (`[.., H]`, a row a token) runs in the routing+experts
+        /// compile slot `slot_on` switches on: an unsorted pass (fewer than 64 expert rows, the
+        /// decode branch of `experts_forward`) over affine 4-bit experts in groups of 64, the
+        /// parameters the slots bake in. The composed layer and [`Self::experts_of_normed`] both
+        /// ask it, so the norm kernels' path takes the slot exactly where the composed path does.
+        fn takes_experts_slot(
+            &self,
+            slot_on: bool,
+            x: &Array,
+            experts: &ResolvedGemma4ExpertsWeights,
+        ) -> bool {
+            let tokens: usize = x.shape()[..x.ndim() - 1]
+                .iter()
+                .map(|&d| d as usize)
+                .product();
+            slot_on
+                && tokens * self.config.text_config.top_k_experts < 64
+                && experts.gate_proj.bits == 4
+                && experts.gate_proj.group_size == 64
+                && experts.gate_proj.mode == MODE_AFFINE
         }
 
         /// The experts' output for the rows `router_in` (normed for the router) and `moe_in`
@@ -5911,12 +5912,8 @@ pub(crate) mod imp {
             lw: &ResolvedGemma4LayerWeights,
         ) -> Result<Array> {
             let (scores, indices) = self.router_scores_indices_of_normed(router_in, &lw.router)?;
-            let tokens = moe_in.shape()[1] as usize;
-            let routing_experts_slot = tokens * self.config.text_config.top_k_experts < 64
-                && gemma4_routing_experts_fuse_enabled()
-                && lw.experts.gate_proj.bits == 4
-                && lw.experts.gate_proj.group_size == 64
-                && lw.experts.gate_proj.mode == MODE_AFFINE;
+            let routing_experts_slot =
+                self.takes_experts_slot(gemma4_routing_experts_fuse_enabled(), moe_in, &lw.experts);
             let slot = routing_experts_slot.then(|| {
                 gemma4_routing_experts_fused(
                     &scores,
@@ -5965,7 +5962,6 @@ pub(crate) mod imp {
                     .context("layer: input_layernorm")?,
             };
             stage_mark("input norm", &[&x_normed])?;
-            use crate::gemma4_norm_kernels as glue;
             let attn = self.layer_attention_forward(&x_normed, layer_idx, cache)?;
             let attn_norms = [
                 &lw.post_attention_layernorm,
@@ -5992,15 +5988,15 @@ pub(crate) mod imp {
 
             // With the route kernel, the projection's scores go straight to it (the top-k and the
             // routing weights in one launch), then the expert GLU.
-            let routed = if self.route_kernel_ok && crate::gemma4_route_kernel::enabled() {
+            let routed = if takes_route_kernel(
+                crate::gemma4_route_kernel::enabled(),
+                self.route_kernel_ok,
+            ) {
                 let scores = lw.router.proj.apply(&router_in)?;
-                (scores.dtype() == mlx_rs::Dtype::Bfloat16)
+                let k = cfg.top_k_experts as i32;
+                crate::gemma4_route_kernel::serves(&scores, k)
                     .then(|| {
-                        crate::gemma4_route_kernel::route(
-                            &scores,
-                            &lw.router.per_expert_scale,
-                            cfg.top_k_experts as i32,
-                        )
+                        crate::gemma4_route_kernel::route(&scores, &lw.router.per_expert_scale, k)
                     })
                     .transpose()?
             } else {
@@ -6070,9 +6066,7 @@ pub(crate) mod imp {
             let lw = &self.layers[layer_idx];
             let eps = self.config.text_config.rms_norm_eps;
 
-            let h = rms_norm(attn_out, &lw.post_attention_layernorm, eps)
-                .context("post_attn: post_attention_layernorm")?;
-            let h = mlx_rs::ops::add(residual_in, &h).context("post_attn: +residual (attn)")?;
+            let h = glue::attn_residual(attn_out, residual_in, &lw.post_attention_layernorm, eps)?;
             let residual: &Array = &h;
 
             let h1 = Self::dense_branch_unfused(&h, lw, eps)?;
@@ -6085,7 +6079,14 @@ pub(crate) mod imp {
             let h2 = rms_norm(&h2, &lw.post_feedforward_layernorm_2, eps)
                 .context("post_attn: post_feedforward_layernorm_2")?;
 
-            Self::epilogue_unfused(&h1, &h2, residual, lw, eps)
+            glue::layer_epilogue(
+                &h1,
+                &h2,
+                residual,
+                &lw.post_feedforward_layernorm,
+                &lw.layer_scalar,
+                eps,
+            )
         }
 
         /// Phase 3: one batched decode forward over N single-token sequences,
@@ -6700,7 +6701,10 @@ pub(crate) mod imp {
             // (2) h *= sqrt(hidden_size) — Phase 1.5 P8: cached const_embed_scale.
             let h = mlx_rs::ops::multiply(&h, &self.const_embed_scale)
                 .context("forward: × sqrt(hidden_size)")?;
-            crate::stage_profile::begin(l as usize <= PROFILE_DECODE_ROWS && stage_sync::get());
+            // Profiled while `_pass` lives, so a pass that does not begin one (a batched decode)
+            // never records into the profile.
+            let _pass =
+                crate::stage_profile::begin(l as usize <= PROFILE_DECODE_ROWS && stage_sync::get());
             stage_mark("embed", &[&h])?;
 
             // (2b) Vision splice. Upstream applies the embed scale to the text
@@ -6729,10 +6733,13 @@ pub(crate) mod imp {
             let async_eval_every_k = gemma4_async_eval_every_k();
             // On a decode-sized pass the layers' norm-and-residual glue runs as kernels, and each
             // layer hands the next its input already normed (the last one, the final norm's).
-            let norm_kernels = crate::gemma4_norm_kernels::enabled()
-                && self.norm_kernel_weights_ok
-                && !gemma4_any_breakdown_active()
-                && crate::gemma4_norm_kernels::serves(&h);
+            let norm_kernels = takes_norm_kernels(
+                glue::enabled(),
+                glue_fuse_opted_in(),
+                self.norm_kernel_weights_ok,
+                gemma4_any_breakdown_active(),
+                glue::serves(&h),
+            );
             let mut normed: Option<Array> = None;
             for idx in 0..n_layers {
                 let layer_cache = cache
@@ -8598,6 +8605,10 @@ pub(crate) mod imp {
         /// 0.996 or better at these lengths. bf16 rounding alone dips to
         /// ~0.9 at a few positions just past the window (1,100-1,300 move
         /// either way when fusions are toggled), so those are not tested.
+        ///
+        /// The bars hold on the NVFP4 build they were set on. The affine 4-bit build
+        /// (`mlx-community/gemma-4-26b-a4b-it-4bit`) gives cosine 0.94-0.95 for the chunked
+        /// passes at n=1600 with the same top token — open, not explained yet.
         #[test]
         #[ignore = "requires the Gemma 4 checkpoint and a Metal device; set LUMEN_GEMMA4_MODEL_DIR"]
         fn chunked_and_continued_prefill_match_one_pass() {
@@ -8609,8 +8620,14 @@ pub(crate) mod imp {
             let model = NativeGemma4Model::load(dir).expect("load model");
             let tok =
                 crate::TextTokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer");
+            // A frozen text, not the live maintainer doc it was copied from: these bars sit
+            // within bf16 noise of some texts, so a doc edit used to move the verdict with no
+            // code change (chunks of 512 fell to cos 0.948 on a later edit of the doc).
             let ids = tok
-                .encode(include_str!("../../../docs/maintainer-workflow.md"), false)
+                .encode(
+                    include_str!("../tests/fixtures/gemma4_prefill_parity_prompt.md"),
+                    false,
+                )
                 .expect("encode");
             let sizes: Vec<usize> = std::env::var("CHUNK_TEST_TOKENS")
                 .unwrap_or_else(|_| "1600,3000,5000".into())
@@ -8889,6 +8906,78 @@ pub(crate) mod imp {
                 assert!(
                     !takes_decode_lhs_indices(do_sort, batch, rows),
                     "sorted {do_sort}, batch {batch}, rows {rows}"
+                );
+            }
+        }
+
+        /// The decoder layers' glue runs as the norm kernels only with their flag on, no opt-in
+        /// slot that folds a norm of it on, the checkpoint's norm weights ones they read, no stage
+        /// breakdown, and an input they serve; any one missing keeps the composed ops.
+        #[test]
+        fn the_norm_kernels_run_only_when_every_condition_holds() {
+            assert!(takes_norm_kernels(true, false, true, false, true));
+            for (flag_on, glue_fused, weights_ok, breakdown, serves) in [
+                (false, false, true, false, true),
+                (true, true, true, false, true),
+                (true, false, false, false, true),
+                (true, false, true, true, true),
+                (true, false, true, false, false),
+            ] {
+                assert!(
+                    !takes_norm_kernels(flag_on, glue_fused, weights_ok, breakdown, serves),
+                    "flag {flag_on}, glue fused {glue_fused}, weights {weights_ok}, \
+                     breakdown {breakdown}, serves {serves}"
+                );
+            }
+        }
+
+        /// Each of the three opt-in slots that fold a norm of the glue turns the norm kernels
+        /// aside, so that it runs; with all three off none does.
+        #[test]
+        fn each_opt_in_glue_slot_turns_the_norm_kernels_aside() {
+            let pinned = |dense: bool, routing: bool, epilogue: bool| {
+                fuse_pre_post_norm_dense_mlp::with(dense, || {
+                    fuse_norm_routing_experts::with(routing, || {
+                        fuse_layer_epilogue::with(epilogue, glue_fuse_opted_in)
+                    })
+                })
+            };
+            assert!(!pinned(false, false, false));
+            assert!(pinned(true, false, false), "the dense MLP's norms");
+            assert!(pinned(false, true, false), "the experts' norms");
+            assert!(pinned(false, false, true), "the epilogue");
+        }
+
+        /// The route kernel runs only with its flag on and a router it serves.
+        #[test]
+        fn the_route_kernel_runs_only_with_its_flag_on_and_a_router_it_serves() {
+            assert!(takes_route_kernel(true, true));
+            assert!(!takes_route_kernel(false, true), "the flag off");
+            assert!(
+                !takes_route_kernel(true, false),
+                "a router it does not serve"
+            );
+        }
+
+        /// The q/k/v kernel runs only on a one-row pass of bfloat16 q, k and v, with its flag on,
+        /// every layer's heads ones it takes and no sub-stage timing. A verify block (MTP sends
+        /// about seven rows) or a batch runs the strided RoPE, which the kernel is not.
+        #[test]
+        fn the_qkv_kernel_runs_only_on_a_one_row_pass_with_its_flag_on() {
+            assert!(takes_qkv_kernel(true, true, false, 1, 1, true));
+            for (flag_on, layers_ok, timing, batch, rows, bf16) in [
+                (false, true, false, 1, 1, true),
+                (true, false, false, 1, 1, true),
+                (true, true, true, 1, 1, true),
+                (true, true, false, 2, 1, true),
+                (true, true, false, 1, 2, true),
+                (true, true, false, 1, 7, true),
+                (true, true, false, 1, 1, false),
+            ] {
+                assert!(
+                    !takes_qkv_kernel(flag_on, layers_ok, timing, batch, rows, bf16),
+                    "flag {flag_on}, layers {layers_ok}, timing {timing}, batch {batch}, \
+                     rows {rows}, bfloat16 {bf16}"
                 );
             }
         }

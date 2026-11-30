@@ -16,14 +16,18 @@
 //! the scalar multiply are bfloat16 operations, as MLX's binary kernels compute them. The kernels
 //! therefore give MLX's result bit for bit, which the tests compare; that is why the flag is an
 //! `Optimization`. They serve bfloat16 rows of at most [`MAX_ROWS`] rows (a decode step, an MTP
-//! verify block) and widths `rms_norm` reduces in one threadgroup (a multiple of four up to 4096);
-//! a prefill chunk and anything else keep the composed ops.
+//! verify block) and widths `rms_norm` reduces in one threadgroup (a multiple of four up to 4096),
+//! which [`accepts`] states; a prefill chunk and anything else keep the composed ops.
 //!
 //! [`serves`] vouches for a pass's input. What a layer computes from it has its shape but takes
 //! the type of the weights' scales and of the routing scale, which a checkpoint may store wider
 //! than bfloat16, so a caller asks [`serves_type`] of every state it is about to hand a kernel. A
 //! wider one goes to [`attn_out_composed`] or [`layer_out_composed`], the ops MLX composes, which
 //! promote it.
+//!
+//! The composed ops are built from [`attn_residual`] and [`layer_epilogue`], which the default
+//! path's decoder layers call too, so the tests compare the kernels against the ops that path runs
+//! rather than against a copy of them.
 
 use std::cell::OnceCell;
 
@@ -40,6 +44,10 @@ lumen_flags::flag! {
     /// sum, the feed-forward norm, the residual add, the layer scalar and the next layer's input
     /// norm). Twelve dispatches a layer become two. Bit for bit what the composed ops give.
     /// Decode-sized passes only (an MTP verify block too); a prefill chunk keeps the composed ops.
+    /// So does every pass while one of the opt-in slots that fold a norm of this glue is on
+    /// (`LUMEN_GEMMA4_FUSE_PRE_POST_NORM_DENSE_MLP`, `LUMEN_GEMMA4_FUSE_NORM_ROUTING_EXPERTS`,
+    /// `LUMEN_GEMMA4_FUSE_LAYER_EPILOGUE`): the kernels compute those norms themselves, so under
+    /// them the slot would never run.
     ///
     /// On by default: a decode token 0.45 ms (2.8%) faster on gemma-4-26b-a4b NVFP4 (M3 Max,
     /// 12 same-process ABBA blocks, paired standard error 0.017 ms), 301 fewer dispatches a token,
@@ -72,12 +80,18 @@ fn threads_for(hidden: i32) -> i32 {
     (hidden / 4 + SIMD - 1) / SIMD * SIMD
 }
 
-/// Whether the kernels serve a hidden state `x` (`[1, L, H]`): bfloat16, at most [`MAX_ROWS`]
-/// rows, a width that is a multiple of four and at most 4096.
+/// Whether a launch takes `rows` rows of `hidden` values: at most [`MAX_ROWS`] rows, of a width
+/// that is a multiple of four and at most [`MAX_HIDDEN`]. A pass asks it through [`serves`] and a
+/// launch checks it again, so a narrower limit here sends a pass to the composed ops rather than
+/// failing it.
+pub(crate) fn accepts(rows: i32, hidden: i32) -> bool {
+    (1..=MAX_ROWS).contains(&rows) && hidden % 4 == 0 && (4..=MAX_HIDDEN).contains(&hidden)
+}
+
+/// Whether the kernels serve a hidden state `x` (`[1, L, H]`): bfloat16, of a shape they
+/// [`accepts`].
 pub(crate) fn serves(x: &Array) -> bool {
-    matches!(x.shape(), &[1, rows, hidden]
-        if (1..=MAX_ROWS).contains(&rows) && hidden % 4 == 0 && (4..=MAX_HIDDEN).contains(&hidden))
-        && serves_type(x)
+    matches!(x.shape(), &[1, rows, hidden] if accepts(rows, hidden)) && serves_type(x)
 }
 
 /// Whether a state has the one type the kernels read and write. A layer asks it of each state it
@@ -88,8 +102,9 @@ pub(crate) fn serves_type(state: &Array) -> bool {
 
 /// The inverse RMS of a row, as `rms_single_row` reduces it: `acc` is this thread's sum of
 /// squares. `sums` (32 floats) and `inv` (one) are threadgroup memory; every thread of the group
-/// must call it, and may call it again at once (the barriers order the reuse).
-const HEADER: &str = r#"
+/// must call it, and may call it again at once (the barriers order the reuse). The q/k/v kernel
+/// norms its heads with it too (`gemma4_qkv_kernel`).
+pub(crate) const ROW_INV_RMS: &str = r#"
 inline float row_inv_rms(
     float acc,
     uint lane,
@@ -289,7 +304,7 @@ fn launch(
     hidden: i32,
 ) -> Result<Vec<Array>> {
     ensure!(
-        (1..=MAX_ROWS).contains(&rows) && hidden % 4 == 0 && (4..=MAX_HIDDEN).contains(&hidden),
+        accepts(rows, hidden),
         "the norm kernels take 1 to {MAX_ROWS} rows of a width that is a multiple of 4 up to \
          {MAX_HIDDEN}, got {rows} rows of {hidden}"
     );
@@ -346,7 +361,7 @@ pub(crate) fn attn_out(
             "gemma4_attn_out_norms",
             &["a", "r", "w_attn", "w_dense", "w_router", "w_moe", "eps"],
             &["h", "dense", "router", "moe"],
-            HEADER,
+            ROW_INV_RMS,
             &format!("{PROLOGUE}{ATTN_OUT_BODY}"),
             /* ensure_row_contiguous */ true,
             /* atomic_outputs */ false,
@@ -407,7 +422,7 @@ pub(crate) fn layer_out(
             "gemma4_layer_out_norms",
             &["d", "m", "r", "w1", "w2", "w_ff", "s", "w_next", "eps"],
             &["out", "next"],
-            HEADER,
+            ROW_INV_RMS,
             &format!("{PROLOGUE}{LAYER_OUT_BODY}"),
             /* ensure_row_contiguous */ true,
             /* atomic_outputs */ false,
@@ -426,8 +441,34 @@ pub(crate) fn layer_out(
         .map_err(|_| anyhow!("the layer-out kernel returned the wrong number of outputs"))
 }
 
-/// [`attn_out`] as the ops `decoder_layer_forward` composes, for states the kernel does not serve
-/// (see the module's note on wider states); they take any float type and promote as MLX does.
+/// `x + rms_norm(a, w)`: the attention's output normed with the post-attention norm and added to
+/// the layer's input, as the default path's decoder layers compute it (they call this).
+pub(crate) fn attn_residual(a: &Array, x: &Array, w: &Array, eps: f32) -> Result<Array> {
+    let normed = rms_norm(a, w, eps).context("layer: post_attention_layernorm")?;
+    mlx_rs::ops::add(x, &normed).context("layer: +residual (attn)")
+}
+
+/// `(residual + rms_norm(h1 + h2, w_ff)) * scalar`: the two branches' normed outputs summed, normed
+/// with the feed-forward norm, added to the residual stream and scaled by the layer scalar, as the
+/// default path's decoder layers compute it (they call this; the opt-in epilogue slot traces the
+/// same ops).
+pub(crate) fn layer_epilogue(
+    h1: &Array,
+    h2: &Array,
+    residual: &Array,
+    w_ff: &Array,
+    scalar: &Array,
+    eps: f32,
+) -> Result<Array> {
+    let sum = mlx_rs::ops::add(h1, h2).context("layer: h1 + h2")?;
+    let ff = rms_norm(&sum, w_ff, eps).context("layer: post_feedforward_layernorm")?;
+    let with_residual = mlx_rs::ops::add(residual, &ff).context("layer: +residual (ff)")?;
+    mlx_rs::ops::multiply(&with_residual, scalar).context("layer: × layer_scalar")
+}
+
+/// [`attn_out`] as the ops the default path composes ([`attn_residual`], then the three input
+/// norms), for states the kernel does not serve (see the module's note on wider states); they take
+/// any float type and promote as MLX does.
 pub(crate) fn attn_out_composed(
     a: &Array,
     x: &Array,
@@ -435,15 +476,15 @@ pub(crate) fn attn_out_composed(
     eps: f32,
 ) -> Result<[Array; 4]> {
     let [w_attn, w_dense, w_router, w_moe] = weights;
-    let normed = rms_norm(a, w_attn, eps).context("layer: post_attention_layernorm")?;
-    let h = mlx_rs::ops::add(x, &normed).context("layer: +residual (attn)")?;
+    let h = attn_residual(a, x, w_attn, eps)?;
     let dense = rms_norm(&h, w_dense, eps).context("layer: pre_feedforward_layernorm")?;
     let router = rms_norm(&h, w_router, eps).context("router: rms_norm")?;
     let moe = rms_norm(&h, w_moe, eps).context("layer: pre_feedforward_layernorm_2")?;
     Ok([h, dense, router, moe])
 }
 
-/// [`layer_out`] as the composed ops, then the next norm, for states the kernel does not serve.
+/// [`layer_out`] as the composed ops (the branches' output norms, then [`layer_epilogue`]), then
+/// the next norm, for states the kernel does not serve.
 pub(crate) fn layer_out_composed(
     d: &Array,
     m: &Array,
@@ -455,10 +496,7 @@ pub(crate) fn layer_out_composed(
     let [w1, w2, w_ff, w_next] = weights;
     let h1 = rms_norm(d, w1, eps).context("layer: post_feedforward_layernorm_1")?;
     let h2 = rms_norm(m, w2, eps).context("layer: post_feedforward_layernorm_2")?;
-    let sum = mlx_rs::ops::add(&h1, &h2).context("layer: h1 + h2")?;
-    let ff = rms_norm(&sum, w_ff, eps).context("layer: post_feedforward_layernorm")?;
-    let with_residual = mlx_rs::ops::add(h, &ff).context("layer: +residual (ff)")?;
-    let out = mlx_rs::ops::multiply(&with_residual, scalar).context("layer: × layer_scalar")?;
+    let out = layer_epilogue(&h1, &h2, h, w_ff, scalar, eps)?;
     let next = rms_norm(&out, w_next, eps).context("layer: the next norm")?;
     Ok([out, next])
 }
@@ -525,12 +563,14 @@ mod tests {
         assert_eq!(differ, 0, "{what}: {differ} of {} values differ", w.len());
     }
 
-    /// The composed ops `decoder_layer_forward` runs after the attention.
+    /// The composed ops after the attention: the default path's [`attn_residual`], then the input
+    /// norms of the dense MLP, the router and the experts.
     fn attn_out_composed(a: &Array, x: &Array, w: [&Array; 4]) -> [Array; 4] {
         super::attn_out_composed(a, x, w, EPS).expect("the composed attention-out ops")
     }
 
-    /// The composed ops at the end of a layer, then the next layer's input norm.
+    /// The composed ops at the end of a layer (the branches' output norms, then the default path's
+    /// [`layer_epilogue`]), then the next layer's input norm.
     fn layer_out_composed(
         d: &Array,
         m: &Array,
@@ -695,5 +735,9 @@ mod tests {
         );
         assert!(!serves(&wide) && !serves(&tall) && !serves(&x_wide) && !serves(&odd));
         assert!(serves(&x));
+        // Gemma 4 26B's width, from a decode step up to the longest verify block.
+        assert!(accepts(1, 2816) && accepts(MAX_ROWS, 2816));
+        assert!(!accepts(0, 2816) && !accepts(MAX_ROWS + 1, 2816));
+        assert!(!accepts(1, 2814) && !accepts(1, 8192));
     }
 }

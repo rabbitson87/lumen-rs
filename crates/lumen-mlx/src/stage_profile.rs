@@ -8,7 +8,8 @@
 //! whatever the barriers cost; the evaluation wall time includes a synchronisation per stage, so
 //! read it as a ratio, not as an absolute. Off, a mark costs one thread-local read.
 //!
-//! The model decides which passes are profiled ([`begin`]); a prefill runs unchanged.
+//! The model decides which passes are profiled ([`begin`]), for as long as the pass holds the
+//! [`Pass`] it returns; a prefill runs unchanged, and so does any pass that does not begin one.
 //! `examples/gemma4_profile.rs` prints the report.
 
 use std::cell::Cell;
@@ -75,9 +76,24 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Starts a pass: profiled when `on` (the model's stage flag is on and the pass is a decode step).
-pub(crate) fn begin(on: bool) {
-    ACTIVE.with(|a| a.set(on));
+/// A pass being built, profiled or not. Dropping it puts back whether the thread was profiling
+/// before [`begin`] (outside any pass, not), so the marks of a later pass that does not begin one,
+/// such as a batched decode, are not charged to a step they are no part of.
+#[must_use = "the pass is profiled only while its `Pass` lives"]
+pub(crate) struct Pass {
+    was_active: bool,
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        ACTIVE.with(|a| a.set(self.was_active));
+    }
+}
+
+/// Starts a pass: profiled when `on` (the model's stage flag is on and the pass is a decode step),
+/// until the returned [`Pass`] drops.
+pub(crate) fn begin(on: bool) -> Pass {
+    let was_active = ACTIVE.with(|a| a.replace(on));
     if on {
         let mut guard = state();
         let st = guard.get_or_insert_with(|| State {
@@ -88,6 +104,7 @@ pub(crate) fn begin(on: bool) {
         st.steps += 1;
         st.last = Instant::now();
     }
+    Pass { was_active }
 }
 
 /// Ends a stage: evaluates `outs` and charges everything since the previous mark to `stage`.
@@ -185,4 +202,26 @@ pub fn stage_report() -> Option<String> {
         ms(sum.encode_ns)
     );
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pass records its marks while its `Pass` lives and not after: a mark made once it has
+    /// dropped (a batched decode builds its graph that way, without beginning a pass) is not
+    /// charged to the step.
+    #[test]
+    fn marks_after_the_pass_drops_are_not_recorded() {
+        stage_reset();
+        {
+            let _pass = begin(true);
+            mark("inside the pass", &[]).expect("mark");
+        }
+        mark("after the pass", &[]).expect("mark");
+        let report = stage_report().expect("a profiled pass");
+        stage_reset();
+        assert!(report.contains("inside the pass"), "{report}");
+        assert!(!report.contains("after the pass"), "{report}");
+    }
 }
