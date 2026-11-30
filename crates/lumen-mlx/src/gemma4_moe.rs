@@ -17,6 +17,9 @@ pub(crate) mod imp {
 
     use std::ffi::CStr;
 
+    use crate::gemma4_lm_head::{
+        self as lm_head, LM_HEAD_4BIT_FORMAT, LmHead4Bit, LmHead4BitFormat,
+    };
     use crate::gemma4_norm_kernels as glue;
     use crate::kv_disk::{
         ArrayRecord, LayerKindTag, LayerMeta, RecordArray, array_at, push_record,
@@ -36,7 +39,7 @@ pub(crate) mod imp {
     // arithmetic lives outside both.
     use crate::native_quant::{
         MODE_AFFINE, MODE_MXFP4, MODE_MXFP8, MODE_NVFP4, dequantize_with_mode,
-        gather_qmm_with_mode, quantize_with_mode, quantized_matmul_with_mode,
+        gather_qmm_with_mode, quantize_with_mode,
     };
     use crate::qwen3_5_moe::{ResolvedLinear, argmax_rows, validate_safetensors_complete};
     use crate::vision_splice::{clip_runs_to_window, image_token_runs};
@@ -2412,14 +2415,19 @@ pub(crate) mod imp {
     /// Pin one of the decode kernels' flags process-wide, by its env name, for an in-process A/B
     /// (`examples/gemma4_profile.rs --ab`). Errors on a name it does not know. The names are the
     /// flags' own (`describe().env`), so a renamed flag cannot leave a stale one here.
+    ///
+    /// `LUMEN_GEMMA4_LM_HEAD_4BIT` is among them, but its copy is built only by a load with the
+    /// flag on: pinning it on over a model loaded without leaves the 8-bit head in place.
     pub fn set_decode_kernel_flag(env: &str, on: bool) -> Result<()> {
+        use crate::gemma4_lm_head::lm_head_4bit;
         use crate::gemma4_norm_kernels::norm_kernels;
         use crate::gemma4_qkv_kernel::qkv_kernel;
         use crate::gemma4_route_kernel::route_kernel;
-        let flags: [(&str, fn(bool)); 3] = [
+        let flags: [(&str, fn(bool)); 4] = [
             (norm_kernels::describe().env, norm_kernels::set),
             (route_kernel::describe().env, route_kernel::set),
             (qkv_kernel::describe().env, qkv_kernel::set),
+            (lm_head_4bit::describe().env, lm_head_4bit::set),
         ];
         let (_, set) = flags
             .into_iter()
@@ -3238,6 +3246,9 @@ pub(crate) mod imp {
     pub struct NativeGemma4Model {
         config: NativeGemma4Config,
         embed_tokens: EmbedTokensWeights,
+        /// The 4-bit copy of the tied LM head, built at load when `LUMEN_GEMMA4_LM_HEAD_4BIT` is
+        /// on then (`gemma4_lm_head`); the head reads it while the flag stays on.
+        lm_head_4bit: Option<LmHead4Bit>,
         final_norm: Array,
         layers: Vec<ResolvedGemma4LayerWeights>,
         // pre-allocated constants reused on every forward call.
@@ -3399,6 +3410,38 @@ pub(crate) mod imp {
 
             let embed_tokens =
                 resolve_embed_tokens(&weights, &cfg, "language_model.model.embed_tokens")?;
+            // A critical-logit correction sidecar holds `W_bf16 - W_q` for the head this
+            // checkpoint ships; added to a 4-bit copy's logits it would correct the wrong error.
+            let correction_sidecar = model_dir
+                .join(crate::gemma4_critical_correction::SIDECAR_FILENAME)
+                .exists();
+            if correction_sidecar && lm_head::lm_head_4bit::get() {
+                eprintln!(
+                    "[gemma4-load] LM head: {} is calibrated to the checkpoint's own head; \
+                     keeping it, no 4-bit copy",
+                    crate::gemma4_critical_correction::SIDECAR_FILENAME
+                );
+            }
+            let lm_head_4bit = if lm_head::lm_head_4bit::get() && !correction_sidecar {
+                let started = Instant::now();
+                let copy = lm_head::build(&embed_tokens, LM_HEAD_4BIT_FORMAT)
+                    .context("load: build the 4-bit LM head copy")?;
+                match &copy {
+                    Some(copy) => eprintln!(
+                        "[gemma4-load] LM head: 4-bit copy ({}), {:.1} MB, built in {:.2} s",
+                        copy.format().label(),
+                        copy.nbytes() as f64 / 1e6,
+                        started.elapsed().as_secs_f64()
+                    ),
+                    None => eprintln!(
+                        "[gemma4-load] LM head: LUMEN_GEMMA4_LM_HEAD_4BIT is on, but the \
+                         embedding is bf16 or already 4-bit or narrower; no copy"
+                    ),
+                }
+                copy
+            } else {
+                None
+            };
             let final_norm = require_clone(&weights, "language_model.model.norm.weight")?;
 
             let mut layers = cfg
@@ -3625,6 +3668,7 @@ pub(crate) mod imp {
             Ok(Self {
                 config: cfg,
                 embed_tokens,
+                lm_head_4bit,
                 final_norm,
                 layers,
                 const_ones_head_dim_sliding,
@@ -6719,6 +6763,86 @@ pub(crate) mod imp {
             runs: &[(usize, usize)],
             soft: &[Array],
         ) -> Result<Array> {
+            // The pass stays profiled while `_pass` lives, so the head is charged to it too.
+            let (h, _pass) =
+                self.final_hidden_with_soft(input_ids, cache, span_start, runs, soft)?;
+            let l = input_ids.shape()[1];
+
+            // MTP capture hook — when the drafter is active and the MTP
+            // step requested last-layer h capture, stash a clone here.
+            // Plain `&Array::clone` is a refcount bump on the underlying
+            // lazy graph, not a deep copy. No cost when capture is off.
+            if self
+                .mtp_capture_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && let Ok(mut slot) = self.mtp_capture_slot.lock()
+            {
+                *slot = Some(h.clone());
+            }
+
+            // Optional: reduce h to last position before lm_head when the
+            // caller only needs next-token logits. Skips the dominant
+            // `L × hidden × vocab` quantized matmul (e.g. 8192 × 2880 ×
+            // 262144 / 2 ≈ 3 TFLOPs at 8K, ~8000× more than slice-then-mm).
+            // L=1 path is a no-op so the guard simply avoids the extra
+            // take_axis dispatch at decode.
+            let h_for_lm_head = if slice_last_token && l > 1 {
+                let last_pos = l - 1;
+                let last_idx = Array::from_slice(&[last_pos], &[1]);
+                mlx_rs::ops::indexing::take_axis(&h, &last_idx, 1)
+                    .context("forward: slice h to last position for lm_head")?
+            } else {
+                h
+            };
+
+            // Phase B (v0.6.0 tool-call robustness) — stash a clone of
+            // `h_for_lm_head` for the backend's logit-correction kernel.
+            // Same lazy-graph refcount-bump semantics as the MTP capture
+            // above; no overhead when capture is off.
+            if self
+                .correction_capture_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && let Ok(mut slot) = self.correction_capture_slot.lock()
+            {
+                *slot = Some(h_for_lm_head.clone());
+            }
+
+            // (5+6) Tied lm_head + softcap.
+            let logits = self.tied_lm_head_plus_softcap(&h_for_lm_head)?;
+            stage_mark("lm_head + softcap", &[&logits])?;
+
+            dump_hidden(&logits, "logits")?;
+            Ok(logits)
+        }
+
+        /// The post-final-norm hidden state of every position of `input_ids`, `[1, L, hidden]`:
+        /// what the LM head reads, with `cache` advanced as [`Self::forward`] advances it. For a
+        /// harness that applies more than one head to the same states
+        /// (`examples/gemma4_lm_head_quality.rs`).
+        pub fn forward_hidden(
+            &self,
+            input_ids: &[u32],
+            cache: &mut NativeGemma4PromptCache,
+        ) -> Result<Array> {
+            if input_ids.is_empty() {
+                return Err(anyhow!("forward_hidden: empty input_ids"));
+            }
+            let ids = Array::from_slice(input_ids, &[1, input_ids.len() as i32]);
+            Ok(self.final_hidden_with_soft(&ids, cache, 0, &[], &[])?.0)
+        }
+
+        /// Steps (1)-(4) of a forward (embedding, vision splice, decoder layers, final norm) for
+        /// [`Self::forward_array_impl_with_soft`]'s arguments. Returns the post-final-norm hidden
+        /// state and the stage profile's pass, which also profiles whatever the caller builds on
+        /// that state until it drops.
+        fn final_hidden_with_soft(
+            &self,
+            input_ids: &Array,
+            cache: &mut NativeGemma4PromptCache,
+            span_start: i32,
+            runs: &[(usize, usize)],
+            soft: &[Array],
+        ) -> Result<(Array, crate::stage_profile::Pass)> {
             let cfg = &self.config.text_config;
             assert_eq!(
                 cfg.hidden_size_per_layer_input, 0,
@@ -6744,9 +6868,9 @@ pub(crate) mod imp {
             // (2) h *= sqrt(hidden_size) — Phase 1.5 P8: cached const_embed_scale.
             let h = mlx_rs::ops::multiply(&h, &self.const_embed_scale)
                 .context("forward: × sqrt(hidden_size)")?;
-            // Profiled while `_pass` lives, so a pass that does not begin one (a batched decode)
+            // Profiled while `pass` lives, so a pass that does not begin one (a batched decode)
             // never records into the profile.
-            let _pass =
+            let pass =
                 crate::stage_profile::begin(l as usize <= PROFILE_DECODE_ROWS && stage_sync::get());
             stage_mark("embed", &[&h])?;
 
@@ -6823,78 +6947,37 @@ pub(crate) mod imp {
             };
             stage_mark("final norm", &[&h])?;
             dump_hidden(&h, "final_norm")?;
-
-            // MTP capture hook — when the drafter is active and the MTP
-            // step requested last-layer h capture, stash a clone here.
-            // Plain `&Array::clone` is a refcount bump on the underlying
-            // lazy graph, not a deep copy. No cost when capture is off.
-            if self
-                .mtp_capture_enabled
-                .load(std::sync::atomic::Ordering::Relaxed)
-                && let Ok(mut slot) = self.mtp_capture_slot.lock()
-            {
-                *slot = Some(h.clone());
-            }
-
-            // Optional: reduce h to last position before lm_head when the
-            // caller only needs next-token logits. Skips the dominant
-            // `L × hidden × vocab` quantized matmul (e.g. 8192 × 2880 ×
-            // 262144 / 2 ≈ 3 TFLOPs at 8K, ~8000× more than slice-then-mm).
-            // L=1 path is a no-op so the guard simply avoids the extra
-            // take_axis dispatch at decode.
-            let h_for_lm_head = if slice_last_token && l > 1 {
-                let last_pos = l - 1;
-                let last_idx = Array::from_slice(&[last_pos], &[1]);
-                mlx_rs::ops::indexing::take_axis(&h, &last_idx, 1)
-                    .context("forward: slice h to last position for lm_head")?
-            } else {
-                h
-            };
-
-            // Phase B (v0.6.0 tool-call robustness) — stash a clone of
-            // `h_for_lm_head` for the backend's logit-correction kernel.
-            // Same lazy-graph refcount-bump semantics as the MTP capture
-            // above; no overhead when capture is off.
-            if self
-                .correction_capture_enabled
-                .load(std::sync::atomic::Ordering::Relaxed)
-                && let Ok(mut slot) = self.correction_capture_slot.lock()
-            {
-                *slot = Some(h_for_lm_head.clone());
-            }
-
-            // (5+6) Tied lm_head + softcap.
-            let logits = self.tied_lm_head_plus_softcap(&h_for_lm_head)?;
-            stage_mark("lm_head + softcap", &[&logits])?;
-
-            dump_hidden(&logits, "logits")?;
-            Ok(logits)
+            Ok((h, pass))
         }
 
         /// Tied lm_head (`h @ embed.weight.T` via quantized matmul) followed
         /// by Gemma 4's final logit softcap. Extracted from
         /// `forward_array_impl` so the MTP drafter path can reuse the same
         /// trunk lm_head when projecting drafter hidden → vocab logits.
+        ///
+        /// Reads the 4-bit copy instead while `LUMEN_GEMMA4_LM_HEAD_4BIT` is on and the copy
+        /// was built at load.
         pub fn tied_lm_head_plus_softcap(&self, h: &Array) -> Result<Array> {
-            let logits = match &self.embed_tokens {
-                EmbedTokensWeights::Bf16(w) => {
-                    let w_t = mlx_rs::ops::transpose_axes(w, &[1, 0])
-                        .context("tied_lm_head(bf16): transpose embed weights")?;
-                    mlx_rs::ops::matmul(h, &w_t).context("tied_lm_head(bf16): matmul h @ W.T")?
-                }
-                EmbedTokensWeights::Quantized(embed) => quantized_matmul_with_mode(
-                    h,
-                    &embed.weight,
-                    &embed.scales,
-                    embed.biases.as_ref(),
-                    /* transpose */ true,
-                    embed.group_size,
-                    embed.bits,
-                    embed.mode,
-                )
-                .context("tied_lm_head_plus_softcap: quantized_matmul failed")?,
-            };
+            self.lm_head_logits(h, lm_head::in_use(self.lm_head_4bit.as_ref()))
+        }
+
+        /// The tied LM head on `h`, or `copy` in its place, then the softcap: what a forward
+        /// ends with, whatever the flag says. For a harness that compares heads on one hidden
+        /// state (`examples/gemma4_lm_head_quality.rs`).
+        pub fn lm_head_logits(&self, h: &Array, copy: Option<&LmHead4Bit>) -> Result<Array> {
+            let logits = lm_head::logits(h, &self.embed_tokens, copy)?;
             self.apply_logit_softcap(&logits)
+        }
+
+        /// A 4-bit copy of this model's tied LM head in `format`, or `None` when the embedding
+        /// is bf16 or already 4 bits or narrower. Built in row chunks, evaluated.
+        pub fn build_lm_head_4bit(&self, format: LmHead4BitFormat) -> Result<Option<LmHead4Bit>> {
+            lm_head::build(&self.embed_tokens, format)
+        }
+
+        /// The 4-bit LM head copy built at load, if `LUMEN_GEMMA4_LM_HEAD_4BIT` was on then.
+        pub fn lm_head_4bit(&self) -> Option<&LmHead4Bit> {
+            self.lm_head_4bit.as_ref()
         }
 
         /// Argmax of logits at the last sequence position. Convenience for

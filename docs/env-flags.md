@@ -20,6 +20,7 @@ value → on.
 | `LUMEN_GEMMA4_FUSE_ROUTER` | on | Optimization | `lumen_mlx::gemma4_moe::imp::fuse_router` |
 | `LUMEN_GEMMA4_FUSE_ROUTING_EXPERTS` | on | Optimization | `lumen_mlx::gemma4_moe::imp::fuse_routing_experts` |
 | `LUMEN_GEMMA4_FUSE_SOFTCAP` | on | Optimization | `lumen_mlx::gemma4_moe::imp::fuse_softcap` |
+| `LUMEN_GEMMA4_LM_HEAD_4BIT` | on | Behavior | `lumen_mlx::gemma4_lm_head::lm_head_4bit` |
 | `LUMEN_GEMMA4_NORM_KERNELS` | on | Optimization | `lumen_mlx::gemma4_norm_kernels::norm_kernels` |
 | `LUMEN_GEMMA4_PREFILL_CHUNK_LOG` | off | Diagnostic | `lumen_mlx::gemma4_moe::imp::prefill_chunk_log` |
 | `LUMEN_GEMMA4_QKV_KERNEL` | on | Optimization | `lumen_mlx::gemma4_qkv_kernel::qkv_kernel` |
@@ -182,6 +183,32 @@ Fuse routing into the expert dispatch, replacing the two-slot
 *Optimization, default on.*
 
 Fuse the attention logit softcap. Output-identical.
+
+### `LUMEN_GEMMA4_LM_HEAD_4BIT`
+
+*Behavior, default on.*
+
+Compute Gemma 4's logits from a 4-bit copy of the tied LM head instead of the
+ embedding table itself. Default on. The copy (`LM_HEAD_4BIT_FORMAT`, affine 4-bit group
+ 32) is built at load from an embedding of more than 4 bits; a bf16 or already 4-bit
+ embedding gets no copy and keeps its head, and so does a checkpoint that ships a
+ critical-logit correction sidecar (its corrections are fitted to its own head). Changes
+ the logits; `0` restores the 8-bit head.
+
+ On gemma-4-26b-a4b NVFP4 (embedding affine 8-bit group 64, 262,144 × 2,816) the head
+ reads 784 MB a decode step and the copy 461 MB: −1.10 ms of a 15.7 ms step (−7.0%,
+ in-process ABBA). Against the 8-bit head over 22,517 teacher-forced positions of 11 texts
+ it agrees on the top token 92.6% of the time, mean KL 0.032, perplexity +1.2% (group 64:
+ 91.5%, 0.046, +3.5%; NVFP4: 91.5%, 0.044, +0.5%). GSM8K 0-39: 37/40 against the 8-bit
+ head's 37/40, and 45 tool calls over the fixed agent tasks with no syntax, schema or path
+ error. Measured with `examples/gemma4_lm_head_quality.rs`.
+
+ The embedding lookup keeps reading the 8-bit table, so the copy is 461 MB of memory on
+ top. Built 16,384 rows at a time (92 MB of bf16 a chunk; joining the chunks holds the
+ copy twice for a moment), which makes the load about 0.2 s longer.
+
+ Read per step, so `examples/gemma4_profile.rs --ab LUMEN_GEMMA4_LM_HEAD_4BIT` can flip it
+ between blocks; the copy exists only if the flag was on at load.
 
 ### `LUMEN_GEMMA4_NORM_KERNELS`
 

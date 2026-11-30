@@ -250,6 +250,13 @@ fn main() -> Result<()> {
 
     let model = NativeGemma4Model::load(&dir).context("load the checkpoint")?;
     if let Some(flag) = ab_flag {
+        // Its copy is built only by a load with the flag on; without it both arms read 8 bits.
+        if flag == "LUMEN_GEMMA4_LM_HEAD_4BIT" && model.lm_head_4bit().is_none() {
+            return Err(anyhow!(
+                "no 4-bit LM head was built: run with LUMEN_GEMMA4_LM_HEAD_4BIT=1 so the load \
+                 builds it (an embedding of 4 bits or fewer, or bf16, gets none)"
+            ));
+        }
         return ab(&model, &ids, &flag, rounds, warm, steps);
     }
     let n_layers = model.num_layers();
