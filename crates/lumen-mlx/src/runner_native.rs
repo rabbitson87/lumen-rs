@@ -602,6 +602,9 @@ mod imp {
             )
         })?;
 
+        // Every file comes from the commit `info` listed, so a push to the repo mid-download
+        // cannot leave the config and the shards from two different snapshots.
+        let sha = info.sha.clone();
         let safetensors: Vec<String> = info
             .siblings
             .unwrap_or_default()
@@ -615,9 +618,10 @@ mod imp {
             ));
         }
 
-        let config_path = crate::hf_download(&repo, "config.json").with_context(|| {
-            format!("native mlx-rs runner: download config.json from `{model_id}`")
-        })?;
+        let config_path =
+            crate::hf_download(&repo, "config.json", sha.as_deref()).with_context(|| {
+                format!("native mlx-rs runner: download config.json from `{model_id}`")
+            })?;
         let snapshot_dir = config_path
             .parent()
             .ok_or_else(|| {
@@ -629,15 +633,15 @@ mod imp {
             .to_path_buf();
 
         for fname in &safetensors {
-            crate::hf_download(&repo, fname).with_context(|| {
+            crate::hf_download(&repo, fname, sha.as_deref()).with_context(|| {
                 format!("native mlx-rs runner: download `{fname}` from `{model_id}`")
             })?;
         }
 
         // Optional companions; ignore failures so offline-friendly partial
         // snapshots still work.
-        let _ = crate::hf_download(&repo, "model.safetensors.index.json");
-        let _ = crate::hf_download(&repo, "tokenizer.json");
+        let _ = crate::hf_download(&repo, "model.safetensors.index.json", sha.as_deref());
+        let _ = crate::hf_download(&repo, "tokenizer.json", sha.as_deref());
 
         Ok(snapshot_dir)
     }
