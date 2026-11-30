@@ -225,16 +225,69 @@ const HYGIENE: &[(&str, &str)] = &[
     ("personal email", "hsng95@gmail.com"),
 ];
 
+/// What a gate run was asked to cover.
+#[derive(Debug, Default, PartialEq)]
+struct Mode {
+    /// Skip the test suite and red-green.
+    quick: bool,
+    /// Skip red-green only: every code check, the suite included.
+    code: bool,
+    /// Narrow the suite and red-green to what the diff from this revision touches.
+    changed: Option<String>,
+}
+
+const USAGE: &str = "usage: cargo xtask gate [--quick | --code] [--changed[=REV]]";
+
+fn parse_mode(mut args: Vec<String>) -> Result<Mode, String> {
+    let mut mode = Mode {
+        changed: crate::changes::take_flag(&mut args),
+        ..Mode::default()
+    };
+    for a in &args {
+        match a.as_str() {
+            "--quick" => mode.quick = true,
+            "--code" => mode.code = true,
+            other => return Err(format!("unknown gate option {other:?}\n{USAGE}")),
+        }
+    }
+    Ok(mode)
+}
+
+/// The arguments `step` runs with in `mode`, or the option that skips it.
+fn step_args(step: &Step, mode: &Mode) -> Result<Vec<String>, &'static str> {
+    let slow = matches!(step.name, "test (representative)" | "red-green");
+    if mode.quick && slow {
+        return Err("--quick");
+    }
+    if mode.code && step.name == "red-green" {
+        return Err("--code");
+    }
+    let mut args: Vec<String> = step.args.iter().map(|a| a.to_string()).collect();
+    if let (true, Some(rev)) = (slow, &mode.changed) {
+        args.push(format!("--changed={rev}"));
+    }
+    Ok(args)
+}
+
 pub fn main(args: Vec<String>) -> ExitCode {
-    let quick = args.iter().any(|a| a == "--quick");
+    let mode = match parse_mode(args) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
     let started = Instant::now();
     let mut failures: Vec<&str> = Vec::new();
 
     for step in STEPS {
-        if quick && matches!(step.name, "test (representative)" | "red-green") {
-            println!("── {} … SKIPPED (--quick)", step.name);
-            continue;
-        }
+        let args = match step_args(step, &mode) {
+            Ok(a) => a,
+            Err(option) => {
+                println!("── {} … SKIPPED ({option})", step.name);
+                continue;
+            }
+        };
         // Derived from the args rather than a struct field: a step whose first
         // argument is `+nightly` needs nightly, and there is no way for the two
         // to disagree.
@@ -250,7 +303,7 @@ pub fn main(args: Vec<String>) -> ExitCode {
         let _ = std::io::stdout().flush();
 
         let t = Instant::now();
-        let status = Command::new(step.program).args(step.args).status();
+        let status = Command::new(step.program).args(&args).status();
         let elapsed = t.elapsed().as_secs_f64();
 
         match status {
@@ -294,8 +347,8 @@ pub fn main(args: Vec<String>) -> ExitCode {
     println!();
     if failures.is_empty() {
         println!("gate PASSED in {total:.1}s");
-        if quick {
-            println!("  (--quick skipped the test and red-green steps)");
+        for note in scope_notes(&mode) {
+            println!("  ({note})");
         }
         println!(
             "  not covered here — these belong to a release, see docs/release-checklist.md:\n\
@@ -306,6 +359,24 @@ pub fn main(args: Vec<String>) -> ExitCode {
         println!("gate FAILED in {total:.1}s: {}", failures.join(", "));
         ExitCode::FAILURE
     }
+}
+
+/// What a passing run in `mode` did not cover. Empty for the full gate.
+fn scope_notes(mode: &Mode) -> Vec<String> {
+    let mut notes = Vec::new();
+    if mode.quick {
+        notes.push("--quick skipped the test and red-green steps".to_string());
+    } else if mode.code {
+        notes.push("--code skipped red-green; the full gate runs it before a push".to_string());
+    }
+    if let (Some(rev), false) = (&mode.changed, mode.quick) {
+        notes.push(format!(
+            "--changed: the suite{} covered only what the diff from {rev} touches; the \
+             full gate is the one a branch passes before review",
+            if mode.code { "" } else { " and red-green" }
+        ));
+    }
+    notes
 }
 
 /// Whether a nightly toolchain is installed.
@@ -395,5 +466,79 @@ mod tests {
             test < rg,
             "red-green re-runs guards, so it costs more than one pass"
         );
+    }
+
+    fn step(name: &str) -> &'static Step {
+        STEPS.iter().find(|s| s.name == name).expect("a gate step")
+    }
+
+    fn mode(args: &[&str]) -> Mode {
+        parse_mode(args.iter().map(|a| a.to_string()).collect()).unwrap()
+    }
+
+    /// `--code` drops red-green and nothing else; `--quick` drops the suite as
+    /// well; `--changed` narrows the two slow steps and leaves the rest whole.
+    #[test]
+    fn each_mode_skips_or_narrows_only_its_steps() {
+        let full = mode(&[]);
+        assert_eq!(full, Mode::default());
+        for s in STEPS {
+            assert_eq!(
+                step_args(s, &full).unwrap(),
+                s.args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                "the full gate runs {} as written",
+                s.name
+            );
+        }
+
+        let code = mode(&["--code"]);
+        for s in STEPS {
+            assert_eq!(
+                step_args(s, &code).is_err(),
+                s.name == "red-green",
+                "--code and {}",
+                s.name
+            );
+        }
+
+        let quick = mode(&["--quick"]);
+        assert_eq!(step_args(step("red-green"), &quick), Err("--quick"));
+        assert_eq!(
+            step_args(step("test (representative)"), &quick),
+            Err("--quick")
+        );
+        assert!(step_args(step("clippy"), &quick).is_ok());
+
+        let changed = mode(&["--changed=origin/main"]);
+        for name in ["test (representative)", "red-green"] {
+            let args = step_args(step(name), &changed).unwrap();
+            assert_eq!(
+                args.last().map(String::as_str),
+                Some("--changed=origin/main")
+            );
+        }
+        assert_eq!(
+            step_args(step("clippy"), &changed).unwrap(),
+            step("clippy").args
+        );
+        let both = mode(&["--code", "--changed"]);
+        assert!(step_args(step("red-green"), &both).is_err());
+        assert!(
+            step_args(step("test (representative)"), &both)
+                .unwrap()
+                .contains(&"--changed=main".to_string())
+        );
+    }
+
+    /// A mistyped option is refused rather than read as the full gate, and a
+    /// narrowed pass says what it left out.
+    #[test]
+    fn a_narrowed_pass_says_so_and_a_typo_is_refused() {
+        assert!(parse_mode(vec!["--chnaged".into()]).is_err());
+        assert!(scope_notes(&mode(&[])).is_empty());
+        assert!(scope_notes(&mode(&["--code"]))[0].contains("red-green"));
+        let notes = scope_notes(&mode(&["--changed"]));
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("main"), "{notes:?}");
     }
 }

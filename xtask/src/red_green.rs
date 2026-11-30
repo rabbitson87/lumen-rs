@@ -4,16 +4,26 @@
 //! A guard written *after* a fix is worth nothing until you show it fails
 //! without the fix — and that is the easy mistake to make when the fix already
 //! works. For each defect this reverts the fix in place, requires the named
-//! guards to go RED, restores the source, and requires them GREEN again. A
-//! guard that passes in both states is reported as VACUOUS and the run fails.
+//! guards to go RED, and puts the source back. A guard that passes with the
+//! defect reintroduced is reported as VACUOUS and the run fails.
+//!
+//! Green is proved once per guard, on the clean tree, before the first
+//! mutation and again after the last; red is proved per entry. Between them
+//! the restore is checked by content — every touched file against its
+//! original, and the whole tree (`git status`, `git diff`) against how it was
+//! after the first clean pass — so an entry costs one build, not three.
+//!
+//! `--changed[=REV]` runs only the entries a diff touches, `--checkpoint` only
+//! the ones that load a real checkpoint.
 //!
 //! Each entry also records the symptom the defect produced in production, so
 //! `--list` doubles as the evidence for "this was already broken".
 
-use crate::repo_root;
-use std::collections::BTreeSet;
+use crate::{changes, repo_root};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::Instant;
 
 const MLX: &str = "crates/lumen-mlx/src";
 const DIF: &str = "crates/lumen-diffusion/src";
@@ -4390,9 +4400,9 @@ fn journal_dir() -> PathBuf {
 /// Journal entries are named after the file they back up, with separators
 /// escaped, so the directory listing is its own index — no format to parse and
 /// nothing that can be half-written.
-fn journal_entry(path: &Path) -> PathBuf {
+fn journal_entry(journal: &Path, path: &Path) -> PathBuf {
     let rel = path.strip_prefix(repo_root()).unwrap_or(path);
-    journal_dir().join(rel.to_string_lossy().replace(['/', '\\'], "%"))
+    journal.join(rel.to_string_lossy().replace(['/', '\\'], "%"))
 }
 
 /// Put back anything a killed run left mutated. Returns how many files it
@@ -4419,87 +4429,269 @@ fn repair_interrupted_run() -> std::io::Result<usize> {
     Ok(repaired)
 }
 
-/// Restores every touched file when it goes out of scope, including on panic.
+/// Puts every touched file back when it goes out of scope, including on panic.
+///
+/// [`Restore::finish`] is the normal end: it puts the files back and then
+/// compares each with its original byte for byte.
 struct Restore {
+    journal: PathBuf,
+    /// Each file's text before the first mutation touched it.
     saved: Vec<(PathBuf, String)>,
 }
 
 impl Restore {
     fn new() -> Self {
-        Self { saved: Vec::new() }
+        Self::journaled_in(journal_dir())
     }
+
+    fn journaled_in(journal: PathBuf) -> Self {
+        Self {
+            journal,
+            saved: Vec::new(),
+        }
+    }
+
+    /// The file's current text. The first call for a file also keeps that
+    /// text, and journals it, as the original to put back; a later call (a
+    /// second mutation of the same file) keeps nothing, or the journal would
+    /// hold the half-mutated text.
     fn keep(&mut self, path: &Path) -> std::io::Result<String> {
         let text = std::fs::read_to_string(path)?;
-        // Journal first, mutate second — the reverse order would leave a window
-        // where a kill loses the original.
-        std::fs::create_dir_all(journal_dir())?;
-        std::fs::write(journal_entry(path), &text)?;
-        self.saved.push((path.to_path_buf(), text.clone()));
+        if !self.saved.iter().any(|(p, _)| p == path) {
+            // Journal first, mutate second — the reverse order would leave a
+            // window where a kill loses the original.
+            std::fs::create_dir_all(&self.journal)?;
+            std::fs::write(journal_entry(&self.journal, path), &text)?;
+            self.saved.push((path.to_path_buf(), text.clone()));
+        }
         Ok(text)
+    }
+
+    /// Writes every original back and returns what could not be written. A
+    /// file that could not be written keeps its journal entry, so the next run
+    /// repairs it.
+    fn put_back(&mut self) -> Vec<String> {
+        let mut failed = Vec::new();
+        for (path, text) in self.saved.drain(..) {
+            if let Err(e) = std::fs::write(&path, &text) {
+                failed.push(format!(
+                    "could not restore {}: {e} — run `git checkout -- {}`",
+                    path.display(),
+                    path.display()
+                ));
+                continue;
+            }
+            let _ = std::fs::remove_file(journal_entry(&self.journal, &path));
+        }
+        let _ = std::fs::remove_dir(&self.journal);
+        failed
+    }
+
+    /// Puts the files back and checks each against its original.
+    fn finish(mut self) -> Result<(), String> {
+        let originals = self.saved.clone();
+        let mut failed = self.put_back();
+        for (path, text) in &originals {
+            match std::fs::read(path) {
+                Ok(now) if now == text.as_bytes() => {}
+                Ok(_) => failed.push(format!(
+                    "{} differs from its original after the restore",
+                    path.display()
+                )),
+                Err(e) => failed.push(format!("could not read {} back: {e}", path.display())),
+            }
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed.join("; "))
+        }
     }
 }
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        for (path, text) in self.saved.iter().rev() {
-            if let Err(e) = std::fs::write(path, text) {
-                eprintln!("!! could not restore {}: {e}", path.display());
-                eprintln!("!! run `git checkout -- {}`", path.display());
-                continue;
-            }
-            let _ = std::fs::remove_file(journal_entry(path));
+        for e in self.put_back() {
+            eprintln!("!! {e}");
         }
-        let _ = std::fs::remove_dir(journal_dir());
     }
 }
 
-#[derive(PartialEq)]
+/// Everything about the working tree a guard run could have changed and git
+/// can see: the status (untracked files included) and the full diff from
+/// `HEAD`. Taken after the clean pass and compared after every entry, so a
+/// mutated run that leaves anything behind — not only in the files it kept —
+/// stops the run.
+fn tree_fingerprint() -> Result<String, String> {
+    let run = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(repo_root())
+            .args(args)
+            .output()
+            .map_err(|e| format!("git {}: {e}", args.join(" ")))
+            .and_then(|o| {
+                if o.status.success() {
+                    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+                } else {
+                    Err(format!(
+                        "git {}: {}",
+                        args.join(" "),
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ))
+                }
+            })
+    };
+    Ok(format!(
+        "{}\n{}",
+        run(&["status", "--porcelain", "-uall"])?,
+        run(&["diff", "--binary", "HEAD"])?
+    ))
+}
+
+#[derive(Debug, PartialEq)]
 enum Verdict {
     Pass,
     Vacuous,
     AlreadyRed,
     Skip,
+    /// The entry could not be checked: its mutation no longer applies, a guard
+    /// matched no test, or the mutated source did not build. The run goes on.
+    Error(String),
 }
 
-/// The guards that currently FAIL, by filter.
+/// What runs one guard of a defect: the `cargo test` arguments and the
+/// guard's environment. Two entries that share a guard share this, which is
+/// how the clean pass runs each guard once.
+type GuardRun = (Vec<&'static str>, &'static [(&'static str, &'static str)]);
+
+fn guard_run(defect: &Defect, g: &Guard) -> GuardRun {
+    let mut args = vec!["test", "-p", g.package];
+    if !g.features.is_empty() {
+        args.extend(["--features", g.features]);
+    }
+    if g.release {
+        args.push("--release");
+    }
+    if g.lib_only {
+        // lumen-server is a binary crate; it has no lib target.
+        args.push("--lib");
+    }
+    if !g.test_target.is_empty() {
+        args.extend(["--test", g.test_target]);
+    }
+    args.extend([g.filter, "--", "--test-threads=1", "--exact"]);
+    args.extend(defect.extra);
+    (args, g.env)
+}
+
+/// Why a guard gave no verdict.
+#[derive(Debug, PartialEq)]
+enum GuardError {
+    /// The filter matched no test: a broken entry in this table, not a pass —
+    /// that mistake would silently turn the whole run green.
+    NoTest(String),
+    /// The test binary did not run, almost always because the source did not
+    /// build. On the clean tree that stops the run; with a mutation applied it
+    /// only means the mutation proves nothing.
+    DidNotRun(String),
+    /// cargo could not be started at all.
+    Spawn(String),
+}
+
+impl std::fmt::Display for GuardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoTest(m) | Self::DidNotRun(m) | Self::Spawn(m) => f.write_str(m),
+        }
+    }
+}
+
+/// Runs one guard: `Ok(true)` when it fails.
+fn run_guard(filter: &str, (args, env): &GuardRun) -> Result<bool, GuardError> {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(repo_root()).args(args);
+    // As `cargo xtask test` does: the disk KV tier would let one run's states
+    // feed the next, which is state outside the tree that the restore check
+    // cannot see.
+    if std::env::var_os("LUMEN_KV_DISK").is_none() {
+        cmd.env("LUMEN_KV_DISK", "0");
+    }
+    cmd.envs(env.iter().copied());
+    let out = cmd
+        .output()
+        .map_err(|e| GuardError::Spawn(format!("spawn cargo: {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if stdout.contains("running 1 test") {
+        return Ok(!out.status.success());
+    }
+    if stdout.contains("running 0 tests") {
+        return Err(GuardError::NoTest(format!(
+            "guard matched no test: {filter}"
+        )));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let first_error = stderr
+        .lines()
+        .find(|l| l.starts_with("error"))
+        .unwrap_or("no test output");
+    Err(GuardError::DidNotRun(format!(
+        "guard did not run: {filter}: {first_error}"
+    )))
+}
+
+/// Every distinct guard of `todo`, with the first entry that names it.
+fn distinct_guards<'a>(todo: &[&'a Defect]) -> Vec<(&'a Defect, &'a Guard)> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for d in todo {
+        for g in d.guards {
+            if seen.insert(guard_run(d, g)) {
+                out.push((*d, g));
+            }
+        }
+    }
+    out
+}
+
+/// How each guard does on the clean tree: `Ok(true)` red, `Ok(false)` green,
+/// `Err` a guard that matched no test.
+type CleanPass = BTreeMap<GuardRun, Result<bool, String>>;
+
+/// Every distinct guard of `todo` on the clean tree, once each. `Err` stops the
+/// run: the clean tree does not build, or cargo cannot be started.
 ///
 /// Every guard runs — no short-circuit. "At least one guard went red" is too
 /// weak a bar: a defect listing three guards where only one catches it would
-/// report red→green while the other two are decoration. The red phase demands
-/// that *each* listed guard fails, and names the ones that didn't.
-fn failing_guards(defect: &Defect) -> Result<Vec<&'static str>, String> {
-    let mut failing = Vec::new();
-    for g in defect.guards {
-        let mut cmd = Command::new("cargo");
-        cmd.current_dir(repo_root()).args(["test", "-p", g.package]);
-        if !g.features.is_empty() {
-            cmd.args(["--features", g.features]);
-        }
-        if g.release {
-            cmd.arg("--release");
-        }
-        if g.lib_only {
-            // lumen-server is a binary crate; it has no lib target.
-            cmd.arg("--lib");
-        }
-        if !g.test_target.is_empty() {
-            cmd.args(["--test", g.test_target]);
-        }
-        cmd.envs(g.env.iter().copied());
-        cmd.args([g.filter, "--", "--test-threads=1", "--exact"])
-            .args(defect.extra);
-        let out = cmd.output().map_err(|e| format!("spawn cargo: {e}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        // A filter that matched nothing is a broken entry in this table, not a
-        // pass — that mistake would silently turn the whole run green.
-        if !stdout.contains("running 1 test") {
-            return Err(format!("guard matched no test: {}", g.filter));
-        }
-        if !out.status.success() {
-            failing.push(g.filter);
-        }
+/// report red→green while the other two are decoration.
+fn clean_pass(label: &str, todo: &[&Defect]) -> Result<CleanPass, String> {
+    let guards = distinct_guards(todo);
+    println!(
+        "{label}: {} distinct guards for {} entries",
+        guards.len(),
+        todo.len()
+    );
+    let mut clean = CleanPass::new();
+    for (d, g) in guards {
+        let run = guard_run(d, g);
+        let started = Instant::now();
+        let result = match run_guard(g.filter, &run) {
+            Ok(red) => Ok(red),
+            Err(GuardError::NoTest(e)) => Err(e),
+            Err(e) => return Err(format!("{e} — on the clean tree")),
+        };
+        println!(
+            "  {:<5} {:>6.1}s {}",
+            match &result {
+                Ok(false) => "green",
+                Ok(true) => "RED",
+                Err(_) => "ERROR",
+            },
+            started.elapsed().as_secs_f64(),
+            g.filter
+        );
+        clean.insert(run, result);
     }
-    Ok(failing)
+    Ok(clean)
 }
 
 fn apply(defect: &Defect, restore: &mut Restore) -> Result<(), String> {
@@ -4532,31 +4724,50 @@ fn apply(defect: &Defect, restore: &mut Restore) -> Result<(), String> {
     Ok(())
 }
 
-fn check(defect: &Defect) -> Result<Verdict, String> {
-    if defect.needs_checkpoint && std::env::var_os("LUMEN_GEMMA4_MODEL_DIR").is_none() {
-        return Ok(Verdict::Skip);
+/// One entry: its guards green on the clean tree (from `clean`), red with the
+/// defect put back, and the tree as it was afterwards.
+///
+/// `Err` only when the run must stop: the tree could not be put back, or cargo
+/// could not be started. Everything else wrong with the entry is a
+/// [`Verdict::Error`].
+fn check(defect: &Defect, clean: &CleanPass) -> Result<Verdict, String> {
+    let mut red_already = Vec::new();
+    for g in defect.guards {
+        match clean.get(&guard_run(defect, g)) {
+            Some(Ok(false)) => {}
+            Some(Ok(true)) => red_already.push(g.filter),
+            Some(Err(e)) => return Ok(Verdict::Error(e.clone())),
+            None => return Ok(Verdict::Error(format!("{}: no clean run", g.filter))),
+        }
     }
-    if !failing_guards(defect)?.is_empty() {
+    if !red_already.is_empty() {
+        for f in &red_already {
+            eprintln!("  red on the clean tree: {f}");
+        }
         return Ok(Verdict::AlreadyRed);
     }
-    let still_green = {
-        let mut restore = Restore::new();
-        apply(defect, &mut restore)?;
-        let failing = failing_guards(defect)?;
-        // `restore` drops here, putting the source back even if the call above
-        // returned early with an error.
-        defect
-            .guards
-            .iter()
-            .map(|g| g.filter)
-            .filter(|f| !failing.contains(f))
-            .collect::<Vec<_>>()
-    };
-    if !failing_guards(defect)?.is_empty() {
-        return Err(format!(
-            "{}: source not restored cleanly — run `git status` and revert by hand",
-            defect.name
-        ));
+    let mut restore = Restore::new();
+    if let Err(e) = apply(defect, &mut restore) {
+        restore.finish()?;
+        return Ok(Verdict::Error(e));
+    }
+    let mut still_green = Vec::new();
+    let mut error = None;
+    for g in defect.guards {
+        match run_guard(g.filter, &guard_run(defect, g)) {
+            Ok(true) => {}
+            Ok(false) => still_green.push(g.filter),
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
+    }
+    restore.finish()?;
+    match error {
+        Some(GuardError::Spawn(e)) => return Err(e),
+        Some(e) => return Ok(Verdict::Error(e.to_string())),
+        None => {}
     }
     if still_green.is_empty() {
         Ok(Verdict::Pass)
@@ -4568,7 +4779,157 @@ fn check(defect: &Defect) -> Result<Verdict, String> {
     }
 }
 
-pub fn main(args: Vec<String>) -> ExitCode {
+/// This file, whose entry blocks `--changed` compares with the same file at
+/// the merge base. Read from the working tree when it runs, not compiled in,
+/// so a binary built before an edit still sees the edit.
+const SOURCE_PATH: &str = "xtask/src/red_green.rs";
+
+/// The entry blocks of a version of this file by name, and everything else
+/// before the unit tests with comment-only and blank lines dropped — the
+/// harness, whose change can alter any entry's verdict.
+fn split_source(src: &str) -> (BTreeMap<String, String>, String) {
+    let lines: Vec<&str> = src.lines().collect();
+    let end_of_code = lines
+        .iter()
+        .rposition(|l| *l == "#[cfg(test)]")
+        .unwrap_or(lines.len());
+    let start = lines.iter().position(|l| l.starts_with("static DEFECTS"));
+    let end = start.and_then(|s| (s..end_of_code).find(|&i| lines[i] == "];"));
+    let mut blocks = BTreeMap::new();
+    let mut harness = String::new();
+    let mut block: Option<(String, String)> = None;
+    for (i, line) in lines[..end_of_code].iter().enumerate() {
+        let in_table = matches!((start, end), (Some(s), Some(e)) if i > s && i < e);
+        if in_table {
+            if *line == "    Defect {" {
+                if let Some((name, text)) = block.take() {
+                    blocks.insert(name, text);
+                }
+                block = Some((String::new(), String::new()));
+            }
+            if let Some((name, text)) = block.as_mut() {
+                if name.is_empty()
+                    && let Some(n) = line.trim_start().strip_prefix("name: \"")
+                {
+                    *name = n.split('"').next().unwrap_or_default().to_string();
+                }
+                text.push_str(line);
+                text.push('\n');
+                continue;
+            }
+        } else if let Some((name, text)) = block.take() {
+            blocks.insert(name, text);
+        }
+        let code = line.trim();
+        if !code.is_empty() && !code.starts_with("//") {
+            harness.push_str(line);
+            harness.push('\n');
+        }
+    }
+    (blocks, harness)
+}
+
+/// What a change to this file means for the entries.
+#[derive(Debug, PartialEq)]
+enum TableHits {
+    /// The harness changed, so every entry's verdict may differ.
+    Harness,
+    /// These entries are new or their blocks changed.
+    Entries(BTreeSet<String>),
+}
+
+/// The entries `now` adds or changes against `base`.
+fn table_changes(base: &str, now: &str) -> TableHits {
+    let (base_blocks, base_harness) = split_source(base);
+    let (now_blocks, now_harness) = split_source(now);
+    if base_harness != now_harness {
+        return TableHits::Harness;
+    }
+    TableHits::Entries(
+        now_blocks
+            .iter()
+            .filter(|(name, text)| base_blocks.get(*name) != Some(*text))
+            .map(|(name, _)| name.clone())
+            .collect(),
+    )
+}
+
+/// The files a guard's test could be written in: its integration-test target,
+/// or the module files its test path names (`a::b::tests::t` → `src/a.rs`,
+/// `src/a/b.rs`, `src/a/b/tests.rs` and their `mod.rs` forms; a test at the
+/// crate root → `src/lib.rs` / `src/main.rs`).
+fn guard_files(g: &Guard, dir: &str) -> Vec<String> {
+    if !g.test_target.is_empty() {
+        let t = g.test_target;
+        return vec![
+            format!("{dir}/tests/{t}.rs"),
+            format!("{dir}/tests/{t}/main.rs"),
+        ];
+    }
+    let mut segs: Vec<&str> = g.filter.split("::").collect();
+    segs.pop();
+    let mut out = Vec::new();
+    if segs.first().is_none_or(|s| *s == "tests") {
+        out.push(format!("{dir}/src/lib.rs"));
+        out.push(format!("{dir}/src/main.rs"));
+    }
+    for k in 1..=segs.len() {
+        let m = segs[..k].join("/");
+        out.push(format!("{dir}/src/{m}.rs"));
+        out.push(format!("{dir}/src/{m}/mod.rs"));
+    }
+    out
+}
+
+/// Whether a change to `files` touches `d`: a file it mutates or a file its
+/// guard's test lives in. `dirs` maps a package to its directory.
+fn touches(d: &Defect, files: &BTreeSet<String>, dirs: &BTreeMap<String, String>) -> bool {
+    d.revert.iter().any(|m| files.contains(m.path))
+        || d.guards.iter().any(|g| {
+            dirs.get(g.package)
+                .is_some_and(|dir| guard_files(g, dir).iter().any(|f| files.contains(f)))
+        })
+}
+
+/// The entries `--changed=REV` runs, and a line saying why; `None` is all.
+fn changed_selection(rev: &str) -> Result<(String, Option<BTreeSet<&'static str>>), String> {
+    let cs = changes::ChangeSet::collect(rev)?;
+    let head = format!(
+        "--changed: {} file(s) changed since {} (merge base of {rev} and HEAD)",
+        cs.files.len(),
+        cs.short_base()
+    );
+    if let Some(f) = cs.files.iter().find(|f| changes::is_build_input(f)) {
+        return Ok((format!("{head}; {f} is a build input → every entry"), None));
+    }
+    let mut names = BTreeSet::new();
+    if cs.files.contains(SOURCE_PATH) {
+        let base = changes::show(&cs.base, SOURCE_PATH).unwrap_or_default();
+        let now = std::fs::read_to_string(repo_root().join(SOURCE_PATH))
+            .map_err(|e| format!("read {SOURCE_PATH}: {e}"))?;
+        match table_changes(&base, &now) {
+            TableHits::Harness => {
+                return Ok((format!("{head}; the harness changed → every entry"), None));
+            }
+            TableHits::Entries(hit) => {
+                names.extend(DEFECTS.iter().map(|d| d.name).filter(|n| hit.contains(*n)));
+            }
+        }
+    }
+    let dirs = changes::dirs(&changes::workspace_packages()?);
+    names.extend(
+        DEFECTS
+            .iter()
+            .filter(|d| touches(d, &cs.files, &dirs))
+            .map(|d| d.name),
+    );
+    Ok((head, Some(names)))
+}
+
+const USAGE: &str = "usage: cargo xtask red-green [--list] [--changed[=REV]] [--checkpoint] [NAME…] — \
+     the options narrow the entries; --list prints them instead of checking them";
+
+pub fn main(mut args: Vec<String>) -> ExitCode {
     // Before anything else, including --list: a tree left dirty by a killed run
     // must not survive a subsequent invocation, whatever that invocation was.
     match repair_interrupted_run() {
@@ -4581,47 +4942,135 @@ pub fn main(args: Vec<String>) -> ExitCode {
         }
     }
 
-    if args.iter().any(|a| a == "--list") {
-        for d in DEFECTS {
-            println!("{:<28} {}", d.name, d.symptom);
-        }
-        return ExitCode::SUCCESS;
+    let list = args.iter().any(|a| a == "--list");
+    args.retain(|a| a != "--list");
+    let changed = changes::take_flag(&mut args);
+    let checkpoint_only = args.iter().any(|a| a == "--checkpoint");
+    args.retain(|a| a != "--checkpoint");
+    let have_checkpoint = std::env::var_os("LUMEN_GEMMA4_MODEL_DIR").is_some();
+    if checkpoint_only && !have_checkpoint && !list {
+        eprintln!(
+            "--checkpoint runs the entries that load a real checkpoint; set \
+             LUMEN_GEMMA4_MODEL_DIR to the checkpoint's directory"
+        );
+        return ExitCode::from(2);
     }
 
     let wanted: BTreeSet<&str> = args.iter().map(String::as_str).collect();
     for name in &wanted {
+        if name.starts_with('-') {
+            eprintln!("unknown option {name:?}\n{USAGE}");
+            return ExitCode::from(2);
+        }
         if !DEFECTS.iter().any(|d| d.name == *name) {
             eprintln!("no such defect {name:?}; try `cargo xtask red-green --list`");
             return ExitCode::from(2);
         }
     }
-    let todo: Vec<&Defect> = DEFECTS
+    let mut todo: Vec<&Defect> = DEFECTS
         .iter()
         .filter(|d| wanted.is_empty() || wanted.contains(d.name))
+        .filter(|d| !checkpoint_only || d.needs_checkpoint)
         .collect();
-
-    let mut results = Vec::new();
-    for d in &todo {
-        println!("→ {}", d.name);
-        match check(d) {
-            Ok(v) => {
+    if let Some(rev) = &changed {
+        match changed_selection(rev) {
+            Ok((why, selected)) => {
+                println!("{why}");
+                if let Some(selected) = selected {
+                    todo.retain(|d| selected.contains(d.name));
+                }
                 println!(
-                    "  {}",
-                    match v {
-                        Verdict::Pass => "PASS",
-                        Verdict::Vacuous => "NO-OP",
-                        Verdict::AlreadyRed => "BROKEN",
-                        Verdict::Skip => "SKIP",
-                    }
+                    "  {} entries selected. A guard can depend on files its entry does not \
+                     name, so this narrows the run; the full run is the proof.\n",
+                    todo.len()
                 );
-                results.push((v, *d));
             }
             Err(e) => {
-                eprintln!("  ERROR {e}");
+                eprintln!("--changed: {e}");
                 return ExitCode::FAILURE;
             }
         }
     }
+    // After the selection, so `--list --changed` shows what a run would check.
+    if list {
+        for d in &todo {
+            println!("{:<28} {}", d.name, d.symptom);
+        }
+        return ExitCode::SUCCESS;
+    }
+    if todo.is_empty() {
+        println!("nothing to check");
+        return ExitCode::SUCCESS;
+    }
+
+    let runnable: Vec<&Defect> = todo
+        .iter()
+        .copied()
+        .filter(|d| have_checkpoint || !d.needs_checkpoint)
+        .collect();
+    let stop = |e: String| {
+        eprintln!("  FATAL {e}");
+        eprintln!("  stopping — check `git status` before anything else");
+        ExitCode::FAILURE
+    };
+    let clean = match clean_pass("clean tree", &runnable) {
+        Ok(c) => c,
+        Err(e) => return stop(e),
+    };
+    let fingerprint = match tree_fingerprint() {
+        Ok(f) => f,
+        Err(e) => return stop(e),
+    };
+
+    let mut results = Vec::new();
+    for d in &todo {
+        println!("→ {}", d.name);
+        let started = Instant::now();
+        let verdict = if d.needs_checkpoint && !have_checkpoint {
+            Ok(Verdict::Skip)
+        } else {
+            check(d, &clean)
+        };
+        let verdict = verdict.and_then(|v| match tree_fingerprint() {
+            Ok(f) if f == fingerprint => Ok(v),
+            Ok(_) => Err(format!(
+                "the working tree changed while checking {} — `git status` and \
+                 `git diff` show what the run left behind",
+                d.name
+            )),
+            Err(e) => Err(e),
+        });
+        match verdict {
+            Ok(v) => {
+                let secs = started.elapsed().as_secs_f64();
+                match &v {
+                    Verdict::Pass => println!("  PASS ({secs:.1}s)"),
+                    Verdict::Vacuous => println!("  NO-OP ({secs:.1}s)"),
+                    Verdict::AlreadyRed => println!("  BROKEN"),
+                    Verdict::Skip => println!("  SKIP"),
+                    Verdict::Error(e) => eprintln!("  ERROR {e}"),
+                }
+                results.push((v, *d));
+            }
+            Err(e) => return stop(e),
+        }
+    }
+
+    // Green was proved before the first mutation; prove it again after the
+    // last, so a run that left state outside the tree behind (a cache, a file
+    // under target/) shows here rather than as a later entry's false PASS.
+    let after = match clean_pass("\nclean tree again", &runnable) {
+        Ok(c) => c,
+        Err(e) => return stop(e),
+    };
+    let turned: Vec<&str> = distinct_guards(&runnable)
+        .into_iter()
+        .filter(|(d, g)| {
+            let run = guard_run(d, g);
+            clean.get(&run) != after.get(&run)
+        })
+        .map(|(_, g)| g.filter)
+        .collect();
 
     let width = todo.iter().map(|d| d.name.len()).max().unwrap_or(0);
     println!("\n{}", "=".repeat(78));
@@ -4632,23 +5081,250 @@ pub fn main(args: Vec<String>) -> ExitCode {
             Verdict::Vacuous => "GUARD IS VACUOUS",
             Verdict::AlreadyRed => "ALREADY RED",
             Verdict::Skip => "skipped (set LUMEN_GEMMA4_MODEL_DIR)",
+            Verdict::Error(_) => "ERROR (see above)",
         };
         println!("{:<width$}  {note}", d.name, width = width);
-        if matches!(v, Verdict::Vacuous | Verdict::AlreadyRed) {
+        if !matches!(v, Verdict::Pass | Verdict::Skip) {
             bad += 1;
         }
     }
+    for f in &turned {
+        println!("guard changed its result between the first and the last clean run: {f}");
+    }
     let ok = results.iter().filter(|(v, _)| *v == Verdict::Pass).count();
     let skipped = results.iter().filter(|(v, _)| *v == Verdict::Skip).count();
+    let errors = results
+        .iter()
+        .filter(|(v, _)| matches!(v, Verdict::Error(_)))
+        .count();
     print!("\n{ok}/{} verified red→green", results.len());
     if skipped > 0 {
         print!(", {skipped} skipped");
     }
+    if errors > 0 {
+        print!(", {errors} could not be checked");
+    }
     println!();
 
-    if bad > 0 {
+    if bad > 0 || !turned.is_empty() {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defect(name: &'static str) -> &'static Defect {
+        DEFECTS
+            .iter()
+            .find(|d| d.name == name)
+            .expect("an entry in the table")
+    }
+
+    /// A scratch directory of its own per test, so two tests never share files.
+    fn scratch(test: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("xtask-red-green-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Every mutation names a file that exists; a wrong path used to show only
+    /// when red-green reached that entry.
+    #[test]
+    fn every_mutation_names_a_file_that_exists() {
+        for d in DEFECTS {
+            for m in d.revert {
+                assert!(file_for(m).is_file(), "{}: {}", d.name, m.path);
+            }
+        }
+    }
+
+    /// Entries that share a guard share its clean run; the same guard with
+    /// different libtest arguments is a different run.
+    #[test]
+    fn a_guard_shared_by_entries_runs_once_on_the_clean_tree() {
+        const G: &[Guard] = &[core("a::tests::x"), core("a::tests::y")];
+        const ONE: Defect = Defect {
+            name: "one",
+            guards: G,
+            ..PLAIN
+        };
+        const TWO: Defect = Defect {
+            name: "two",
+            guards: &[core("a::tests::y")],
+            ..PLAIN
+        };
+        const IGNORED: Defect = Defect {
+            name: "ignored",
+            guards: &[core("a::tests::y")],
+            extra: &["--ignored"],
+            ..PLAIN
+        };
+        let runs: Vec<&str> = distinct_guards(&[&ONE, &TWO, &IGNORED])
+            .iter()
+            .map(|(d, g)| {
+                if d.name == "ignored" {
+                    "y --ignored"
+                } else {
+                    g.filter
+                }
+            })
+            .collect();
+        assert_eq!(runs, ["a::tests::x", "a::tests::y", "y --ignored"]);
+    }
+
+    /// The restore puts every file back as it was before the first mutation —
+    /// also a file mutated twice — and leaves no journal behind.
+    #[test]
+    fn a_restore_puts_every_file_back_and_proves_it() {
+        let dir = scratch("restore");
+        let (a, b) = (dir.join("a.rs"), dir.join("b.rs"));
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+        let journal = dir.join("journal");
+        let mut restore = Restore::journaled_in(journal.clone());
+        restore.keep(&a).unwrap();
+        std::fs::write(&a, "fn a() { first }\n").unwrap();
+        assert_eq!(restore.keep(&a).unwrap(), "fn a() { first }\n");
+        std::fs::write(&a, "fn a() { second }\n").unwrap();
+        restore.keep(&b).unwrap();
+        std::fs::write(&b, "fn b() { mutated }\n").unwrap();
+        assert_eq!(
+            std::fs::read_dir(&journal).unwrap().count(),
+            2,
+            "one journal entry a file, holding its original"
+        );
+        restore.finish().unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "fn a() {}\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "fn b() {}\n");
+        assert!(!journal.exists(), "the journal goes with a clean restore");
+
+        // A panic between the mutation and `finish` still restores.
+        let r = std::panic::catch_unwind(|| {
+            let mut restore = Restore::journaled_in(journal.clone());
+            restore.keep(&a).unwrap();
+            std::fs::write(&a, "broken").unwrap();
+            panic!("a guard run panicked");
+        });
+        assert!(r.is_err());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "fn a() {}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that cannot be written back is reported, not passed over, and
+    /// keeps its journal entry for the next run to repair.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_that_cannot_write_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("readonly");
+        let a = dir.join("a.rs");
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        let journal = dir.join("journal");
+        let mut restore = Restore::journaled_in(journal.clone());
+        restore.keep(&a).unwrap();
+        std::fs::write(&a, "mutated").unwrap();
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let writable = std::fs::OpenOptions::new().write(true).open(&a).is_ok();
+        let result = restore.finish();
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if writable {
+            // Root ignores the mode, so there is no unwritable file to test with.
+            eprintln!("skipped: this user can write a read-only file");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let err = result.unwrap_err();
+        assert!(err.contains("could not restore"), "{err}");
+        assert!(err.contains("differs from its original"), "{err}");
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A guard's test is looked for in the files its module path names.
+    #[test]
+    fn a_guard_is_found_in_the_files_its_test_path_names() {
+        let lib = guard_files(&core("a::b::tests::t"), "crates/c");
+        for f in [
+            "crates/c/src/a.rs",
+            "crates/c/src/a/b.rs",
+            "crates/c/src/a/b/mod.rs",
+            "crates/c/src/a/b/tests.rs",
+        ] {
+            assert!(lib.contains(&f.to_string()), "{f} in {lib:?}");
+        }
+        assert!(!lib.contains(&"crates/c/src/lib.rs".to_string()));
+        let root = guard_files(&core("tests::t"), "crates/c");
+        assert!(root.contains(&"crates/c/src/lib.rs".to_string()));
+        let target = guard_files(&srv_test("wire", "t"), "crates/s");
+        assert_eq!(
+            target,
+            ["crates/s/tests/wire.rs", "crates/s/tests/wire/main.rs"]
+        );
+    }
+
+    /// An entry is touched by the file it mutates or the file its guard is in,
+    /// and by nothing else.
+    #[test]
+    fn an_entry_is_touched_by_its_file_or_its_guards_file() {
+        let d = defect("lark-opener");
+        let dirs: BTreeMap<String, String> =
+            [("lumen-mlx".to_string(), "crates/lumen-mlx".to_string())].into();
+        let touched = |files: &[&str]| {
+            let files: BTreeSet<String> = files.iter().map(|f| f.to_string()).collect();
+            touches(d, &files, &dirs)
+        };
+        assert!(touched(&["crates/lumen-mlx/src/grammar.rs"]));
+        assert!(touched(&["crates/lumen-mlx/src/grammar/tests.rs"]));
+        assert!(!touched(&[
+            "crates/lumen-mlx/src/gemma4_moe.rs",
+            "docs/x.md"
+        ]));
+    }
+
+    /// The table is read back from this file's own source: every entry, by
+    /// name, and nothing else.
+    #[test]
+    fn every_entry_block_is_found_in_the_source() {
+        let source = std::fs::read_to_string(repo_root().join(SOURCE_PATH)).unwrap();
+        let (blocks, harness) = split_source(&source);
+        assert_eq!(blocks.len(), DEFECTS.len());
+        for d in DEFECTS {
+            assert!(blocks.contains_key(d.name), "{}", d.name);
+        }
+        assert!(harness.contains("fn check(defect"));
+        assert!(!harness.contains("fn every_entry_block_is_found_in_the_source"));
+    }
+
+    /// A changed or added block selects its entry; a code change outside the
+    /// table is the harness and selects every entry; comments and the unit
+    /// tests select nothing.
+    #[test]
+    fn a_changed_block_selects_its_entry_and_the_harness_selects_all() {
+        let base = "use x;\nstatic DEFECTS: &[Defect] = &[\n    Defect {\n        name: \"a\",\n        \
+                    symptom: \"s\",\n    },\n    Defect {\n        name: \"b\",\n    },\n];\n\
+                    fn check() {}\n";
+        let entries =
+            |names: &[&str]| TableHits::Entries(names.iter().map(|n| n.to_string()).collect());
+        assert_eq!(table_changes(base, base), entries(&[]));
+        let edited = base.replace("symptom: \"s\"", "symptom: \"t\"");
+        assert_eq!(table_changes(base, &edited), entries(&["a"]));
+        let added = base.replace("];\n", "    Defect {\n        name: \"c\",\n    },\n];\n");
+        assert_eq!(table_changes(base, &added), entries(&["c"]));
+        let commented = base.replace("fn check", "// why\n\nfn check");
+        assert_eq!(table_changes(base, &commented), entries(&[]));
+        let tests = format!("{base}#[cfg(test)]\nmod tests {{ fn t() {{}} }}\n");
+        assert_eq!(table_changes(base, &tests), entries(&[]));
+        let harness = base.replace("fn check() {}", "fn check() { x }");
+        assert_eq!(table_changes(base, &harness), TableHits::Harness);
+        assert_eq!(
+            table_changes("", base),
+            TableHits::Harness,
+            "no file at the base"
+        );
     }
 }
