@@ -26,7 +26,10 @@
 #[allow(dead_code)]
 pub(crate) mod imp {
     use anyhow::{Context, Result, anyhow};
-    use minijinja::{Environment, value::Value as MJValue};
+    use minijinja::{
+        Environment,
+        value::{Serde, Value as MJValue},
+    };
     use serde_json::{Map, Value as JsonValue, json};
     use std::collections::HashSet;
     use std::path::Path;
@@ -224,7 +227,7 @@ pub(crate) mod imp {
                 .env
                 .get_template("chat")
                 .map_err(|e| anyhow!("get template: {e}"))?;
-            tmpl.render(MJValue::from_serialize(&ctx))
+            tmpl.render(MJValue::from(Serde(&ctx)))
                 .map_err(|e| anyhow!("render: {e}"))
         }
     }
