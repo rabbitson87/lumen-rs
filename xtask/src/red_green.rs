@@ -192,6 +192,22 @@ const PLAIN: Defect = Defect {
 
 static DEFECTS: &[Defect] = &[
     Defect {
+        name: "hub-download-asks-the-network-first",
+        symptom: "after the move to hf-hub 1.0 a model already in the Hugging Face cache could \
+                  fail to load: 1.0 asks the Hub before its cache and falls back only on \
+                  transient errors, so a stale HF_TOKEN (401), a rate limit (429) or a renamed \
+                  repo turned a cached model into a load error; hf-hub 0.5 read the cache first",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "        .maybe_revision(revision.clone())\n        .local_files_only(true)",
+            replace: "        .maybe_revision(revision.clone())\n        .local_files_only(false) // defect: network first",
+        }],
+        guards: &[core_mlx_lib(
+            "hf_download_tests::a_cached_hub_file_is_read_before_the_hub_is_asked",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "gemma4-dense-slot-takes-any-bits",
         symptom: "on the affine 4-bit Gemma 4 build every decode step got slower the longer a \
                   process ran: 11.5 to 15.6 ms a token over about 4,000 steps. The dense-MLP \

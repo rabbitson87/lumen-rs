@@ -5,11 +5,12 @@
 //! 8-bit (group 64), 262,144 × 2,816, so the head reads 784 MB a decode step, the largest single
 //! weight read of the step (about 3 ms of 15). A 4-bit copy reads about half of that.
 //!
-//! The copy changes the logits, so it is opt-in (`LUMEN_GEMMA4_LM_HEAD_4BIT`) until
-//! `examples/gemma4_lm_head_quality.rs` has measured what it does to the predictions; that
-//! example builds every [`LmHead4BitFormat`] and compares each with the 8-bit head on the same
-//! hidden states. The embedding lookup keeps reading the 8-bit table, so the copy costs its own
-//! size in memory on top of the checkpoint.
+//! The copy changes the logits, so it is opt-in (`LUMEN_GEMMA4_LM_HEAD_4BIT=1`). The only build
+//! it applies to is the one whose embedding stayed 8-bit on purpose — the catalog's quality tier
+//! (`gemma-4-26b-a4b-nvfp4-qmax`) — so trading that head for speed is the user's call, not a
+//! default. `examples/gemma4_lm_head_quality.rs` builds every [`LmHead4BitFormat`] and compares
+//! each with the 8-bit head on the same hidden states. The embedding lookup keeps reading the
+//! 8-bit table, so the copy costs its own size in memory on top of the checkpoint.
 
 use anyhow::{Context, Result};
 use mlx_rs::Array;
@@ -24,11 +25,14 @@ use crate::qwen3_5_moe::ResolvedLinear;
 
 lumen_flags::flag! {
     /// Compute Gemma 4's logits from a 4-bit copy of the tied LM head instead of the
-    /// embedding table itself. Default on. The copy (`LM_HEAD_4BIT_FORMAT`, affine 4-bit group
+    /// embedding table itself. Off by default: the build it applies to keeps an 8-bit embedding
+    /// for quality (the catalog's qmax tier). The 4-bit builds already read a 4-bit head — their
+    /// embedding is 4-bit (`mlx-community/gemma-4-26b-a4b-it-nvfp4` and the smin tier: nvfp4;
+    /// `mlx-community/gemma-4-26b-a4b-it-4bit`: affine) — so for them this flag changes nothing. The copy (`LM_HEAD_4BIT_FORMAT`, affine 4-bit group
     /// 32) is built at load from an embedding of more than 4 bits; a bf16 or already 4-bit
-    /// embedding gets no copy and keeps its head, and so does a checkpoint that ships a
-    /// critical-logit correction sidecar (its corrections are fitted to its own head). Changes
-    /// the logits; `0` restores the 8-bit head.
+    /// embedding gets no copy and keeps its head, and so does a checkpoint whose critical-logit
+    /// correction sidecar is applied (`LUMEN_GEMMA4_CRITICAL_LOGIT_CORRECTION`; the corrections
+    /// are fitted to its own head). A copy that fails to build leaves the head as it is.
     ///
     /// On gemma-4-26b-a4b NVFP4 (embedding affine 8-bit group 64, 262,144 × 2,816) the head
     /// reads 784 MB a decode step and the copy 461 MB: −1.10 ms of a 15.7 ms step (−7.0%,
@@ -46,7 +50,7 @@ lumen_flags::flag! {
     /// between blocks; the copy exists only if the flag was on at load.
     pub(crate) lm_head_4bit {
         env: "LUMEN_GEMMA4_LM_HEAD_4BIT",
-        default: true,
+        default: false,
         kind: Behavior,
     }
 }

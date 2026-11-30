@@ -635,7 +635,7 @@ fn load_tokenizer_via_hub(model_id: &str) -> Result<TextTokenizer> {
             return TextTokenizer::from_file(&tj).map_err(|e| anyhow!("tokenizer from_file: {e}"));
         }
     }
-    let path = hf_download(&hf_model_repo(model_id)?, "tokenizer.json")
+    let path = hf_download(&hf_model_repo(model_id)?, "tokenizer.json", None)
         .context("download tokenizer.json")?;
     TextTokenizer::from_file(&path).map_err(|e| anyhow!("tokenizer from_file: {e}"))
 }
@@ -650,12 +650,92 @@ pub(crate) fn hf_model_repo(
     Ok(client.model(owner, name))
 }
 
-/// `file` of `repo`, from the Hugging Face cache (`HF_HUB_CACHE`) or downloaded into it.
+/// `file` of `repo` at `revision` (`main` when `None`): from the Hugging Face cache
+/// (`HF_HUB_CACHE`) when it holds the file, else downloaded into it.
+///
+/// The cache goes first, without a request, as hf-hub 0.5's `get` did. hf-hub 1.0 asks the Hub
+/// first and falls back to the cache only on a transient error (no connection, a timeout, a 5xx),
+/// so a stale `HF_TOKEN` (401), a rate limit (429) or a renamed repo would fail a model the cache
+/// already holds.
 pub(crate) fn hf_download(
     repo: &hf_hub::HFRepositorySync<hf_hub::RepoTypeModel>,
     file: &str,
+    revision: Option<&str>,
 ) -> Result<std::path::PathBuf> {
-    Ok(repo.download_file().filename(file).send()?)
+    let revision = revision.map(str::to_string);
+    if let Ok(path) = repo
+        .download_file()
+        .filename(file)
+        .maybe_revision(revision.clone())
+        .local_files_only(true)
+        .send()
+    {
+        return Ok(path);
+    }
+    Ok(repo
+        .download_file()
+        .filename(file)
+        .maybe_revision(revision)
+        .send()?)
+}
+
+#[cfg(test)]
+mod hf_download_tests {
+    use super::hf_download;
+    use std::io::{Read, Write};
+
+    /// A Hub stand-in that answers every request 401, as the Hub does a stale `HF_TOKEN`.
+    fn hub_answering_401() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(32) {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A file the cache holds is read from it without asking the Hub, so a Hub that refuses
+    /// (a 401 here) does not fail a model that is already on disk; a file the cache lacks still
+    /// goes to the Hub, and the refusal is an error.
+    #[test]
+    fn a_cached_hub_file_is_read_before_the_hub_is_asked() {
+        let dir = std::env::temp_dir().join(format!("lumen-hf-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let repo_dir = dir.join("models--owner--name");
+        std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
+        std::fs::write(repo_dir.join("refs/main"), sha).unwrap();
+        let snapshot = repo_dir.join("snapshots").join(sha);
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("tokenizer.json"), "{}").unwrap();
+
+        let client = hf_hub::HFClient::builder()
+            .cache_dir(&dir)
+            .endpoint(hub_answering_401())
+            .build()
+            .expect("client");
+        let client = hf_hub::HFClientSync::from_inner(client).expect("sync client");
+        let repo = client.model("owner", "name");
+
+        let cached = snapshot.join("tokenizer.json");
+        assert_eq!(hf_download(&repo, "tokenizer.json", None).unwrap(), cached);
+        assert_eq!(
+            hf_download(&repo, "tokenizer.json", Some(sha)).unwrap(),
+            cached
+        );
+        assert!(
+            hf_download(&repo, "config.json", None).is_err(),
+            "not cached: the Hub's 401"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The prefix cache's incremental boundary for a rendered `head`: its length in
@@ -726,7 +806,7 @@ fn resolve_tokenizer_json_path(model_id: &str) -> Result<PathBuf> {
             return Ok(tj);
         }
     }
-    hf_download(&hf_model_repo(model_id)?, "tokenizer.json")
+    hf_download(&hf_model_repo(model_id)?, "tokenizer.json", None)
         .context("download tokenizer.json for grammar factory")
 }
 

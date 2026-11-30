@@ -20,7 +20,7 @@ value → on.
 | `LUMEN_GEMMA4_FUSE_ROUTER` | on | Optimization | `lumen_mlx::gemma4_moe::imp::fuse_router` |
 | `LUMEN_GEMMA4_FUSE_ROUTING_EXPERTS` | on | Optimization | `lumen_mlx::gemma4_moe::imp::fuse_routing_experts` |
 | `LUMEN_GEMMA4_FUSE_SOFTCAP` | on | Optimization | `lumen_mlx::gemma4_moe::imp::fuse_softcap` |
-| `LUMEN_GEMMA4_LM_HEAD_4BIT` | on | Behavior | `lumen_mlx::gemma4_lm_head::lm_head_4bit` |
+| `LUMEN_GEMMA4_LM_HEAD_4BIT` | off | Behavior | `lumen_mlx::gemma4_lm_head::lm_head_4bit` |
 | `LUMEN_GEMMA4_NORM_KERNELS` | on | Optimization | `lumen_mlx::gemma4_norm_kernels::norm_kernels` |
 | `LUMEN_GEMMA4_PREFILL_CHUNK_LOG` | off | Diagnostic | `lumen_mlx::gemma4_moe::imp::prefill_chunk_log` |
 | `LUMEN_GEMMA4_QKV_KERNEL` | on | Optimization | `lumen_mlx::gemma4_qkv_kernel::qkv_kernel` |
@@ -186,14 +186,17 @@ Fuse the attention logit softcap. Output-identical.
 
 ### `LUMEN_GEMMA4_LM_HEAD_4BIT`
 
-*Behavior, default on.*
+*Behavior, default off.*
 
 Compute Gemma 4's logits from a 4-bit copy of the tied LM head instead of the
- embedding table itself. Default on. The copy (`LM_HEAD_4BIT_FORMAT`, affine 4-bit group
+ embedding table itself. Off by default: the build it applies to keeps an 8-bit embedding
+ for quality (the catalog's qmax tier). The 4-bit builds already read a 4-bit head — their
+ embedding is 4-bit (`mlx-community/gemma-4-26b-a4b-it-nvfp4` and the smin tier: nvfp4;
+ `mlx-community/gemma-4-26b-a4b-it-4bit`: affine) — so for them this flag changes nothing. The copy (`LM_HEAD_4BIT_FORMAT`, affine 4-bit group
  32) is built at load from an embedding of more than 4 bits; a bf16 or already 4-bit
- embedding gets no copy and keeps its head, and so does a checkpoint that ships a
- critical-logit correction sidecar (its corrections are fitted to its own head). Changes
- the logits; `0` restores the 8-bit head.
+ embedding gets no copy and keeps its head, and so does a checkpoint whose critical-logit
+ correction sidecar is applied (`LUMEN_GEMMA4_CRITICAL_LOGIT_CORRECTION`; the corrections
+ are fitted to its own head). A copy that fails to build leaves the head as it is.
 
  On gemma-4-26b-a4b NVFP4 (embedding affine 8-bit group 64, 262,144 × 2,816) the head
  reads 784 MB a decode step and the copy 461 MB: −1.10 ms of a 15.7 ms step (−7.0%,

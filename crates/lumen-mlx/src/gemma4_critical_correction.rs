@@ -51,6 +51,22 @@ use anyhow::{Context, Result, bail};
 /// Sidecar filename inside a quantized model directory.
 pub const SIDECAR_FILENAME: &str = "logit_corrections.bin";
 
+/// Phase B (v0.6.0) — env gate for the runtime logit-correction kernel.
+///
+/// Off by default. When set to a truthy value AND the model directory has a valid
+/// `logit_corrections.bin` sidecar, the backend captures `h_for_lm_head` at each decode step and
+/// applies per-critical-token corrections immediately after the CPU pull, before any masks
+/// (grammar, EOS guard, DRY) modify the logit buffer. The model load asks it too: a sidecar it
+/// will apply keeps the checkpoint's own LM head (the corrections are fitted to that head).
+///
+/// Falsy values (`0`, `false`, empty): no capture, no correction — bit-identical to v0.5.x decode.
+pub fn enabled() -> bool {
+    match std::env::var("LUMEN_GEMMA4_CRITICAL_LOGIT_CORRECTION").ok() {
+        Some(s) => !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false"),
+        None => false,
+    }
+}
+
 const MAGIC: u32 = 0x4C544343; // "LTCC"
 const VERSION: u32 = 1;
 const HEADER_LEN: usize = 32;
