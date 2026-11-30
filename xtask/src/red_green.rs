@@ -192,6 +192,37 @@ const PLAIN: Defect = Defect {
 
 static DEFECTS: &[Defect] = &[
     Defect {
+        name: "gemma4-dense-slot-takes-any-bits",
+        symptom: "on the affine 4-bit Gemma 4 build every decode step got slower the longer a \
+                  process ran: 11.5 to 15.6 ms a token over about 4,000 steps. The dense-MLP \
+                  compile slot traces 8-bit matmuls and was tried on the build's 4-bit dense MLP, \
+                  so every call's trace failed and MLX kept one more empty compile-cache entry",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "            l.bits == 8 && l.group_size == 64 && l.mode == MODE_AFFINE && l.biases.is_some()",
+            replace: "            l.group_size == 64 && l.mode == MODE_AFFINE && l.biases.is_some() // defect: any bits",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::the_dense_slot_takes_only_the_weights_it_traces",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-failed-compile-slot-is-retried",
+        symptom: "a Gemma 4 compile slot whose trace failed was tried again on every call; MLX \
+                  leaves a failed trace as an empty cache entry the next call cannot match, so \
+                  each call traced again and the entry list each lookup scans kept growing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "        if slot_failed(slot) {\n            anyhow::bail!",
+            replace: "        if false && slot_failed(slot) { // defect: retried\n            anyhow::bail!",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::a_failed_compile_slot_is_not_tried_again",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "no-overlap-keyed-on-presence",
         symptom: "`LUMEN_MLX_NO_OVERLAP=0` — which reads as \"do not disable \
                   overlap\" — disabled it. The read was \

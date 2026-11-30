@@ -518,21 +518,63 @@ pub(crate) mod imp {
         ])
     }
 
-    /// Dispatch a shapeless, single-output compile slot.
-    fn invoke_fused<F>(
-        slot: &'static OnceLock<std::sync::Mutex<crate::native_compile_cache::CompiledMultiRefs>>,
-        inner: F,
-        args: &[&Array],
-        what: &str,
-    ) -> Result<Array>
+    type Slot = OnceLock<std::sync::Mutex<crate::native_compile_cache::CompiledMultiRefs>>;
+
+    /// The compile slots (by address) whose dispatch has failed in this process.
+    ///
+    /// Every caller falls back to the composed ops on an error, so a failing slot costs no
+    /// output — but retrying it costs more each time: MLX leaves a trace that threw as an empty
+    /// compile-cache entry the next call cannot match, so every call traced again and appended
+    /// another entry to a list each lookup scans. That is how the dense-MLP slot, tracing 8-bit
+    /// matmuls over the affine 4-bit build's 4-bit weights, took decode from 11.5 to 15.6 ms a
+    /// token over about 4,000 steps. A slot that fails once stays off.
+    static FAILED_SLOTS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    fn slot_key(slot: &'static Slot) -> usize {
+        slot as *const Slot as usize
+    }
+
+    fn slot_failed(slot: &'static Slot) -> bool {
+        FAILED_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&slot_key(slot))
+    }
+
+    /// Dispatch a shapeless, single-output compile slot. A slot that failed before is not tried
+    /// again ([`FAILED_SLOTS`]); its first failure is logged once.
+    fn invoke_fused<F>(slot: &'static Slot, inner: F, args: &[&Array], what: &str) -> Result<Array>
     where
         F: FnMut(&[Array]) -> std::result::Result<Vec<Array>, Exception> + 'static + Send,
     {
-        let mut out = crate::native_compile_cache::invoke_compiled_multi_refs(
+        if slot_failed(slot) {
+            anyhow::bail!("{what}: compile slot off after an earlier failure");
+        }
+        let out = crate::native_compile_cache::invoke_compiled_multi_refs(
             slot, inner, /* shapeless */ true, args,
         )
-        .with_context(|| format!("{what}: mlx compile dispatch failed"))?;
-        out.pop().with_context(|| format!("{what}: missing output"))
+        .with_context(|| format!("{what}: mlx compile dispatch failed"))
+        .and_then(|mut out| out.pop().with_context(|| format!("{what}: missing output")));
+        if let Err(e) = &out {
+            FAILED_SLOTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(slot_key(slot));
+            eprintln!(
+                "[gemma4] {what}: compile slot off for this process, composed ops instead: {e:#}"
+            );
+        }
+        out
+    }
+
+    /// Whether the dense-MLP slot can run these weights. It traces [`dense_qmm`] — affine 8-bit
+    /// in groups of 64 — and [`glu_args`] needs every bias, so other weights would fail its trace.
+    fn dense_mlp_slot_takes(w: &ResolvedGemma4DenseMlpWeights) -> bool {
+        [&w.gate_proj, &w.up_proj, &w.down_proj]
+            .into_iter()
+            .all(|l| {
+                l.bits == 8 && l.group_size == 64 && l.mode == MODE_AFFINE && l.biases.is_some()
+            })
     }
 
     // ───────────────────────── Dense MLP compile (Phase 1.5 P9) ────────
@@ -5337,6 +5379,7 @@ pub(crate) mod imp {
         /// quantization always emits biases, so case (b) is a defensive guard.
         fn dense_mlp_forward(x: &Array, w: &ResolvedGemma4DenseMlpWeights) -> Result<Array> {
             if gemma4_dense_mlp_fuse_enabled()
+                && dense_mlp_slot_takes(w)
                 && let Ok(out) = gemma4_dense_mlp_fused(x, w)
             {
                 return Ok(out);
@@ -8908,6 +8951,65 @@ pub(crate) mod imp {
                     "sorted {do_sort}, batch {batch}, rows {rows}"
                 );
             }
+        }
+
+        /// The dense-MLP slot takes only the weights its trace bakes in: affine 8-bit in groups
+        /// of 64, with biases, on all three projections. The affine 4-bit build's 4-bit dense
+        /// MLP is the case that used to fail the trace on every call.
+        #[test]
+        fn the_dense_slot_takes_only_the_weights_it_traces() {
+            let lin = |bits: i32, group_size: i32, mode: &'static std::ffi::CStr, bias: bool| {
+                let one = Array::from_slice(&[0.0f32], &[1, 1]);
+                ResolvedLinear {
+                    weight: one.clone(),
+                    scales: one.clone(),
+                    biases: bias.then(|| one.clone()),
+                    group_size,
+                    bits,
+                    mode,
+                }
+            };
+            let dense = |gate: ResolvedLinear| ResolvedGemma4DenseMlpWeights {
+                gate_proj: gate,
+                up_proj: lin(8, 64, MODE_AFFINE, true),
+                down_proj: lin(8, 64, MODE_AFFINE, true),
+            };
+            assert!(dense_mlp_slot_takes(&dense(lin(8, 64, MODE_AFFINE, true))));
+            assert!(!dense_mlp_slot_takes(&dense(lin(4, 64, MODE_AFFINE, true))));
+            assert!(!dense_mlp_slot_takes(&dense(lin(8, 32, MODE_AFFINE, true))));
+            assert!(!dense_mlp_slot_takes(&dense(lin(8, 64, MODE_NVFP4, true))));
+            assert!(!dense_mlp_slot_takes(&dense(lin(
+                8,
+                64,
+                MODE_AFFINE,
+                false
+            ))));
+            let mut down4 = dense(lin(8, 64, MODE_AFFINE, true));
+            down4.down_proj = lin(4, 64, MODE_AFFINE, true);
+            assert!(!dense_mlp_slot_takes(&down4), "every projection is asked");
+        }
+
+        /// A slot whose dispatch fails is not tried again: retrying is what grew MLX's compile
+        /// cache by one empty entry a call. Its callers fall back to the composed ops either way.
+        #[test]
+        fn a_failed_compile_slot_is_not_tried_again() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static SLOT: Slot = OnceLock::new();
+            static TRACES: AtomicUsize = AtomicUsize::new(0);
+            fn failing(_: &[Array]) -> std::result::Result<Vec<Array>, Exception> {
+                TRACES.fetch_add(1, Ordering::SeqCst);
+                Err(Exception::from("planted trace failure"))
+            }
+            let x = Array::from_slice(&[1.0f32, 2.0], &[1, 2]);
+            for _ in 0..3 {
+                assert!(invoke_fused(&SLOT, failing, &[&x], "test slot").is_err());
+            }
+            assert_eq!(
+                TRACES.load(Ordering::SeqCst),
+                1,
+                "traced once, then left off"
+            );
+            assert!(slot_failed(&SLOT));
         }
 
         /// The decoder layers' glue runs as the norm kernels only with their flag on, no opt-in
