@@ -8598,6 +8598,10 @@ pub(crate) mod imp {
         /// 0.996 or better at these lengths. bf16 rounding alone dips to
         /// ~0.9 at a few positions just past the window (1,100-1,300 move
         /// either way when fusions are toggled), so those are not tested.
+        ///
+        /// The bars hold on the NVFP4 build they were set on. The affine 4-bit build
+        /// (`mlx-community/gemma-4-26b-a4b-it-4bit`) gives cosine 0.94-0.95 for the chunked
+        /// passes at n=1600 with the same top token — open, not explained yet.
         #[test]
         #[ignore = "requires the Gemma 4 checkpoint and a Metal device; set LUMEN_GEMMA4_MODEL_DIR"]
         fn chunked_and_continued_prefill_match_one_pass() {
@@ -8609,8 +8613,14 @@ pub(crate) mod imp {
             let model = NativeGemma4Model::load(dir).expect("load model");
             let tok =
                 crate::TextTokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer");
+            // A frozen text, not the live maintainer doc it was copied from: these bars sit
+            // within bf16 noise of some texts, so a doc edit used to move the verdict with no
+            // code change (chunks of 512 fell to cos 0.948 on a later edit of the doc).
             let ids = tok
-                .encode(include_str!("../../../docs/maintainer-workflow.md"), false)
+                .encode(
+                    include_str!("../tests/fixtures/gemma4_prefill_parity_prompt.md"),
+                    false,
+                )
                 .expect("encode");
             let sizes: Vec<usize> = std::env::var("CHUNK_TEST_TOKENS")
                 .unwrap_or_else(|_| "1600,3000,5000".into())
