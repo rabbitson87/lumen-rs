@@ -929,8 +929,8 @@ static DEFECTS: &[Defect] = &[
                   request with that system prompt failed too, until restart",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/gemma4_backend.rs",
-            find: "    ) -> Result<()> {\n        let chunk = chunk.max(1);\n        let from = cache.offset();",
-            replace: "    ) -> Result<()> {\n        let chunk = usize::MAX; // defect: one pass\n        let from = cache.offset();",
+            find: "        if at < boundary {\n            model\n                .forward_last_token_chunked_by(&prompt[at..boundary], cache, grid)",
+            replace: "        if at < boundary {\n            model\n                .forward_last_token(&prompt[at..boundary], cache) // defect: one pass",
         }],
         guards: &[srv_checkpoint(
             "engine::gemma_chunked_prefill::a_long_prompt_is_prefilled_in_chunks",
