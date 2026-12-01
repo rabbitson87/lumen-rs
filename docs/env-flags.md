@@ -26,6 +26,7 @@ value → on.
 | `LUMEN_INKLING2_CONV_KERNEL` | on | Optimization | `lumen_mlx::inkling2::conv_kernel::kernel` |
 | `LUMEN_INKLING2_DRAFT` | on | Behavior | `lumen_mlx::inkling2::backend::inkling2_draft` |
 | `LUMEN_INKLING2_EARLY_EVAL` | on | Optimization | `lumen_mlx::inkling2::early_eval::early` |
+| `LUMEN_INKLING2_EXPERT_GROUP` | on | Optimization | `lumen_mlx::inkling2::expert_kernel::group` |
 | `LUMEN_INKLING2_FUSE` | on | Optimization | `lumen_mlx::inkling2::fused::fuse` |
 | `LUMEN_INKLING2_LOOP_GATE` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::gate` |
 | `LUMEN_INKLING2_LOOP_GEMV` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::gemv` |
@@ -269,6 +270,16 @@ Hand a decode pass to the GPU in slices while the rest of the pass is built (`as
  the second layer visit and every fourth after it) instead of building the whole pass first:
  the pass starts about 4 ms sooner (a plain step 28.5 -> 24.3 ms). The same graph, kernels and
  order, so the bits do not move. Decode-sized passes only.
+
+### `LUMEN_INKLING2_EXPERT_GROUP`
+
+*Optimization, default on.*
+
+Run the routed experts of a verify block (two to seven rows) as one Metal kernel that reads
+ each distinct expert's weights once for every row that routes to it, in place of MLX's
+ `gather_qmv`, which reads them once for every (row, expert) pair. Bit for bit what the
+ gather gives (the tests compare bits). NVFP4 experts only; a pass of one row or of eight
+ and more (which the model sorts) keeps MLX's kernels.
 
 ### `LUMEN_INKLING2_FUSE`
 

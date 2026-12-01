@@ -2905,8 +2905,13 @@ mod real_checkpoint_tests {
         super::super::early_eval::early::with(on, f)
     }
 
+    fn pin_expert(on: bool, f: &mut dyn FnMut() -> Vec<u32>) -> Vec<u32> {
+        super::super::expert_kernel::group::with(on, f)
+    }
+
     /// The `Optimization` kernels (the mix's fold, the convolution, the local projection, the loop
-    /// message mix, its first matmul and its gates) change no bit: on the real
+    /// message mix, its first matmul and its gates, the early start of a pass and the grouped
+    /// expert gather) change no bit: on the real
     /// checkpoint every logit of a pass is the bit it is without them, over single steps and verify
     /// blocks of 2, 4 and 8 rows, the plain loop's own continuation of each prompt fed through each
     /// (the mix and router kernels on, as served). Each kernel does the arithmetic of the ops it
@@ -2940,6 +2945,7 @@ mod real_checkpoint_tests {
                 ("the loop down kernel", pin_down),
                 ("the loop gate kernel", pin_gate),
                 ("the early start of a pass", pin_early),
+                ("the grouped expert gather", pin_expert),
             ] {
                 for size in [1usize, 2, 4, 8] {
                     let logits_with = |on: bool| -> Vec<u32> {
@@ -2955,7 +2961,20 @@ mod real_checkpoint_tests {
                             bits
                         })
                     };
-                    let (off, on) = (logits_with(false), logits_with(true));
+                    let off = logits_with(false);
+                    let launches = super::super::expert_kernel::launches();
+                    let on = logits_with(true);
+                    if kernel == "the grouped expert gather" {
+                        // The comparison is vacuous if the kernel never serves the real model's
+                        // arrays (a dtype or a shape that changed): blocks of 2 and 4 rows must run it,
+                        // single rows must not.
+                        let ran = super::super::expert_kernel::launches() - launches;
+                        assert_eq!(
+                            ran > 0,
+                            size != 1,
+                            "{kernel}: ran {ran} times in blocks of {size}"
+                        );
+                    }
                     assert_eq!(off.len(), on.len());
                     let moved = off.iter().zip(&on).filter(|(a, c)| a != c).count();
                     assert_eq!(

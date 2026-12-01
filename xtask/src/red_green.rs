@@ -147,6 +147,15 @@ const fn srv_checkpoint_test(target: &'static str, filter: &'static str) -> Guar
     }
 }
 
+/// `lumen-mlx` lib guard built in release: a test that generates gigabytes of random weights on
+/// the host spends minutes doing it in a debug build.
+const fn mlx_release(filter: &'static str) -> Guard {
+    Guard {
+        release: true,
+        ..mlx(filter)
+    }
+}
+
 /// `lumen-mlx` lib guard over a real checkpoint: release, since a debug forward
 /// over thousands of tokens takes minutes. Pair with `needs_checkpoint`.
 const fn mlx_checkpoint(filter: &'static str) -> Guard {
@@ -4037,6 +4046,359 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "inkling2-expert-group-lets-the-leader-leave",
+        symptom: "the grouped expert kernel let the pair that holds an expert first leave and the later pairs do its work, so an expert only one pair routes to was never computed",
+        revert: &[Mutation {
+            path: MLX,
+            find: "if ((mask & ((1UL << pair) - 1UL)) != 0UL) {",
+            replace: "if ((mask & ((1UL << pair) - 1UL)) == 0UL) { // defect: the leader leaves, the followers work",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-adds-only-the-first-pair",
+        symptom: "the grouped expert kernel collected only the first pair that routes to an expert, so the other rows of a verify block that share it got no output from that expert",
+        revert: &[Mutation {
+            path: MLX,
+            find: "        if (mask != 0UL) {\n            member[m] = (int)ctz(mask);",
+            replace: "        if (mask != 0UL && m == 0) { // defect: one pair of an expert\n            member[m] = (int)ctz(mask);",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-skips-a-pair-for-the-extra-simdgroups",
+        symptom: "the grouped expert kernel skipped one pair too many before the pairs of a later simdgroup, so an expert that more rows share than one simdgroup adds lost a row's output",
+        revert: &[Mutation {
+            path: MLX,
+            find: "for (int skip = 0; skip < grp * MT; skip++) {",
+            replace: "for (int skip = 0; skip < grp * MT + (grp > 0 ? 1 : 0); skip++) { // defect: one pair too many skipped",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-reads-a-row-for-every-pair",
+        symptom: "the grouped expert kernel read the input row of pair number `p` where the first projection shares one row between a token's experts, so every expert past the first read another token's row (or past the array)",
+        revert: &[Mutation {
+            path: MLX,
+            find: "xoff[m] = (member[m] / XDIV) * K_IN;",
+            replace: "xoff[m] = member[m] * K_IN; // defect: a row for every pair",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-adds-the-products-in-another-order",
+        symptom: "the grouped expert kernel added the four products of a step from the last to the first, where MLX's qdot adds them from the first, so a sum differed in its last bit and a bfloat16 output now and then",
+        revert: &[Mutation {
+            path: MLX,
+            find: "        accum += (x_thread[4 * i] * w[4 * i] +\n                  x_thread[4 * i + 1] * w[4 * i + 1] +\n                  x_thread[4 * i + 2] * w[4 * i + 2] +\n                  x_thread[4 * i + 3] * w[4 * i + 3]);",
+            replace: "        accum += (x_thread[4 * i + 3] * w[4 * i + 3] +\n                  x_thread[4 * i + 2] * w[4 * i + 2] +\n                  x_thread[4 * i + 1] * w[4 * i + 1] +\n                  x_thread[4 * i] * w[4 * i]); // defect: the products added from the last",
+        }],
+        guards: &[mlx_release(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit_at_the_real_sizes",
+        )],
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-fuses-the-scale-into-the-sum",
+        symptom: "the grouped expert kernel multiplied the block's scale and added it in one statement, which the compiler fuses into one rounding, where MLX's qdot returns the product and the caller adds it: one logit in a million moved, and then every logit of the verify pass",
+        revert: &[
+            Mutation {
+                path: MLX,
+                find: "    return scale * accum;",
+                replace: "    return accum;",
+            },
+            Mutation {
+                path: MLX,
+                find: "result[m][r] += qdot8(xt, d[r], s[r]);",
+                replace: "result[m][r] += s[r] * qdot8(xt, d[r], s[r]);",
+            },
+        ],
+        guards: &[mlx_release(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit_at_the_real_sizes",
+        )],
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-drops-the-block-scale",
+        symptom: "the grouped expert kernel never applied the E4M3 scale of a block of 16 weights, so every expert output was off by the scale",
+        revert: &[Mutation {
+            path: MLX,
+            find: "    return scale * accum;",
+            replace: "    return accum; // defect: the block scale is not applied",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-stops-before-the-last-block",
+        symptom: "the grouped expert kernel stopped one block of 256 inputs early, so the last inputs of every product were missing",
+        revert: &[Mutation {
+            path: MLX,
+            find: "for (int k = 0; k < K_IN; k += 256) {",
+            replace: "for (int k = 0; k + 256 < K_IN; k += 256) { // defect: the last block is not added",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-advances-the-scales-half-a-block",
+        symptom: "the grouped expert kernel moved its scale pointer half as far as its weight pointer from one block to the next, so every block past the first read the scale of another group of weights",
+        revert: &[Mutation {
+            path: MLX,
+            find: "        sb += 16;",
+            replace: "        sb += 8; // defect: the scales advance half a block",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-reads-expert-zero",
+        symptom: "the grouped expert kernel read the weights of expert 0 whatever the router chose",
+        revert: &[Mutation {
+            path: MLX,
+            find: "(const device uint8_t*)w + ((size_t)expert * OUT + out_row) * IN_W + lane * 4;",
+            replace: "(const device uint8_t*)w + ((size_t)0 * OUT + out_row) * IN_W + lane * 4; // defect: expert 0",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-writes-every-pair-to-the-leaders-row",
+        symptom: "the grouped expert kernel wrote every pair of an expert to the output row of the pair that led it, so the other pairs' rows were never written",
+        revert: &[Mutation {
+            path: MLX,
+            find: "y[(size_t)member[m] * OUT + out_row + r]",
+            replace: "y[(size_t)pair * OUT + out_row + r]",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-gives-both-simdgroups-the-same-rows",
+        symptom: "the grouped expert kernel gave both simdgroups of a threadgroup the first four output rows of the tile, so the other four rows were never computed",
+        revert: &[Mutation {
+            path: MLX,
+            find: "const int out_row = tile * 8 + sg * 4;",
+            replace: "const int out_row = tile * 8; // defect: the first four rows twice",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-reads-the-weight-sign-as-positive",
+        symptom: "the grouped expert kernel decoded an FP4 weight without its sign bit, so every negative weight counted as its mirror",
+        revert: &[Mutation {
+            path: MLX,
+            find: "return float((bits & 8) ? -converted : converted);",
+            replace: "return float(converted); // defect: the sign bit is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-reads-the-scale-sign-as-positive",
+        symptom: "the grouped expert kernel decoded an E4M3 block scale without its sign bit",
+        revert: &[Mutation {
+            path: MLX,
+            find: "ushort sign_bit = ushort((bits >> 7) & 1) << 15;",
+            replace: "ushort sign_bit = 0; // defect: the scale's sign is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-runs-while-off",
+        symptom: "the experts of a verify block ran as the grouped kernel with its flag off, so the flag could not be used to compare against MLX's gather",
+        revert: &[Mutation {
+            path: MLX,
+            find: "if !group::get() || group_size != GROUP_SIZE || bits != 4 {",
+            replace: "if group_size != GROUP_SIZE || bits != 4 { // defect: the flag is not read",
+        }],
+        guards: &[
+            mlx("inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx"),
+            mlx(
+                "inkling2::model::expert_dispatch_tests::a_verify_blocks_experts_run_as_the_group_kernel_and_give_the_gathers_bits",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-one-row",
+        symptom: "the grouped expert kernel took a single row, which has nothing to share and where MLX's gather is as fast",
+        revert: &[Mutation {
+            path: MLX,
+            find: "(2..=MAX_ROWS).contains(&rows)",
+            replace: "(1..=MAX_ROWS).contains(&rows)",
+        }],
+        guards: &[
+            mlx("inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx"),
+            mlx(
+                "inkling2::model::expert_dispatch_tests::a_verify_blocks_experts_run_as_the_group_kernel_and_give_the_gathers_bits",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-seventy-pairs",
+        symptom: "the grouped expert kernel took more pairs than its vote holds, 64 or more, which MLX sorts anyway",
+        revert: &[Mutation {
+            path: MLX,
+            find: "&& rows * top_k < 64",
+            replace: "&& true /* defect: any number of pairs */",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-eight-rows",
+        symptom: "the grouped expert kernel took blocks of more than the seven rows it was checked for",
+        revert: &[Mutation {
+            path: MLX,
+            find: "const MAX_ROWS: i32 = 7;",
+            replace: "const MAX_ROWS: i32 = 15;",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-the-fast-kernels-shapes",
+        symptom: "the grouped expert kernel took inputs of a multiple of 512, where MLX runs its fast gather with another lane layout and so another order of the sums",
+        revert: &[Mutation {
+            path: MLX,
+            find: "&& inputs % FAST_INPUTS != 0",
+            replace: "&& true /* defect: any width */",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-inputs-that-are-not-whole-groups",
+        symptom: "the grouped expert kernel took a width that is not a whole number of quantization groups, whose last scale it reads past the array",
+        revert: &[Mutation {
+            path: MLX,
+            find: "&& inputs % GROUP_SIZE == 0",
+            replace: "&& true /* defect: any width */",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-another-group-size",
+        symptom: "the grouped expert kernel took weights quantized in groups of other than 16 (MXFP4 or affine), whose scales it reads as E4M3",
+        revert: &[Mutation {
+            path: MLX,
+            find: "|| group_size != GROUP_SIZE",
+            replace: "|| false /* defect: any group size */",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-another-bit-width",
+        symptom: "the grouped expert kernel took weights of other than 4 bits, which it reads as nibbles",
+        revert: &[Mutation {
+            path: MLX,
+            find: "|| bits != 4 {",
+            replace: "|| false /* defect: any bit width */ {",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-float-rows",
+        symptom: "the grouped expert kernel took rows that are not bfloat16, which it reads as bfloat16",
+        revert: &[Mutation {
+            path: MLX,
+            find: "&& x.dtype() == Dtype::Bfloat16",
+            replace: "&& true /* defect: any dtype */",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-signed-indices",
+        symptom: "the grouped expert kernel took indices that are not uint32, which it reads as uint32",
+        revert: &[Mutation {
+            path: MLX,
+            find: "&& idx.dtype() == Dtype::Uint32",
+            replace: "&& true /* defect: any dtype */",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-is-never-chosen-by-the-experts",
+        symptom: "the experts of a verify block ran as MLX's gather although the grouped kernel was on, so the flag saved nothing",
+        revert: &[Mutation {
+            path: MLX,
+            find: "        if !sorted\n            && self.mode == MODE_NVFP4",
+            replace: "        if false /* defect: the experts never take the kernel */\n            && !sorted\n            && self.mode == MODE_NVFP4",
+        }],
+        guards: &[mlx(
+            "inkling2::model::expert_dispatch_tests::a_verify_blocks_experts_run_as_the_group_kernel_and_give_the_gathers_bits",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-a-pass-called-sorted",
+        symptom: "the experts took the grouped kernel for a call that says its indices are sorted, where MLX runs its sorted kernels, whose sums differ",
+        revert: &[Mutation {
+            path: MLX,
+            find: "        if !sorted\n            && self.mode == MODE_NVFP4",
+            replace: "        if self.mode == MODE_NVFP4 // defect: the sorted flag is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::model::expert_dispatch_tests::a_verify_blocks_experts_run_as_the_group_kernel_and_give_the_gathers_bits",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "inkling2-route-kernel-scores-negative-logits-as-positive",
         symptom: "the router kernel scored a negative logit as its mirror image, so an expert the router disliked scored above one half and was picked ahead of the ones it liked",
         revert: &[Mutation {
@@ -4367,6 +4729,9 @@ fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
         | (_, "inkling2-loop-kernel-takes-prefill-sized-mlp-passes")
         | (_, "inkling2-early-eval-is-never-called-from-the-pass")
         | (_, "inkling2-early-eval-counts-the-visits-from-zero") => "inkling2/model.rs",
+        (_, "inkling2-expert-group-is-never-chosen-by-the-experts")
+        | (_, "inkling2-expert-group-takes-a-pass-called-sorted") => "inkling2/model.rs",
+        (_, n) if n.starts_with("inkling2-expert-group-") => "inkling2/expert_kernel.rs",
         (_, n) if n.starts_with("inkling2-loop-kernel-") => "inkling2/loop_kernel.rs",
         (_, n) if n.starts_with("inkling2-early-eval-") => "inkling2/early_eval.rs",
         (_, "inkling2-route-kernel-scores-negative-logits-as-positive")

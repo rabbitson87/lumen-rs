@@ -28,6 +28,8 @@ mod draft_tests;
 #[cfg(feature = "mlx-native")]
 mod early_eval;
 #[cfg(feature = "mlx-native")]
+mod expert_kernel;
+#[cfg(feature = "mlx-native")]
 mod fused;
 #[cfg(feature = "mlx-native")]
 mod loop_kernel;

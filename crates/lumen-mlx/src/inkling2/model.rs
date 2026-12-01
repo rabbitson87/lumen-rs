@@ -16,6 +16,7 @@ use mlx_rs::{Array, Dtype};
 
 use super::conv_kernel;
 use super::early_eval;
+use super::expert_kernel;
 use super::fused;
 use super::loop_kernel;
 use super::mix_kernel;
@@ -275,6 +276,20 @@ impl ExpertProj {
     }
 
     fn apply(&self, x: &Array, idx: &Array, sorted: bool) -> Result<Array> {
+        // A verify block's rows share experts: read each distinct expert once, to the bit.
+        if !sorted
+            && self.mode == MODE_NVFP4
+            && expert_kernel::serves(
+                x,
+                &self.weight,
+                &self.scales,
+                idx,
+                self.group_size,
+                self.bits,
+            )
+        {
+            return expert_kernel::group_gather(x, &self.weight, &self.scales, idx);
+        }
         gather_qmm_with_mode(
             x,
             &self.weight,
@@ -1887,5 +1902,81 @@ impl Inkling2Model {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod expert_dispatch_tests {
+    use super::super::expert_kernel::{
+        self,
+        support::{bits, indices, rows_bf16, weights},
+    };
+    use super::*;
+
+    fn projection(experts: i32, outputs: i32, inputs: i32) -> ExpertProj {
+        let (weight, scales) = weights(21, experts, outputs, inputs);
+        ExpertProj {
+            weight,
+            scales,
+            biases: None,
+            global_scale: None,
+            mode: MODE_NVFP4,
+            group_size: 16,
+            bits: 4,
+        }
+    }
+
+    /// The experts of a verify block (two to seven rows) go to the grouped kernel when it is on and
+    /// give the bits MLX's gather gives; one row, a pass MLX sorts, and the flag off stay MLX's.
+    #[test]
+    fn a_verify_blocks_experts_run_as_the_group_kernel_and_give_the_gathers_bits() {
+        let proj = projection(64, 64, 2304);
+        for rows in [2, 5, 7] {
+            let idx = indices(5 + rows as u64, rows, 8, 64, 0);
+            let x = rows_bf16(6, &[rows, 1, 1, 2304]);
+            let before = expert_kernel::launches();
+            let off = expert_kernel::group::with(false, || proj.apply(&x, &idx, false)).unwrap();
+            assert_eq!(
+                expert_kernel::launches(),
+                before,
+                "{rows} rows: ran while off"
+            );
+            let on = proj.apply(&x, &idx, false).unwrap();
+            assert_eq!(
+                expert_kernel::launches(),
+                before + 1,
+                "{rows} rows: the experts never ran as the group kernel"
+            );
+            assert_eq!(bits(&off), bits(&on), "{rows} rows: a bit moved");
+        }
+
+        let before = expert_kernel::launches();
+        let one = indices(9, 1, 8, 64, 0);
+        proj.apply(&rows_bf16(6, &[1, 1, 1, 2304]), &one, false)
+            .unwrap();
+        assert_eq!(
+            expert_kernel::launches(),
+            before,
+            "one row has nothing to share"
+        );
+
+        // A call that says its indices are sorted runs MLX's sorted kernels, whose sums differ.
+        let idx = indices(7, 3, 8, 64, 0);
+        proj.apply(&rows_bf16(6, &[3, 1, 1, 2304]), &idx, true)
+            .unwrap();
+        assert_eq!(
+            expert_kernel::launches(),
+            before,
+            "indices called sorted are MLX's"
+        );
+
+        // The pass MLX sorts (64 pairs or more): the pairs in order of expert, one row each.
+        let idx = indices(11, 8, 8, 64, 0);
+        let mut order: Vec<u32> = idx.as_slice::<u32>().to_vec();
+        order.sort_unstable();
+        let sorted = Array::from_slice(&order, &[64]);
+        proj.apply(&rows_bf16(6, &[64, 1, 1, 2304]), &sorted, true)
+            .unwrap();
+        assert_eq!(expert_kernel::launches(), before, "a sorted pass is MLX's");
     }
 }
