@@ -1374,6 +1374,53 @@ fn a_full_prefill_chunk_takes_the_compiled_regions() {
     );
 }
 
+/// The band mask kernel (`mask_kernel.rs`) gives the logits the composed mask gives, to the bit: a
+/// pass of more than a decode step's rows, a second block after earlier keys, then single tokens,
+/// with it on and off. A run with it on launches it, one with it off does not, and a single token
+/// (a decode step) never does.
+#[test]
+fn the_band_mask_kernel_gives_the_logits_the_composed_mask_gives() {
+    let model = load_replica();
+    let base = prompt_ids(&reference("outputs.safetensors"));
+    let ids = |n: usize| -> Vec<u32> { (0..n).map(|i| base[i % base.len()]).collect() };
+    let run = |on: bool| {
+        super::mask_kernel::kernel::with(on, || {
+            let mut cache = model.make_cache();
+            let first = host_f32(&model.forward(&ids(40), &mut cache, true).unwrap());
+            let second = host_f32(&model.forward(&ids(24), &mut cache, true).unwrap());
+            let launched = super::mask_kernel::launches();
+            let singles: Vec<Vec<f32>> = ids(3)
+                .into_iter()
+                .map(|t| host_f32(&model.forward(&[t], &mut cache, true).unwrap()))
+                .collect();
+            assert_eq!(
+                super::mask_kernel::launches(),
+                launched,
+                "a decode step launched the mask kernel"
+            );
+            (first, second, singles)
+        })
+    };
+    let before = super::mask_kernel::launches();
+    let off = run(false);
+    assert_eq!(
+        super::mask_kernel::launches(),
+        before,
+        "the kernel ran while it was off"
+    );
+    let on = run(true);
+    assert!(
+        super::mask_kernel::launches() > before,
+        "the kernel never ran while it was on"
+    );
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    assert_eq!(bits(&off.0), bits(&on.0), "the first block's logits");
+    assert_eq!(bits(&off.1), bits(&on.1), "the second block's logits");
+    for (step, (a, b)) in off.2.iter().zip(&on.2).enumerate() {
+        assert_eq!(bits(a), bits(b), "single token {step}'s logits");
+    }
+}
+
 /// The replica with other clip thresholds in its config: the same shapes and weights, other
 /// constants for the compiled projection regions. The directory lives as long as the returned guard.
 fn load_replica_with_clips(qk: f32, rel: f32) -> (Inkling2Model, tempfile::TempDir) {

@@ -32,6 +32,7 @@ value → on.
 | `LUMEN_INKLING2_LOOP_GATE` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::gate` |
 | `LUMEN_INKLING2_LOOP_GEMV` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::gemv` |
 | `LUMEN_INKLING2_LOOP_KERNEL` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::kernel` |
+| `LUMEN_INKLING2_MASK_KERNEL` | on | Optimization | `lumen_mlx::inkling2::mask_kernel::kernel` |
 | `LUMEN_INKLING2_MIX_FOLD` | on | Optimization | `lumen_mlx::inkling2::mix_kernel::fold` |
 | `LUMEN_INKLING2_MIX_KERNEL` | on | Behavior | `lumen_mlx::inkling2::mix_kernel::kernel` |
 | `LUMEN_INKLING2_PROJECT_KERNEL` | on | Optimization | `lumen_mlx::inkling2::project_kernel::kernel` |
@@ -329,6 +330,16 @@ Run the loop controllers' message mix (the unit-RMS norms, the bfloat16 rounding
  3 with `LUMEN_INKLING2_LOOP_GEMV` and `LUMEN_INKLING2_LOOP_GATE` (the default); the stack and
  the copies of the inputs are gone. Bit for bit what the composed ops give (every sum is added
  in MLX's order and the tests compare bits). Decode-sized passes only.
+
+### `LUMEN_INKLING2_MASK_KERNEL`
+
+*Optimization, default on.*
+
+Build the attention mask of a prefill block in one Metal kernel in place of the composed
+ ops (a gather of the relative bias, two selects, a cast, a fill and a concatenation: about
+ nine launches and four mask-sized intermediates a layer visit). The mask is a selection of
+ values, so its bits are the composed ops' bits. Blocks of more than a decode step's rows
+ only. `=0` restores the composed ops.
 
 ### `LUMEN_INKLING2_MIX_FOLD`
 

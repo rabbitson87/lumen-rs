@@ -35,6 +35,8 @@ mod fused;
 mod loop_kernel;
 mod manifest;
 #[cfg(feature = "mlx-native")]
+mod mask_kernel;
+#[cfg(feature = "mlx-native")]
 mod mix_kernel;
 #[cfg(feature = "mlx-native")]
 mod model;

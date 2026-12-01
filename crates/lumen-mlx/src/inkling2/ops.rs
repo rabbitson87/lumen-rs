@@ -13,6 +13,8 @@ use anyhow::{Result, ensure};
 use mlx_rs::ops::indexing::{TryIndexOp, take_along_axis, take_axis};
 use mlx_rs::{Array, Dtype};
 
+use super::mask_kernel;
+
 /// A pass of at most this many rows is a decode step (one token, or a block of drafted ones): the
 /// per-shape work (compiled regions, shared mask geometry, views over copies) is kept for it, and a
 /// long prompt's chunk lengths do not fill those caches.
@@ -462,6 +464,89 @@ pub(super) fn forget_band_geometry() {
     BAND_GEOMETRY.with(|c| c.borrow_mut().clear());
 }
 
+/// One block of queries of a masked attention, in the coordinates its mask is built from: queries
+/// `i0..i1` of the pass, the keys from `lo` (the first the layer can see) to `s`, of which `f..hi`
+/// are the ones the block's bias band reaches (`a0` is the position of its first query).
+#[derive(Clone, Copy)]
+pub(super) struct BlockSpan {
+    pub b: i32,
+    pub hq: i32,
+    pub i0: i32,
+    pub i1: i32,
+    pub lo: i32,
+    pub f: i32,
+    pub hi: i32,
+    pub s: i32,
+    pub a0: i32,
+    /// The bias band's width (`rel_extent`).
+    pub r: i32,
+    /// The sliding window, or 0 for a global layer.
+    pub window: i32,
+}
+
+/// The additive mask `[B, Hq, nq, 1 + s - lo]` of one block, in the query's dtype, from the plain ops:
+/// the sink's logit in front, then the keys before the band (`-inf` in a sliding layer, 0 in a global
+/// one), the band (the relative bias where the key is visible, 0 past its far edge, `-inf` where the
+/// key is not), and `-inf` after it. `mask_kernel.rs` builds the same mask in one launch.
+pub(super) fn composed_band_mask(
+    span: &BlockSpan,
+    rel: &Array,
+    sink: &Array,
+    q_dtype: Dtype,
+) -> Result<Array> {
+    let BlockSpan {
+        b,
+        hq,
+        i0,
+        i1,
+        lo,
+        f,
+        hi,
+        s,
+        a0,
+        r,
+        window,
+    } = *span;
+    let nq = i1 - i0;
+    let near = hi - f;
+    let geo = band_geometry(
+        BandKey {
+            shape: [b, hq, nq, near],
+            shift: a0 - f,
+            r,
+            window,
+            q_dtype,
+            bias_dtype: rel.dtype(),
+        },
+        nq <= DECODE_ROWS as i32,
+    )?;
+    let neg = &geo.neg;
+    let rel_q = mlx_rs::ops::transpose_axes(&rel.try_index((.., i0..i1, .., ..))?, &[0, 2, 1, 3])?;
+    let bias = take_along_axis(&rel_q, &geo.gather_at, -1)?;
+    let in_band = mlx_rs::ops::r#where(&geo.within, &bias, &geo.zero_bias)?;
+    let near_mask = mlx_rs::ops::r#where(&geo.visible, &in_band, neg)?;
+    let sink_col = mlx_rs::ops::expand_dims(
+        mlx_rs::ops::transpose_axes(&sink.try_index((.., i0..i1, ..))?, &[0, 2, 1])?,
+        -1,
+    )?
+    .as_dtype(q_dtype)?;
+    let mut parts: Vec<Array> = vec![sink_col];
+    if f > lo {
+        let fill = if window > 0 {
+            neg.clone()
+        } else {
+            geo.zero.clone()
+        };
+        parts.push(mlx_rs::ops::broadcast_to(&fill, &[b, hq, nq, f - lo])?);
+    }
+    parts.push(near_mask.as_dtype(q_dtype)?);
+    if hi < s {
+        parts.push(mlx_rs::ops::broadcast_to(neg, &[b, hq, nq, s - hi])?);
+    }
+    let refs: Vec<&Array> = parts.iter().collect();
+    Ok(mlx_rs::ops::concatenate_axis(&refs, -1)?)
+}
+
 /// `_masked_attention`: SDPA over an additive mask that carries the relative-bias band and the
 /// sinks. A zero key and value row in front of the keys stands for the sink: its logit is the
 /// mask's first column.
@@ -503,48 +588,24 @@ fn masked_attention(
     let mut i0 = 0;
     while i0 < length {
         let i1 = length.min(i0 + qb);
-        let nq = i1 - i0;
         let a0 = s - length + i0;
-        let hi = s - length + i1;
-        let f = lo.max(a0 - r + 1);
-        let near = hi - f;
-        let geo = band_geometry(
-            BandKey {
-                shape: [b, hq, nq, near],
-                shift: a0 - f,
-                r,
-                window: window_i,
-                q_dtype: q.dtype(),
-                bias_dtype: rel.dtype(),
-            },
-            nq <= DECODE_ROWS as i32,
-        )?;
-        let neg = &geo.neg;
-        let rel_q =
-            mlx_rs::ops::transpose_axes(&rel.try_index((.., i0..i1, .., ..))?, &[0, 2, 1, 3])?;
-        let bias = take_along_axis(&rel_q, &geo.gather_at, -1)?;
-        let in_band = mlx_rs::ops::r#where(&geo.within, &bias, &geo.zero_bias)?;
-        let near_mask = mlx_rs::ops::r#where(&geo.visible, &in_band, neg)?;
-        let sink_col = mlx_rs::ops::expand_dims(
-            mlx_rs::ops::transpose_axes(&sink.try_index((.., i0..i1, ..))?, &[0, 2, 1])?,
-            -1,
-        )?
-        .as_dtype(q.dtype())?;
-        let mut parts: Vec<Array> = vec![sink_col];
-        if f > lo {
-            let fill = if window > 0 {
-                neg.clone()
-            } else {
-                geo.zero.clone()
-            };
-            parts.push(mlx_rs::ops::broadcast_to(&fill, &[b, hq, nq, f - lo])?);
-        }
-        parts.push(near_mask.as_dtype(q.dtype())?);
-        if hi < s {
-            parts.push(mlx_rs::ops::broadcast_to(neg, &[b, hq, nq, s - hi])?);
-        }
-        let refs: Vec<&Array> = parts.iter().collect();
-        let mask = mlx_rs::ops::concatenate_axis(&refs, -1)?;
+        let span = BlockSpan {
+            b,
+            hq,
+            i0,
+            i1,
+            lo,
+            f: lo.max(a0 - r + 1),
+            hi: s - length + i1,
+            s,
+            a0,
+            r,
+            window: window_i,
+        };
+        let mask = match mask_kernel::band_mask(&span, rel, sink, q.dtype())? {
+            Some(mask) => mask,
+            None => composed_band_mask(&span, rel, sink, q.dtype())?,
+        };
         let out = mlx_rs::fast::scaled_dot_product_attention(
             q.try_index((.., .., i0..i1, ..))?,
             &kz,

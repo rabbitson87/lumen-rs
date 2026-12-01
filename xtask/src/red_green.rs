@@ -4606,6 +4606,140 @@ static DEFECTS: &[Defect] = &[
         )],
         ..PLAIN
     },
+    Defect {
+        name: "inkling2-mask-kernel-is-never-launched",
+        symptom: "the prefill mask kernel never served a block, so every chunk kept the gather, the two selects and the concatenation with nothing failing and the gain was silently lost",
+        revert: &[Mutation {
+            path: MLX,
+            find: "|| nq <= DECODE_ROWS as i32",
+            replace: "|| true /* defect: never serves */",
+        }],
+        guards: &[
+            mlx("inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit"),
+            mlx("inkling2::tests::the_band_mask_kernel_gives_the_logits_the_composed_mask_gives"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-runs-while-off",
+        symptom: "`LUMEN_INKLING2_MASK_KERNEL=0` still ran the mask kernel, so the flag that restores the composed mask (and the A/B against it) did nothing",
+        revert: &[Mutation {
+            path: MLX,
+            find: "if !enabled()",
+            replace: "if false /* defect: ignores the flag */",
+        }],
+        guards: &[
+            mlx(
+                "inkling2::mask_kernel::tests::only_prefill_sized_blocks_of_one_sequence_take_the_kernel",
+            ),
+            mlx("inkling2::tests::the_band_mask_kernel_gives_the_logits_the_composed_mask_gives"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-takes-decode-sized-blocks",
+        symptom: "the mask kernel served a decode step's block of rows, which keeps the composed mask whose geometry the layers of a step share",
+        revert: &[Mutation {
+            path: MLX,
+            find: "|| nq <= DECODE_ROWS as i32",
+            replace: "|| nq < 0 /* defect: decode-sized blocks too */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::only_prefill_sized_blocks_of_one_sequence_take_the_kernel",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-takes-two-sequences",
+        symptom: "the mask kernel served a batch of two sequences, though it reads the bias and the sink of one",
+        revert: &[Mutation {
+            path: MLX,
+            find: "|| span.b != 1",
+            replace: "|| false /* defect: any batch */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::only_prefill_sized_blocks_of_one_sequence_take_the_kernel",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-forgets-the-window",
+        symptom: "a sliding layer's mask let a query see keys past its window, so those layers attended further back than the model does",
+        revert: &[Mutation {
+            path: MLX,
+            find: "(window == 0 || dist < window)",
+            replace: "(window == 0 /* defect: no window */)",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-band-edge-off-by-one",
+        symptom: "the key just past the bias band got the last bias value in place of 0, so every query's mask was wrong at one key",
+        revert: &[Mutation {
+            path: MLX,
+            find: "dist < r ? bias : 0.0f",
+            replace: "dist <= r ? bias : 0.0f /* defect: one key too far */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-shifts-the-band",
+        symptom: "the bias band sat one key off its query, so every key was biased by its neighbour's distance",
+        revert: &[Mutation {
+            path: MLX,
+            find: "const int dist = i + shift - (col - 1 - fl);",
+            replace: "const int dist = i + shift + 1 - (col - 1 - fl); /* defect: shifted by one */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-sink-reads-the-first-blocks-row",
+        symptom: "the sink logit of a block cut inside a pass was read from the first query's row, so later blocks got the wrong sink",
+        revert: &[Mutation {
+            path: MLX,
+            find: "v = static_cast<float>(sink[row]);",
+            replace: "v = static_cast<float>(sink[(size_t)i * hq + h]); /* defect: ignores the block's first query */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-fills-a-global-prefix-with-minus-inf",
+        symptom: "a global layer's keys before the bias band were masked out, so it attended only to its band instead of everything behind it",
+        revert: &[Mutation {
+            path: MLX,
+            find: "v = fill_masked != 0 ? -INFINITY : 0.0f;",
+            replace: "v = -INFINITY; /* defect: the fill is always masked */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-ignores-the-head",
+        symptom: "every head read the first head's bias and sink, so the heads of a layer shared one mask",
+        revert: &[Mutation {
+            path: MLX,
+            find: "const size_t row = (size_t)(i0 + i) * hq + h;",
+            replace: "const size_t row = (size_t)(i0 + i) * hq; /* defect: no head */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit",
+        )],
+        ..PLAIN
+    },
 ];
 
 /// The file each mutation edits. `Mutation::path` names the source *directory*
@@ -4844,6 +4978,7 @@ fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
         | (_, "inkling2-prefill-chunk-runs-the-decode-kernels")
         | (_, "inkling2-prefill-flag-is-ignored")
         | (_, "inkling2-prefill-compiles-every-chunk-length") => "inkling2/fused.rs",
+        (_, n) if n.starts_with("inkling2-mask-kernel-") => "inkling2/mask_kernel.rs",
         _ => unreachable!("no file mapped for {}", defect.name),
     };
     repo_root().join(m.path).join(leaf)
