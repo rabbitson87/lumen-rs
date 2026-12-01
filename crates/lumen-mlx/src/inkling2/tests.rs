@@ -890,6 +890,112 @@ fn the_project_kernel_gives_the_logits_the_compiled_region_gives() {
     }
 }
 
+/// A flag that must not move a bit: the logits of both replicas (the float32 one and the one as
+/// serving runs it) with it on are the bits they are with it off, over single tokens and over blocks of
+/// rows. `run` sets the flag as asked and takes the steps; `ran` reads the counter of what the flag
+/// switches: nothing runs while it is off and something runs while it is on.
+fn a_flag_keeps_the_logits(
+    what: &str,
+    run: &dyn Fn(&Inkling2Model, bool) -> (Vec<Vec<f32>>, Vec<Vec<f32>>),
+    ran: &dyn Fn() -> usize,
+) {
+    let bits = |steps: &[Vec<f32>]| -> Vec<Vec<u32>> {
+        steps
+            .iter()
+            .map(|s| s.iter().map(|x| x.to_bits()).collect())
+            .collect()
+    };
+    for (name, model) in [
+        ("replica", load_replica()),
+        ("rounded replica", load_replica_rounded()),
+    ] {
+        let before = ran();
+        let off = run(&model, false);
+        assert_eq!(ran(), before, "{name}: {what} ran while it was off");
+        let on = run(&model, true);
+        assert!(ran() > before, "{name}: {what} never ran while it was on");
+        assert_eq!(
+            bits(&off.0),
+            bits(&on.0),
+            "{name}: single tokens: {what} changed a logit"
+        );
+        assert_eq!(
+            bits(&off.1),
+            bits(&on.1),
+            "{name}: blocks: {what} changed a logit"
+        );
+    }
+}
+
+/// The loop controllers' first matmul as a kernel is an `Optimization`: with the loop kernels on, the
+/// logits with it on are the bits MLX's matmul gives.
+#[test]
+fn the_down_kernel_gives_the_logits_the_matmul_gives() {
+    a_flag_keeps_the_logits(
+        "the down kernel",
+        &|model, on| {
+            super::loop_kernel::kernel::with(true, || {
+                super::loop_kernel::gemv::with(on, || steps_with(model, true))
+            })
+        },
+        &super::loop_kernel::down_launches,
+    );
+}
+
+/// The loop controllers' gate kernel (the sum of the halves, the second matmul and the tail in one
+/// launch) is an `Optimization`: with the loop kernels on, the logits with it on are the bits the
+/// three launches give.
+#[test]
+fn the_gate_kernel_gives_the_logits_the_three_launches_give() {
+    a_flag_keeps_the_logits(
+        "the gate kernel",
+        &|model, on| {
+            super::loop_kernel::kernel::with(true, || {
+                super::loop_kernel::gate::with(on, || steps_with(model, true))
+            })
+        },
+        &super::loop_kernel::gate_launches,
+    );
+}
+
+/// Handing a pass to the GPU in slices (`async_eval` while the rest is built) is an `Optimization`:
+/// the logits with it on are the bits a whole pass gives. A pass of more rows than a decode takes
+/// never starts a slice.
+#[test]
+fn starting_a_pass_early_gives_the_logits_a_whole_pass_gives() {
+    a_flag_keeps_the_logits(
+        "starting early",
+        &|model, on| super::early_eval::early::with(on, || steps_with(model, true)),
+        &super::early_eval::started,
+    );
+    let model = load_replica();
+    // The slices of one decode pass start where the schedule says: after visit 2, 6, 10, ... of the
+    // visits there are (the call site counts the visits it has built, not the index of the last).
+    let before = super::early_eval::started_at().len();
+    super::early_eval::early::with(true, || {
+        let mut cache = model.make_cache();
+        host_f32(&model.forward(&[1], &mut cache, true).unwrap());
+    });
+    let slices = super::early_eval::started_at().split_off(before);
+    let want: Vec<usize> = (1..=model.num_visits())
+        .filter(|&built| super::early_eval::early::with(true, || super::early_eval::due(built, 1)))
+        .collect();
+    assert!(!want.is_empty());
+    assert_eq!(slices, want, "the slices of a one-token pass");
+    let started = super::early_eval::started();
+    super::early_eval::early::with(true, || {
+        let mut cache = model.make_cache();
+        let ids = vec![1u32; super::ops::DECODE_ROWS + 1];
+        host_f32(&model.forward(&ids, &mut cache, true).unwrap());
+    });
+    assert_eq!(
+        super::early_eval::started(),
+        started,
+        "a slice started in a pass of more than {} rows",
+        super::ops::DECODE_ROWS
+    );
+}
+
 /// The loop message kernels are an `Optimization`: the logits with them on are the bits they are
 /// with them off (the compiled region runs instead), over single tokens and over blocks of rows, on
 /// the float32 replica and on the replica as serving runs it (the bfloat16 roundings on). A run with

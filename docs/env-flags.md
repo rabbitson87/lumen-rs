@@ -25,7 +25,10 @@ value → on.
 | `LUMEN_GEMMA4_QUANT_KV_PREFILL_DEQUANT` | on | Behavior | `lumen_mlx::gemma4_moe::imp::quant_kv_prefill_dequant` |
 | `LUMEN_INKLING2_CONV_KERNEL` | on | Optimization | `lumen_mlx::inkling2::conv_kernel::kernel` |
 | `LUMEN_INKLING2_DRAFT` | on | Behavior | `lumen_mlx::inkling2::backend::inkling2_draft` |
+| `LUMEN_INKLING2_EARLY_EVAL` | on | Optimization | `lumen_mlx::inkling2::early_eval::early` |
 | `LUMEN_INKLING2_FUSE` | on | Optimization | `lumen_mlx::inkling2::fused::fuse` |
+| `LUMEN_INKLING2_LOOP_GATE` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::gate` |
+| `LUMEN_INKLING2_LOOP_GEMV` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::gemv` |
 | `LUMEN_INKLING2_LOOP_KERNEL` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::kernel` |
 | `LUMEN_INKLING2_MIX_FOLD` | on | Optimization | `lumen_mlx::inkling2::mix_kernel::fold` |
 | `LUMEN_INKLING2_MIX_KERNEL` | on | Behavior | `lumen_mlx::inkling2::mix_kernel::kernel` |
@@ -258,6 +261,15 @@ Speculative decoding for Inkling 2: the checkpoint's bundled DSpark draft head
  loop's where the two best tokens are within a bfloat16 step or two of each other (about 1
  position in 200 here); hence a behavior flag. `=0` runs the plain loop.
 
+### `LUMEN_INKLING2_EARLY_EVAL`
+
+*Optimization, default on.*
+
+Hand a decode pass to the GPU in slices while the rest of the pass is built (`async_eval` after
+ the second layer visit and every fourth after it) instead of building the whole pass first:
+ the pass starts about 4 ms sooner (a plain step 28.5 -> 24.3 ms). The same graph, kernels and
+ order, so the bits do not move. Decode-sized passes only.
+
 ### `LUMEN_INKLING2_FUSE`
 
 *Optimization, default on.*
@@ -265,15 +277,36 @@ Speculative decoding for Inkling 2: the checkpoint's bundled DSpark draft head
 Serve the compiled (fused) forms of the Inkling 2 elementwise helpers: the length-1 decode
  step makes a third of the kernel dispatches. `=0` restores the plain composed ops.
 
+### `LUMEN_INKLING2_LOOP_GATE`
+
+*Optimization, default on.*
+
+Run the loop controllers' sum of the low-rank halves, second matmul (the gain and forget
+ gates, one `[1, r] x [r, 2H]` product a row and controller input) and tanh tail as one Metal
+ kernel in place of three launches (a decode pass of several rows ran the matmul once a row).
+ Bit for bit what they give: the matmul is added in the order of MLX's `gemv_t`. Decode-sized
+ passes only.
+
+### `LUMEN_INKLING2_LOOP_GEMV`
+
+*Optimization, default on.*
+
+Run the loop controllers' first low-rank matmul (the unit-RMS rows against `down`, one
+ `[1, H] x [H, r]` product a row and controller input) as a Metal kernel that adds in the order
+ of MLX's `gemv_t` but keeps many loads in flight: MLX's kernel waits for one round trip to
+ memory for each of its 72 steps, 42 us for 1 MB. Bit for bit what the matmul gives (tests
+ compare bits). Decode-sized passes only.
+
 ### `LUMEN_INKLING2_LOOP_KERNEL`
 
 *Optimization, default on.*
 
 Run the loop controllers' message mix (the unit-RMS norms, the bfloat16 roundings, the sum of
- the low-rank halves and the tanh tail around the two matmuls) as three Metal kernels in place
- of the compiled composed ops: 16 launches (11 for the MLP's controller) become 5, and the
- stack and the copies of the inputs are gone. Bit for bit what the composed ops give (every
- sum is added in MLX's order and the tests compare bits). Decode-sized passes only.
+ the low-rank halves, the matmuls and the tanh tail) as Metal kernels in place of the compiled
+ composed ops: 16 launches (11 for the MLP's controller) become 5 around MLX's two matmuls, and
+ 3 with `LUMEN_INKLING2_LOOP_GEMV` and `LUMEN_INKLING2_LOOP_GATE` (the default); the stack and
+ the copies of the inputs are gone. Bit for bit what the composed ops give (every sum is added
+ in MLX's order and the tests compare bits). Decode-sized passes only.
 
 ### `LUMEN_INKLING2_MIX_FOLD`
 

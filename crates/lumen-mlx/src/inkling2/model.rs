@@ -15,6 +15,7 @@ use mlx_rs::ops::indexing::{TryIndexOp, take_axis};
 use mlx_rs::{Array, Dtype};
 
 use super::conv_kernel;
+use super::early_eval;
 use super::fused;
 use super::loop_kernel;
 use super::mix_kernel;
@@ -1858,6 +1859,11 @@ impl Inkling2Model {
             h = self.layers[idx]
                 .forward(&cx, &h, &mut blocks, &mut cache.visits[visit], active)
                 .with_context(|| format!("layer visit {visit} (layer {idx}, pass {pass})"))?;
+            // The GPU starts on what is built while the rest of the pass is built (`early_eval.rs`);
+            // the stage profile evaluates every stage itself.
+            if early_eval::due(visit + 1, ids.len()) && !profile::active() {
+                early_eval::start(visit + 1, &h)?;
+            }
         }
         let x = self
             .final_input

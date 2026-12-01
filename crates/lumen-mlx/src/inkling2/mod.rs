@@ -26,6 +26,8 @@ mod draft;
 #[cfg(all(test, feature = "mlx-native"))]
 mod draft_tests;
 #[cfg(feature = "mlx-native")]
+mod early_eval;
+#[cfg(feature = "mlx-native")]
 mod fused;
 #[cfg(feature = "mlx-native")]
 mod loop_kernel;

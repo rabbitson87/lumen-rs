@@ -1,12 +1,12 @@
-//! The loop controllers' message mix as three Metal kernels around the two MLX matmuls.
+//! The loop controllers' message mix as Metal kernels.
 //!
 //! [`ops::mix_messages`](super::ops::mix_messages) mixes a loop pass's message into the inputs of a
 //! layer: `(1 - tanh(forget)) * x + tanh(gain) * message`, where gain and forget come from a low-rank
 //! projection of the unit-RMS `x` and `message`. Composed that is 16 launches a call for the
 //! attention's three controllers and 11 for the MLP's (the stack of the inputs, the copies a strided
 //! message needs, two norms, the rounding, the matmuls, the sum of the halves, the tail), 48 calls a
-//! decode token. The two matmuls stay MLX's (a GEMM's summation order cannot be copied); everything
-//! between them is a kernel, and the inputs are read where they already are:
+//! decode token, and in a verify pass both matmuls run once a row. Now three launches a call, the
+//! inputs read where they already are:
 //!
 //! 1. `norm`: one threadgroup for each row of `x` and of `message`, scaled to unit RMS (the sum of
 //!    squares in the order `rms_norm` adds them, as [`mix_kernel`](super::mix_kernel) does for the
@@ -14,15 +14,22 @@
 //!    `x` is read from the attention-input mix's output (`[rows, Qx, H]`, one row of it for each
 //!    controlled input, or the one row of a sliding layer's single query for all of them) and the
 //!    message from the bank mix's (`[rows, Qm, H]`): no stack, no copy of a slice.
-//! 2. matmul one, [`ops::project_rows`](super::ops::project_rows).
-//! 3. `sum`: the two halves of the low-rank product added (from zero, as MLX's reduction adds them)
-//!    and rounded through bfloat16.
-//! 4. matmul two.
-//! 5. `tail`: `tanh` of the gain and forget halves of the product, then the mix, one operation to a
-//!    statement so that the compiler does not contract the multiply and the add: the elementwise ops
-//!    MLX runs, one rounding each.
+//! 2. `down` (`LUMEN_INKLING2_LOOP_GEMV`): the first matmul. MLX runs it as `gemv_t` one row at a
+//!    time, a vector times a `[H, r]` matrix, and on the GPU timeline that call took 42 us for 1 to
+//!    3.5 MB: eight to twenty-four simdgroups, each thread adding 72 blocks one after another and
+//!    waiting for memory between blocks. The kernel adds in the same order (each output column is its
+//!    own chain, so the tile is free) with four blocks of loads in flight: 19 us.
+//! 3. `gate` (`LUMEN_INKLING2_LOOP_GATE`): the two halves of the low-rank product added (from zero,
+//!    as MLX's reduction adds them) and rounded through bfloat16, the second matmul in `gemv_t`
+//!    order (the gain column `h` and the forget column `H + h` are two chains of one thread), and
+//!    the tail: `tanh` of the two, then the mix, one operation to a statement so that the compiler
+//!    does not contract the multiply and the add. All the rows of a pass in one launch.
 //!
-//! Every step is MLX's arithmetic in MLX's order, so the flag is an `Optimization` and the tests
+//! What either kernel does not serve (a rank that is not a multiple of four, a width the lanes do
+//! not read as `float4`, a pass of more rows than a decode) runs the earlier launches: the `sum` and
+//! `tail` kernels around [`ops::project_rows`](super::ops::project_rows), MLX's matmul.
+//!
+//! Every step is MLX's arithmetic in MLX's order, so the flags are `Optimization`s and the tests
 //! compare bits.
 
 use std::cell::OnceCell;
@@ -30,17 +37,44 @@ use std::cell::OnceCell;
 use anyhow::{Context, Result, anyhow};
 use mlx_rs::{Array, Dtype};
 
-use super::ops::project_rows;
+use super::ops::{BY_ROW_MAX, project_rows};
 use crate::metal_kernel::{MetalKernel, MetalKernelConfig};
 
 lumen_flags::flag! {
     /// Run the loop controllers' message mix (the unit-RMS norms, the bfloat16 roundings, the sum of
-    /// the low-rank halves and the tanh tail around the two matmuls) as three Metal kernels in place
-    /// of the compiled composed ops: 16 launches (11 for the MLP's controller) become 5, and the
-    /// stack and the copies of the inputs are gone. Bit for bit what the composed ops give (every
-    /// sum is added in MLX's order and the tests compare bits). Decode-sized passes only.
+    /// the low-rank halves, the matmuls and the tanh tail) as Metal kernels in place of the compiled
+    /// composed ops: 16 launches (11 for the MLP's controller) become 5 around MLX's two matmuls, and
+    /// 3 with `LUMEN_INKLING2_LOOP_GEMV` and `LUMEN_INKLING2_LOOP_GATE` (the default); the stack and
+    /// the copies of the inputs are gone. Bit for bit what the composed ops give (every sum is added
+    /// in MLX's order and the tests compare bits). Decode-sized passes only.
     pub(crate) kernel {
         env: "LUMEN_INKLING2_LOOP_KERNEL",
+        default: true,
+        kind: Optimization,
+    }
+}
+
+lumen_flags::flag! {
+    /// Run the loop controllers' first low-rank matmul (the unit-RMS rows against `down`, one
+    /// `[1, H] x [H, r]` product a row and controller input) as a Metal kernel that adds in the order
+    /// of MLX's `gemv_t` but keeps many loads in flight: MLX's kernel waits for one round trip to
+    /// memory for each of its 72 steps, 42 us for 1 MB. Bit for bit what the matmul gives (tests
+    /// compare bits). Decode-sized passes only.
+    pub(crate) gemv {
+        env: "LUMEN_INKLING2_LOOP_GEMV",
+        default: true,
+        kind: Optimization,
+    }
+}
+
+lumen_flags::flag! {
+    /// Run the loop controllers' sum of the low-rank halves, second matmul (the gain and forget
+    /// gates, one `[1, r] x [r, 2H]` product a row and controller input) and tanh tail as one Metal
+    /// kernel in place of three launches (a decode pass of several rows ran the matmul once a row).
+    /// Bit for bit what they give: the matmul is added in the order of MLX's `gemv_t`. Decode-sized
+    /// passes only.
+    pub(crate) gate {
+        env: "LUMEN_INKLING2_LOOP_GATE",
         default: true,
         kind: Optimization,
     }
@@ -54,6 +88,28 @@ pub(super) fn enabled() -> bool {
 #[cfg(test)]
 thread_local! {
     static LAUNCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static DOWN_LAUNCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static GATE_LAUNCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many gate products have run as the gate kernel on this thread (a test's check that they ran).
+#[cfg(test)]
+pub(super) fn gate_launches() -> usize {
+    GATE_LAUNCHES.with(std::cell::Cell::get)
+}
+
+/// How many first matmuls have run as the down kernel on this thread (a test's check that they ran).
+#[cfg(test)]
+pub(super) fn down_launches() -> usize {
+    DOWN_LAUNCHES.with(std::cell::Cell::get)
 }
 
 /// How many mixes have run as kernels on this thread (a test's check that they ran).
@@ -182,8 +238,232 @@ const TAIL_SOURCE: &str = r#"
     out[i] = kept + pulled;
 "#;
 
+/// One `acc += coefficient * weights` step on four columns: one operation to a statement, as the
+/// MLX kernel's `result[tn] += vc * inter[tn]`. The header of the down and gate kernels.
+const STEP_HEADER: &str = r#"
+inline void down_step(thread float4& acc, float vc, float4 w) {
+    acc.x += vc * w.x;
+    acc.y += vc * w.y;
+    acc.z += vc * w.z;
+    acc.w += vc * w.w;
+}
+"#;
+
+/// The gate kernel's coefficient of the second matmul (after [`STEP_HEADER`] in its header): the two
+/// halves of the first product added from zero, as MLX's reduction over the halves adds them (one
+/// statement each), and rounded through bfloat16 when `round` is set.
+const COEFFICIENT_HEADER: &str = r#"
+inline float through_bf16(float v) {
+    return float(static_cast<bfloat16_t>(v));
+}
+inline float coefficient(float a, float b, bool round) {
+    float acc = 0.0f;
+    acc += a;
+    acc += b;
+    return round ? through_bf16(acc) : acc;
+}
+inline float4 coefficients(const device float* a, const device float* b, bool round) {
+    const float4 x = *(const device float4*)a;
+    const float4 y = *(const device float4*)b;
+    return float4(
+        coefficient(x.x, y.x, round),
+        coefficient(x.y, y.y, round),
+        coefficient(x.z, y.z, round),
+        coefficient(x.w, y.w, round));
+}
+"#;
+
+/// `z` is `[B, ROWS, K]` and `down` `[B, K, R]` float32; the output is `[B, ROWS, R]`: for every
+/// (matrix `b`, row) the product `z[b, row, :] @ down[b]` as MLX's `gemv_t` (8 x 4 lanes, 4 x 4 values
+/// a thread) adds it: lane `m` of the eight sums rows `4m + 32i + t` one after the other (`i` the block,
+/// `t` 0 to 3, starting from zero), the eight sums are added as `simd_shuffle_down` by 16, 8 and 4
+/// lanes adds them (`((s0 + s4) + (s2 + s6)) + ((s1 + s5) + (s3 + s7))`), and the rows past the last
+/// whole block of 32 are added after the blocks. Each output column is its own chain, so the tile a
+/// simdgroup takes (16 columns) is free to differ from MLX's; what differs is the loads: MLX reads
+/// four rows, adds them, and only then reads the next four, so a thread waits `K / 32` times for
+/// memory. Here a thread reads `U` blocks (`4U` float4 of weights) before it adds any of them.
+/// One simdgroup a tile of 16 columns, `R % 4 == 0`, `K % 4 == 0`.
+const DOWN_SOURCE: &str = r#"
+    constexpr int TILES = (R + 15) / 16;
+    constexpr int BLOCKS = K / 32;
+    constexpr int BATCHED = (BLOCKS / U) * U;
+    const int group = threadgroup_position_in_grid.x;
+    const int tile = group % TILES;
+    const int vec = group / TILES;
+    const int lane = thread_index_in_simdgroup;
+    const int thr_m = lane / 4;
+    const int col = tile * 16 + (lane % 4) * 4;
+
+    const device float* v = z + (size_t)vec * K;
+    const device float* mat = down + (size_t)(vec / ROWS) * K * R;
+    float4 acc = float4(0.0f);
+
+    if (col < R) {
+        for (int i = 0; i < BATCHED; i += U) {
+            float4 w[U][4];
+            float4 c[U];
+            for (int u = 0; u < U; u++) {
+                const int row0 = thr_m * 4 + (i + u) * 32;
+                c[u] = *(const device float4*)(v + row0);
+                for (int t = 0; t < 4; t++) {
+                    w[u][t] = *(const device float4*)(mat + (size_t)(row0 + t) * R + col);
+                }
+            }
+            for (int u = 0; u < U; u++) {
+                for (int t = 0; t < 4; t++) {
+                    down_step(acc, c[u][t], w[u][t]);
+                }
+            }
+        }
+        for (int i = BATCHED; i < BLOCKS; i++) {
+            const int row0 = thr_m * 4 + i * 32;
+            const float4 c = *(const device float4*)(v + row0);
+            float4 w[4];
+            for (int t = 0; t < 4; t++) {
+                w[t] = *(const device float4*)(mat + (size_t)(row0 + t) * R + col);
+            }
+            for (int t = 0; t < 4; t++) {
+                down_step(acc, c[t], w[t]);
+            }
+        }
+        const int row0 = thr_m * 4 + BLOCKS * 32;
+        for (int t = 0; t < 4; t++) {
+            if (row0 + t < K) {
+                down_step(acc, v[row0 + t], *(const device float4*)(mat + (size_t)(row0 + t) * R + col));
+            }
+        }
+    }
+
+    acc.x += simd_shuffle_down(acc.x, 16);
+    acc.y += simd_shuffle_down(acc.y, 16);
+    acc.z += simd_shuffle_down(acc.z, 16);
+    acc.w += simd_shuffle_down(acc.w, 16);
+    acc.x += simd_shuffle_down(acc.x, 8);
+    acc.y += simd_shuffle_down(acc.y, 8);
+    acc.z += simd_shuffle_down(acc.z, 8);
+    acc.w += simd_shuffle_down(acc.w, 8);
+    acc.x += simd_shuffle_down(acc.x, 4);
+    acc.y += simd_shuffle_down(acc.y, 4);
+    acc.z += simd_shuffle_down(acc.z, 4);
+    acc.w += simd_shuffle_down(acc.w, 4);
+
+    if (thr_m == 0 && col < R) {
+        *(device float4*)(out + (size_t)vec * R + col) = acc;
+    }
+"#;
+
+/// `low` is `[2N, ROWS, R]` float32 (the first matmul's product); `gf` is `[N, R, 2H]`, `mixed` and `m`
+/// as for the norm. The output is `[N * ROWS, H]`, what the sum kernel, the second matmul and the
+/// tail kernel give one after the other: the two halves of `low` added from zero and rounded with
+/// `ROUND_BF16` (the coefficients), the product of that row with `gf` in the order of MLX's `gemv_t`
+/// (see [`DOWN_SOURCE`]; the gain column `h` and the forget column `H + h` are two chains of one
+/// thread), then `(1 - tanh(forget)) * x + tanh(gain) * message` one operation to a statement. One
+/// simdgroup a tile of 16 columns of `h` for each (controlled input, row); the four lanes that hold a
+/// column's reduced sums finish the tail.
+const GATE_SOURCE: &str = r#"
+    constexpr int TILES = (H + 15) / 16;
+    constexpr int BLOCKS = R / 32;
+    constexpr int BATCHED = (BLOCKS / U) * U;
+    const int group = threadgroup_position_in_grid.x;
+    const int tile = group % TILES;
+    const int nr = group / TILES;
+    const int row = nr % ROWS;
+    const int n = nr / ROWS;
+    const int lane = thread_index_in_simdgroup;
+    const int thr_m = lane / 4;
+    const int col = tile * 16 + (lane % 4) * 4;
+
+    const device float* half0 = low + ((size_t)(n * 2) * ROWS + row) * R;
+    const device float* half1 = low + ((size_t)(n * 2 + 1) * ROWS + row) * R;
+    const device float* mat = gf + (size_t)n * R * 2 * H;
+    float4 gain_acc = float4(0.0f);
+    float4 forget_acc = float4(0.0f);
+
+    if (col < H) {
+        for (int i = 0; i < BATCHED; i += U) {
+            float4 wg[U][4];
+            float4 wf[U][4];
+            float4 c[U];
+            for (int u = 0; u < U; u++) {
+                const int row0 = thr_m * 4 + (i + u) * 32;
+                c[u] = coefficients(half0 + row0, half1 + row0, ROUND_BF16 != 0);
+                for (int t = 0; t < 4; t++) {
+                    const device float* at = mat + (size_t)(row0 + t) * 2 * H + col;
+                    wg[u][t] = *(const device float4*)at;
+                    wf[u][t] = *(const device float4*)(at + H);
+                }
+            }
+            for (int u = 0; u < U; u++) {
+                for (int t = 0; t < 4; t++) {
+                    down_step(gain_acc, c[u][t], wg[u][t]);
+                    down_step(forget_acc, c[u][t], wf[u][t]);
+                }
+            }
+        }
+        for (int i = BATCHED; i < BLOCKS; i++) {
+            const int row0 = thr_m * 4 + i * 32;
+            const float4 c = coefficients(half0 + row0, half1 + row0, ROUND_BF16 != 0);
+            for (int t = 0; t < 4; t++) {
+                const device float* at = mat + (size_t)(row0 + t) * 2 * H + col;
+                down_step(gain_acc, c[t], *(const device float4*)at);
+                down_step(forget_acc, c[t], *(const device float4*)(at + H));
+            }
+        }
+        const int row0 = thr_m * 4 + BLOCKS * 32;
+        for (int t = 0; t < 4; t++) {
+            if (row0 + t < R) {
+                const float v = coefficient(half0[row0 + t], half1[row0 + t], ROUND_BF16 != 0);
+                const device float* at = mat + (size_t)(row0 + t) * 2 * H + col;
+                down_step(gain_acc, v, *(const device float4*)at);
+                down_step(forget_acc, v, *(const device float4*)(at + H));
+            }
+        }
+    }
+
+    gain_acc.x += simd_shuffle_down(gain_acc.x, 16);
+    gain_acc.y += simd_shuffle_down(gain_acc.y, 16);
+    gain_acc.z += simd_shuffle_down(gain_acc.z, 16);
+    gain_acc.w += simd_shuffle_down(gain_acc.w, 16);
+    forget_acc.x += simd_shuffle_down(forget_acc.x, 16);
+    forget_acc.y += simd_shuffle_down(forget_acc.y, 16);
+    forget_acc.z += simd_shuffle_down(forget_acc.z, 16);
+    forget_acc.w += simd_shuffle_down(forget_acc.w, 16);
+    gain_acc.x += simd_shuffle_down(gain_acc.x, 8);
+    gain_acc.y += simd_shuffle_down(gain_acc.y, 8);
+    gain_acc.z += simd_shuffle_down(gain_acc.z, 8);
+    gain_acc.w += simd_shuffle_down(gain_acc.w, 8);
+    forget_acc.x += simd_shuffle_down(forget_acc.x, 8);
+    forget_acc.y += simd_shuffle_down(forget_acc.y, 8);
+    forget_acc.z += simd_shuffle_down(forget_acc.z, 8);
+    forget_acc.w += simd_shuffle_down(forget_acc.w, 8);
+    gain_acc.x += simd_shuffle_down(gain_acc.x, 4);
+    gain_acc.y += simd_shuffle_down(gain_acc.y, 4);
+    gain_acc.z += simd_shuffle_down(gain_acc.z, 4);
+    gain_acc.w += simd_shuffle_down(gain_acc.w, 4);
+    forget_acc.x += simd_shuffle_down(forget_acc.x, 4);
+    forget_acc.y += simd_shuffle_down(forget_acc.y, 4);
+    forget_acc.z += simd_shuffle_down(forget_acc.z, 4);
+    forget_acc.w += simd_shuffle_down(forget_acc.w, 4);
+
+    if (thr_m == 0 && col < H) {
+        for (int j = 0; j < 4; j++) {
+            const int h = col + j;
+            const float x = mixed[((size_t)row * QX + (QX == 1 ? 0 : n)) * H + h];
+            const float message = m[((size_t)row * QM + FIRST + n) * H + h];
+            const float gain = metal::precise::tanh(gain_acc[j]);
+            const float forget = metal::precise::tanh(forget_acc[j]);
+            const float keep = 1.0f - forget;
+            const float kept = keep * x;
+            const float pulled = gain * message;
+            out[(size_t)nr * H + h] = kept + pulled;
+        }
+    }
+"#;
+
 struct Kernels {
     norm: MetalKernel,
+    down: MetalKernel,
+    gate: MetalKernel,
     sum: MetalKernel,
     tail: MetalKernel,
 }
@@ -207,6 +487,24 @@ fn with_kernels<R>(f: impl FnOnce(&Kernels) -> Result<R>) -> Result<R> {
                 /* ensure_row_contiguous */ true,
                 /* atomic_outputs */ false,
             )?;
+            let down = MetalKernel::new_with_header(
+                "inkling2_loop_mix_down",
+                &["z", "down"],
+                &["out"],
+                STEP_HEADER,
+                DOWN_SOURCE,
+                true,
+                false,
+            )?;
+            let gate = MetalKernel::new_with_header(
+                "inkling2_loop_mix_gate",
+                &["low", "gf", "mixed", "m"],
+                &["out"],
+                &format!("{STEP_HEADER}{COEFFICIENT_HEADER}"),
+                GATE_SOURCE,
+                true,
+                false,
+            )?;
             let sum = MetalKernel::new_with_header(
                 "inkling2_loop_mix_sum",
                 &["low"],
@@ -224,12 +522,79 @@ fn with_kernels<R>(f: impl FnOnce(&Kernels) -> Result<R>) -> Result<R> {
                 true,
                 false,
             )?;
-            let _ = cell.set(Kernels { norm, sum, tail });
+            let _ = cell.set(Kernels {
+                norm,
+                down,
+                gate,
+                sum,
+                tail,
+            });
         }
         f(cell
             .get()
             .ok_or_else(|| anyhow!("the loop message mix kernels are missing"))?)
     })
+}
+
+/// Blocks of 32 rows a thread loads before it adds any (see [`DOWN_SOURCE`]). Measured on the GPU
+/// timeline (mean time of the real call, 2304 x 64, three or one matrices): 1 block 39.5 us (the
+/// matmul's 42), 2 25, 3 21, 4 19, and from 5 on 46 to 48: the loads and the coefficients outgrow the
+/// registers (20 floats a block) and spill.
+const DOWN_BATCH: i32 = 4;
+
+/// Blocks of 32 rows a thread of the gate kernel loads before it adds any: the second matmul's
+/// whole product at the model's rank of 64 (two blocks).
+const GATE_BATCH: i32 = 2;
+
+/// Whether the gate kernel adds the second matmul in the order MLX's does for these sizes: one
+/// `gemv_t` a row up to a decode pass's rows, whose input is the rank (under 8192, so the lanes are
+/// 8 x 4), four columns a thread, `[R, 2H]` read as `float4`.
+fn gate_serves(hidden: i32, rank: i32, rows: i32) -> bool {
+    rank >= 4 && rank % 4 == 0 && rank < 512 && hidden % 4 == 0 && rows <= BY_ROW_MAX as i32
+}
+
+/// Whether [`down_gemv`] adds in the order MLX's matmul does for these sizes: `project_rows` runs
+/// `gemv_t` (a product of one row) up to a decode pass's rows, whose lanes are 8 x 4 (4 x 8 only for
+/// a product of 8192 or more inputs and 2048 or more outputs), and a rank under 4 gets a one-column
+/// variant.
+fn down_serves(hidden: i32, rank: i32, rows: i32) -> bool {
+    rank >= 4
+        && rank % 4 == 0
+        && rank < 512
+        && hidden % 4 == 0
+        && hidden < 8192
+        && rows <= BY_ROW_MAX as i32
+}
+
+/// `z` `[B, rows, H]` times `down` `[B, H, r]` (float32): the matmul [`project_rows`] runs, in MLX's
+/// order, with `DOWN_BATCH` blocks of loads in flight.
+fn down_gemv(
+    z: &Array,
+    down: &Array,
+    hidden: i32,
+    rank: i32,
+    rows: i32,
+    batch: i32,
+) -> Result<Array> {
+    #[cfg(test)]
+    DOWN_LAUNCHES.with(|c| c.set(c.get() + 1));
+
+    let batches = z.shape()[0];
+    let tiles = (rank + 15) / 16;
+    let groups = batches * rows * tiles;
+    let mut out = with_kernels(|k| {
+        let config = MetalKernelConfig::new();
+        for (name, value) in [("K", hidden), ("R", rank), ("ROWS", rows), ("U", batch)] {
+            config.add_template_arg_int(name, value)?;
+        }
+        config.set_grid(groups * SIMD, 1, 1)?;
+        config.set_thread_group(SIMD, 1, 1)?;
+        config.add_output_arg(&[batches, rows, rank], Dtype::Float32)?;
+        k.down
+            .apply(&[z, down], &config, 1)
+            .context("the loop message down kernel failed")
+    })?;
+    Ok(out.swap_remove(0))
 }
 
 /// The shape facts a mix is checked by: `(rows, QX, QM, hidden, rank)`.
@@ -363,7 +728,44 @@ pub(super) fn mix_messages(
     // 2. the first matmul, over the halves (one batched product: a single `[rows, 2H] x [2H, r]`
     // would get a row-count dependent kernel, so prefill chunking would change the result).
     let down = mlx_rs::ops::reshape(down, &[2 * n, hidden, rank])?;
-    let low = project_rows(&z, &down)?;
+    let low = if gemv::get() && down_serves(hidden, rank, rows) {
+        down_gemv(&z, &down, hidden, rank, rows, DOWN_BATCH)?
+    } else {
+        project_rows(&z, &down)?
+    };
+
+    // 3-5, as one launch: the halves added and rounded, the second matmul, the tanh tail.
+    if gate::get() && gate_serves(hidden, rank, rows) {
+        #[cfg(test)]
+        GATE_LAUNCHES.with(|c| c.set(c.get() + 1));
+
+        let tiles = (hidden + 15) / 16;
+        let mut out = with_kernels(|k| {
+            let config = MetalKernelConfig::new();
+            for (name, value) in [
+                ("H", hidden),
+                ("R", rank),
+                ("QX", qx),
+                ("QM", qm),
+                ("FIRST", first),
+                ("ROWS", rows),
+                ("ROUND_BF16", round),
+                ("U", GATE_BATCH),
+            ] {
+                config.add_template_arg_int(name, value)?;
+            }
+            config.set_grid(n * rows * tiles * SIMD, 1, 1)?;
+            config.set_thread_group(SIMD, 1, 1)?;
+            config.add_output_arg(&[n * rows, hidden], Dtype::Float32)?;
+            k.gate
+                .apply(&[&low, gain_forget, &mixed_rows, &m_rows], &config, 1)
+                .context("the loop message gate kernel failed")
+        })?;
+        return Ok(mlx_rs::ops::reshape(
+            out.swap_remove(0),
+            &[n, b, length, hidden],
+        )?);
+    }
 
     // 3. the halves added and rounded.
     let total = n * rows * rank;
@@ -570,6 +972,130 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The first matmul's kernel adds in the order of MLX's matmul, to the bit: the real width and
+    /// rank, ranks of one tile and of several, a width whose last block is partial (100) and one
+    /// that is a single block (32), the two controller counts' batches (6 and 2 matrices) and
+    /// the rows of a verify block (a product a row).
+    #[test]
+    fn the_down_kernel_is_the_matmul_to_the_bit() {
+        for (at, (hidden, rank)) in [
+            (2304, 64),
+            (2304, 192),
+            (64, 8),
+            (100, 4),
+            (96, 12),
+            (32, 16),
+            (4096, 8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (batches, rows) in [(6, 1), (2, 1), (6, 5), (2, 16), (1, 3)] {
+                if hidden == 4096 && rows > 5 {
+                    continue;
+                }
+                assert!(down_serves(hidden, rank, rows), "H {hidden} r {rank}");
+                let seed = 5 + at as u64 * 17 + rows as u64;
+                let z = spread(seed, &[batches, rows, hidden], 3.0);
+                let down = spread(seed + 1, &[batches, hidden, rank], 0.08);
+                let want = bits(&project_rows(&z, &down).unwrap());
+                for batch in [1, 3, DOWN_BATCH, 5, 12] {
+                    let got = bits(&down_gemv(&z, &down, hidden, rank, rows, batch).unwrap());
+                    assert_eq!(
+                        want, got,
+                        "H {hidden} r {rank} B {batches} rows {rows} U {batch}: the kernel \
+                         changed a bit"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What `down_serves` leaves to MLX's matmul: a rank that is not a whole number of float4
+    /// columns, one under four or over the one-tile-per-block range, a pass wider than a decode.
+    #[test]
+    fn the_down_kernel_leaves_the_other_shapes_to_the_matmul() {
+        assert!(down_serves(2304, 64, 1));
+        assert!(!down_serves(2304, 6, 1));
+        assert!(!down_serves(2304, 2, 1));
+        assert!(!down_serves(2304, 512, 1));
+        assert!(!down_serves(2304, 64, 17));
+        assert!(!down_serves(8192, 64, 1));
+        assert!(!down_serves(2302, 64, 1));
+    }
+
+    /// The gate kernel (the sum of the halves, the second matmul and the tail in one launch) is the
+    /// three launches it replaces, to the bit: the real width and rank, ranks of a partial block (8,
+    /// 12, 16: the rows past the last whole block of 32), one of three blocks (96: the batch of two
+    /// leaves one) and one of three with a partial one (100 is no multiple of 32 but of 4), widths that
+    /// do not fill a tile of 16 columns (100) or the norm's launch (96), one row and blocks of
+    /// rows, the attention's three controllers and the MLP's one, the bfloat16 rounding on and off.
+    #[test]
+    fn the_gate_kernel_is_the_three_launches_to_the_bit() {
+        let shapes = [(3, 3, 4, 0), (3, 1, 4, 0), (1, 1, 4, 3), (2, 2, 5, 1)];
+        for (at, geometry) in [
+            (2304, 64),
+            (64, 8),
+            (100, 4),
+            (96, 12),
+            (100, 96),
+            (32, 16),
+            (4096, 8),
+            (2304, 192),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for rows in [1, 2, 5, 16] {
+                if geometry.0 == 4096 && rows > 2 {
+                    continue;
+                }
+                for shape in shapes {
+                    let c = case(41 + at as u64 * 29 + rows as u64, geometry, rows, shape);
+                    for round in [true, false] {
+                        let separate = bits(&gate::with(false, || kernel_mix(&c, round)));
+                        let before = gate_launches();
+                        let fused = bits(&gate::with(true, || kernel_mix(&c, round)));
+                        assert_eq!(
+                            gate_launches(),
+                            before + 1,
+                            "H/r {geometry:?} rows {rows} {shape:?}: the gate kernel did not run"
+                        );
+                        assert_eq!(
+                            separate, fused,
+                            "H/r {geometry:?} rows {rows} {shape:?} round {round}: the gate kernel \
+                             changed a bit"
+                        );
+                    }
+                }
+            }
+        }
+        // With the flag off it never runs.
+        let c = case(3, (64, 8), 1, (3, 3, 4, 0));
+        let before = gate_launches();
+        gate::with(false, || kernel_mix(&c, true));
+        assert_eq!(gate_launches(), before, "the gate kernel ran while off");
+    }
+
+    /// What `gate_serves` leaves to the three launches: a rank that is not whole columns, one under
+    /// four or of 512 and more, a width that is no multiple of four, a pass wider than a decode.
+    #[test]
+    fn the_gate_kernel_leaves_the_other_shapes_to_the_three_launches() {
+        assert!(gate_serves(2304, 64, 1));
+        assert!(gate_serves(2304, 64, 16));
+        assert!(!gate_serves(2304, 6, 1));
+        assert!(!gate_serves(2304, 2, 1));
+        assert!(!gate_serves(2304, 512, 1));
+        assert!(!gate_serves(2302, 64, 1));
+        assert!(!gate_serves(2304, 64, 17));
+        // A shape it leaves is still the right answer through the three launches.
+        let c = case(5, (96, 6), 2, (3, 3, 4, 0));
+        let before = gate_launches();
+        let got = bits(&gate::with(true, || kernel_mix(&c, true)));
+        assert_eq!(gate_launches(), before, "the gate kernel took a rank of 6");
+        assert_eq!(got, bits(&composed(&c, true, false)));
     }
 
     /// Thirty chained mixes, each fed the last one's outputs (as the layers of a pass feed one

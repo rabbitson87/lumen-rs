@@ -2804,9 +2804,13 @@ static DEFECTS: &[Defect] = &[
             find: "a.try_index((.., r..r + 1, ..))?",
             replace: "a.try_index((.., 0..1, ..))? /* defect: always row 0 */",
         }],
-        guards: &[mlx(
-            "inkling2::tests::chunked_prefill_matches_a_single_prefill",
-        )],
+        // The served path no longer calls `project_rows` (the down and gate kernels replace its two
+        // matmuls), so a chunked prefill never reaches the defect: `project_rows` is what the
+        // kernels are compared with, and the kernels agree with it only while it is right.
+        guards: &[
+            mlx("inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit"),
+            mlx("inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit"),
+        ],
         ..PLAIN
     },
     Defect {
@@ -3559,8 +3563,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "the loop message tail kernel kept the input by the forget gate itself and not by one minus it",
         revert: &[Mutation {
             path: MLX,
-            find: "const float keep = 1.0f - forget;",
-            replace: "const float keep = forget; // defect: not one minus the forget gate",
+            find: "\n    const float keep = 1.0f - forget;",
+            replace: "\n    const float keep = forget; // defect: not one minus the forget gate",
         }],
         guards: &[mlx(
             "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
@@ -3572,8 +3576,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "the loop message tail kernel added the gain times message n instead of message first + n, so the MLP's input was pulled toward the query's message",
         revert: &[Mutation {
             path: MLX,
-            find: "m[((size_t)row * QM + FIRST + n) * H + h]",
-            replace: "m[((size_t)row * QM + n) * H + h]",
+            find: "\n    const float message = m[((size_t)row * QM + FIRST + n) * H + h];",
+            replace: "\n    const float message = m[((size_t)row * QM + n) * H + h];",
         }],
         guards: &[mlx(
             "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
@@ -3642,6 +3646,383 @@ static DEFECTS: &[Defect] = &[
         }],
         guards: &[mlx(
             "inkling2::tests::the_loop_kernel_gives_the_logits_the_compiled_region_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-adds-the-lanes-in-another-order",
+        symptom: "the loop message down kernel joined the eight lanes' partial sums in another order than MLX's gemv_t does (the first shuffle by 4 lanes and not 16), so the first matmul's product differed in the last bits",
+        revert: &[Mutation {
+            path: MLX,
+            find: "acc.x += simd_shuffle_down(acc.x, 16);",
+            replace: "acc.x += simd_shuffle_down(acc.x, 4); // defect: the lanes joined in another order",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-skips-the-leftover-rows",
+        symptom: "the loop message down kernel never added the rows past the last whole block of 32, so a width that is not a multiple of 32 lost its last rows from the product",
+        revert: &[Mutation {
+            path: MLX,
+            find: "if (row0 + t < K) {",
+            replace: "if (false) { // defect: the leftover rows are never added",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-reads-the-wrong-matrix",
+        symptom: "the loop message down kernel multiplied every controlled input's row by the first controller's matrix, so the key's and value's gates came from the query's low-rank projection",
+        revert: &[Mutation {
+            path: MLX,
+            find: "const device float* mat = down + (size_t)(vec / ROWS) * K * R;",
+            replace: "const device float* mat = down; // defect: matrix 0 for every input",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-forgets-the-blocks-after-the-batches",
+        symptom: "the loop message down kernel added whole batches of blocks and stopped, so a width whose block count is not a multiple of the batch lost its last blocks",
+        revert: &[Mutation {
+            path: MLX,
+            find: "const float4 c = *(const device float4*)(v + row0);",
+            replace: "const float4 c = float4(0.0f); // defect: the blocks after the batches are not read",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-unfuses-the-multiply-add",
+        symptom: "the loop message down kernel rounded the product before adding it, where MLX's gemv_t adds it with one rounding, so the first matmul's product differed in the last bits",
+        revert: &[Mutation {
+            path: MLX,
+            find: "acc.x += vc * w.x;",
+            replace: "{ const float p = vc * w.x; acc.x += p; } // defect: the product rounded first",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-runs-while-off",
+        symptom: "the loop controllers' first matmul ran as the down kernel with its flag off, so the flag could not be used to compare against MLX's matmul",
+        revert: &[Mutation {
+            path: MLX,
+            find: "if gemv::get() && down_serves(hidden, rank, rows) {",
+            replace: "if down_serves(hidden, rank, rows) { // defect: the flag is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_down_kernel_gives_the_logits_the_matmul_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-is-never-chosen",
+        symptom: "the loop controllers' first matmul ran as MLX's matmul although the down kernel was on, so the flag saved nothing",
+        revert: &[Mutation {
+            path: MLX,
+            find: "    rank >= 4\n        && rank % 4 == 0",
+            replace: "    false /* defect: never served */\n        && rank >= 4\n        && rank % 4 == 0",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_down_kernel_gives_the_logits_the_matmul_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-takes-a-wider-pass-than-a-decode",
+        symptom: "the down kernel took a pass of more rows than MLX runs one product a row for, where the matmul is a GEMM that adds in another order",
+        revert: &[Mutation {
+            path: MLX,
+            find: "        && hidden < 8192\n        && rows <= BY_ROW_MAX as i32",
+            replace: "        && hidden < 8192\n        && rows <= 1000 /* defect: not limited to decode-sized passes */",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_leaves_the_other_shapes_to_the_matmul",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-takes-a-rank-that-is-not-whole-columns",
+        symptom: "the down kernel took a rank that is not a multiple of four, which MLX's gemv_t shifts its last tile inwards for and the kernel reads past the matrix",
+        revert: &[Mutation {
+            path: MLX,
+            find: "        && rank % 4 == 0\n        && rank < 512",
+            replace: "        && rank < 512 /* defect: any rank */",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_leaves_the_other_shapes_to_the_matmul",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-takes-the-wide-input-gemv",
+        symptom: "the down kernel took an input of 8192 or more values, where MLX's gemv_t uses another lane layout (4 x 8) and adds in another order",
+        revert: &[Mutation {
+            path: MLX,
+            find: "        && hidden < 8192\n",
+            replace: "        && true /* defect: any width */\n",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_leaves_the_other_shapes_to_the_matmul",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-adds-the-lanes-in-another-order",
+        symptom: "the loop message gate kernel joined the eight lanes' partial sums of the gain column in another order than MLX's gemv_t does (the first shuffle by 4 lanes and not 16), so the gain differed in the last bits",
+        revert: &[Mutation {
+            path: MLX,
+            find: "gain_acc.x += simd_shuffle_down(gain_acc.x, 16);",
+            replace: "gain_acc.x += simd_shuffle_down(gain_acc.x, 4); // defect: the lanes joined in another order",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-reads-the-forget-column-as-the-gain",
+        symptom: "the loop message gate kernel multiplied the forget column's weights with the gain column's, so the forget gate was the gain gate",
+        revert: &[Mutation {
+            path: MLX,
+            find: "wf[u][t] = *(const device float4*)(at + H);",
+            replace: "wf[u][t] = *(const device float4*)(at); // defect: the gain weights twice",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-skips-the-coefficient-rounding",
+        symptom: "the loop message gate kernel did not round the sum of the low-rank halves through bfloat16, so the second matmul saw float32 values where the reference sees bfloat16 ones",
+        revert: &[Mutation {
+            path: MLX,
+            find: "return round ? through_bf16(acc) : acc;",
+            replace: "return acc; // defect: never rounded",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-adds-only-the-first-half",
+        symptom: "the loop message gate kernel summed the first half of the low-rank product with itself, so the message's half never reached the gates",
+        revert: &[Mutation {
+            path: MLX,
+            find: "    acc += b;\n    return round",
+            replace: "    acc += a; // defect: the first half twice\n    return round",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-skips-the-leftover-rows",
+        symptom: "the loop message gate kernel never added the rows of the rank past its last whole block of 32, so a rank that is not a multiple of 32 lost its last rows from the gates",
+        revert: &[Mutation {
+            path: MLX,
+            find: "if (row0 + t < R) {",
+            replace: "if (false) { // defect: the leftover rows are never added",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-forgets-the-blocks-after-the-batches",
+        symptom: "the loop message gate kernel added whole batches of blocks and stopped, so a rank whose block count is not a multiple of the batch lost its last blocks",
+        revert: &[Mutation {
+            path: MLX,
+            find: "const float4 c = coefficients(half0 + row0, half1 + row0, ROUND_BF16 != 0);",
+            replace: "const float4 c = float4(0.0f); // defect: the blocks after the batches are not read",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-uses-a-fast-tanh",
+        symptom: "the loop message gate kernel used the fast tanh, which is not the precise tanh MLX's elementwise op computes, so the gain differed in the last bits",
+        revert: &[Mutation {
+            path: MLX,
+            find: "metal::precise::tanh(gain_acc[j])",
+            replace: "metal::fast::tanh(gain_acc[j])",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-contracts-the-tail",
+        symptom: "the loop message gate kernel added the pulled term with a fused multiply-add, one rounding where MLX's two elementwise ops round twice, so the mixed input differed in the last bits",
+        revert: &[Mutation {
+            path: MLX,
+            find: "out[(size_t)nr * H + h] = kept + pulled;",
+            replace: "out[(size_t)nr * H + h] = fma(gain, message, kept); // defect: contracted",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-runs-while-off",
+        symptom: "the loop message mix ran its gates as the gate kernel with its flag off, so the flag could not be used to compare against the three launches",
+        revert: &[Mutation {
+            path: MLX,
+            find: "if gate::get() && gate_serves(hidden, rank, rows) {",
+            replace: "if gate_serves(hidden, rank, rows) { // defect: the flag is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_gate_kernel_gives_the_logits_the_three_launches_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-is-never-chosen",
+        symptom: "the loop message mix ran the three launches although the gate kernel was on, so the flag saved nothing",
+        revert: &[Mutation {
+            path: MLX,
+            find: "hidden % 4 == 0 && rows <= BY_ROW_MAX as i32",
+            replace: "false && hidden % 4 == 0 && rows <= BY_ROW_MAX as i32 // defect: never served",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_gate_kernel_gives_the_logits_the_three_launches_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-takes-a-wider-pass-than-a-decode",
+        symptom: "the gate kernel took a pass of more rows than MLX runs one product a row for, where the matmul is a GEMM that adds in another order",
+        revert: &[Mutation {
+            path: MLX,
+            find: "hidden % 4 == 0 && rows <= BY_ROW_MAX as i32",
+            replace: "hidden % 4 == 0 && rows <= 1000 // defect: not limited to decode-sized passes",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_leaves_the_other_shapes_to_the_three_launches",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-takes-a-rank-that-is-not-whole-columns",
+        symptom: "the gate kernel took a rank that is not a multiple of four, whose rows it reads as float4 and misaligned",
+        revert: &[Mutation {
+            path: MLX,
+            find: "rank >= 4 && rank % 4 == 0 && rank < 512 && hidden % 4 == 0 && rows <= BY_ROW_MAX as i32",
+            replace: "rank >= 4 && rank < 512 && hidden % 4 == 0 && rows <= BY_ROW_MAX as i32 // defect: any rank",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_leaves_the_other_shapes_to_the_three_launches",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-early-eval-runs-while-off",
+        symptom: "a decode pass was handed to the GPU in slices with the early-start flag off, so the flag could not be used to compare against a whole pass",
+        revert: &[Mutation {
+            path: MLX,
+            find: "early::get() && rows <= DECODE_ROWS",
+            replace: "rows <= DECODE_ROWS /* defect: the flag is not read */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::starting_a_pass_early_gives_the_logits_a_whole_pass_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-early-eval-is-never-due",
+        symptom: "no slice of a decode pass was ever handed to the GPU early although the flag was on, so the flag saved nothing",
+        revert: &[Mutation {
+            path: MLX,
+            find: "built >= FIRST && (built - FIRST).is_multiple_of(EVERY)",
+            replace: "false && built >= FIRST && (built - FIRST).is_multiple_of(EVERY) /* defect: never due */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::starting_a_pass_early_gives_the_logits_a_whole_pass_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-early-eval-takes-prefill-sized-passes",
+        symptom: "a prefill chunk was handed to the GPU in slices too, which only decode-sized passes are (a long pass is GPU bound and builds in a blink)",
+        revert: &[Mutation {
+            path: MLX,
+            find: "rows <= DECODE_ROWS && built >= FIRST",
+            replace: "true /* defect: not limited to decode-sized passes */ && built >= FIRST",
+        }],
+        guards: &[mlx(
+            "inkling2::early_eval::tests::a_pass_is_handed_over_after_the_second_visit_and_every_fourth",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-early-eval-is-never-called-from-the-pass",
+        symptom: "the layer visit loop never handed its slices to the GPU, so the pass was built whole and then evaluated as before",
+        revert: &[Mutation {
+            path: MLX,
+            find: "if early_eval::due(visit + 1, ids.len()) && !profile::active() {",
+            replace: "if false && early_eval::due(visit + 1, ids.len()) && !profile::active() { // defect: never called",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::starting_a_pass_early_gives_the_logits_a_whole_pass_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-forgets-the-keep-factor",
+        symptom: "the loop message gate kernel kept the input by the forget gate itself and not by one minus it",
+        revert: &[Mutation {
+            path: MLX,
+            find: "\n            const float keep = 1.0f - forget;",
+            replace: "\n            const float keep = forget; // defect: not one minus the forget gate",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-mixes-the-wrong-message-into-the-tail",
+        symptom: "the loop message gate kernel added the gain times message n instead of message first + n, so the MLP's input was pulled toward the query's message",
+        revert: &[Mutation {
+            path: MLX,
+            find: "\n            const float message = m[((size_t)row * QM + FIRST + n) * H + h];",
+            replace: "\n            const float message = m[((size_t)row * QM + n) * H + h];",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-early-eval-counts-the-visits-from-zero",
+        symptom: "the layer visit loop asked the schedule about the index of the visit it had just built and not about how many it had built, so every slice went to the GPU one visit late",
+        revert: &[Mutation {
+            path: MLX,
+            find: "early_eval::due(visit + 1, ids.len())",
+            replace: "early_eval::due(visit, ids.len())",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::starting_a_pass_early_gives_the_logits_a_whole_pass_gives",
         )],
         ..PLAIN
     },
@@ -3973,8 +4354,11 @@ fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
         | (_, "inkling2-norm-weight-ignores-the-input-dtype")
         | (_, "inkling2-norm-weight-widens-a-bfloat16-input")
         | (_, "inkling2-loop-kernel-takes-prefill-sized-attention-passes")
-        | (_, "inkling2-loop-kernel-takes-prefill-sized-mlp-passes") => "inkling2/model.rs",
+        | (_, "inkling2-loop-kernel-takes-prefill-sized-mlp-passes")
+        | (_, "inkling2-early-eval-is-never-called-from-the-pass")
+        | (_, "inkling2-early-eval-counts-the-visits-from-zero") => "inkling2/model.rs",
         (_, n) if n.starts_with("inkling2-loop-kernel-") => "inkling2/loop_kernel.rs",
+        (_, n) if n.starts_with("inkling2-early-eval-") => "inkling2/early_eval.rs",
         (_, "inkling2-route-kernel-scores-negative-logits-as-positive")
         | (_, "inkling2-route-kernel-ignores-the-bias")
         | (_, "inkling2-route-kernel-picks-the-worst-experts")

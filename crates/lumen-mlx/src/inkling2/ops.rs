@@ -206,7 +206,7 @@ pub(super) fn attn_res_mix(
 }
 
 /// Up to this many rows [`mix_messages`] runs its projections one row at a time.
-const BY_ROW_MAX: usize = 16;
+pub(super) const BY_ROW_MAX: usize = 16;
 
 /// `a @ w` with the rows of `a` (axis 1) taken one at a time when there are few (the matrix-
 /// vector product a one-token step runs: a block of rows gets from every row what a single step
