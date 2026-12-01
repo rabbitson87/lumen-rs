@@ -488,6 +488,7 @@ pub(in crate::inkling2) mod support {
 mod tests {
     use super::support::{bits, indices, reference, rows_bf16, weights};
     use super::*;
+    use crate::native_quant::{MODE_NVFP4, gather_qmm_with_mode};
 
     /// The kernel is MLX's gather to the bit: the real expert shapes (w13: 2304 inputs, w2: 1152, a
     /// width whose last block holds half the lanes), the row counts of a verify block, routing that
@@ -533,6 +534,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// MLX's sorted gather for the fp modes runs in this fork as a 32-row tile that skips the
+    /// multiplication of its empty 8-row blocks (an expert's last tile holds a few rows);
+    /// `MLX_GATHER_QMM_STOCK_TILE=1` restores the 16-row tile. Every output element still sums the same
+    /// products in the same order, so the two give the same bits: here over widths that are not
+    /// multiples of 32 (every branch of the tile's loop), skewed and spread routing, and blocks
+    /// of 64 to 512 rows. The environment is process-wide, so this runs with the other tests one at
+    /// a time (as the repository's runs do).
+    #[test]
+    fn the_sorted_gather_tile_gives_the_stock_tiles_bits() {
+        fn stock_tile(on: bool) {
+            // SAFETY: tests run one at a time (`--test-threads=1`), so nothing reads the environment
+            // while it is changed.
+            unsafe {
+                if on {
+                    std::env::set_var("MLX_GATHER_QMM_STOCK_TILE", "1");
+                } else {
+                    std::env::remove_var("MLX_GATHER_QMM_STOCK_TILE");
+                }
+            }
+        }
+        let (experts, top_k) = (16, 4);
+        let mut compared = 0usize;
+        for (at, (inputs, outputs)) in [(160, 72), (144, 40), (96, 64)].into_iter().enumerate() {
+            let (w, sc) = weights(51 + at as u64, experts, outputs, inputs);
+            for rows in [16, 64, 128, 512] {
+                for kind in [0u32, 3] {
+                    let routed = indices(
+                        70 + rows as u64 + u64::from(kind),
+                        rows,
+                        top_k,
+                        experts,
+                        kind,
+                    );
+                    let flat = mlx_rs::ops::reshape(&routed, &[-1]).unwrap();
+                    flat.eval().unwrap();
+                    let mut sorted: Vec<u32> = flat.as_slice::<u32>().to_vec();
+                    sorted.sort_unstable();
+                    let pairs = sorted.len() as i32;
+                    let idx = Array::from_slice(&sorted, &[pairs]);
+                    let x = rows_bf16(80 + rows as u64, &[pairs, 1, inputs]);
+                    let call = || {
+                        gather_qmm_with_mode(
+                            &x,
+                            &w,
+                            &sc,
+                            None,
+                            None,
+                            Some(&idx),
+                            true,
+                            16,
+                            4,
+                            MODE_NVFP4,
+                            true,
+                        )
+                        .unwrap()
+                    };
+                    stock_tile(true);
+                    let want = bits(&call());
+                    stock_tile(false);
+                    let got = bits(&call());
+                    let wrong = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+                    compared += want.len();
+                    assert!(
+                        want.len() == got.len() && wrong == 0,
+                        "I {inputs} O {outputs} rows {rows} routing {kind}: {wrong} of {} values changed a bit",
+                        want.len()
+                    );
+                }
+            }
+        }
+        stock_tile(false);
+        eprintln!("sorted gather tile against the stock tile: {compared} values, same bits");
     }
 
     /// The real expert shapes (128 experts, 2304 outputs; w13 reads 2304 inputs, w2 1152), over
