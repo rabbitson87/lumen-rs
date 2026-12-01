@@ -275,11 +275,12 @@ Hand a decode pass to the GPU in slices while the rest of the pass is built (`as
 
 *Optimization, default on.*
 
-Run the routed experts of a verify block (two to seven rows) as one Metal kernel that reads
+Run the routed experts of a verify block (two to eight rows) as one Metal kernel that reads
  each distinct expert's weights once for every row that routes to it, in place of MLX's
- `gather_qmv`, which reads them once for every (row, expert) pair. Bit for bit what the
- gather gives (the tests compare bits). NVFP4 experts only; a pass of one row or of eight
- and more (which the model sorts) keeps MLX's kernels.
+ `gather_qmv`, which reads them once for every (row, expert) pair, and skip the sort and
+ unsort of the pairs a block of eight rows needs. Bit for bit what the gather gives (the
+ tests compare bits). NVFP4 experts only; a pass of one row or of nine and more (a prefill
+ chunk, which the model sorts) keeps MLX's kernels.
 
 ### `LUMEN_INKLING2_FUSE`
 

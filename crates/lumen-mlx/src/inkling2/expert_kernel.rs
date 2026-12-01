@@ -20,10 +20,12 @@
 //! The arithmetic of each pair is that of MLX's `fp_qmv_impl` (the NVFP4 matrix-vector kernel
 //! `gather_qmv` runs): the same lanes, eight inputs a lane and block, the same `qdot` sum, the
 //! same `simd_sum`, so the output is bit for bit what the gather gives (the tests compare bits).
-//! What MLX runs differently stays MLX's: one row (nothing to share), eight rows or more (64 pairs:
-//! `Moe::experts` sorts them by expert and MLX runs its sorted kernels, which already read an expert
-//! once), and the shapes its `gather_qmv_fast` takes (inputs in 512s), whose lanes add in another
-//! order. The router's top-K are distinct experts, so an expert has at most one pair a row and at
+//! What MLX runs differently stays MLX's: one row (nothing to share), more than eight rows (a prefill
+//! chunk: `Moe::experts` sorts the pairs by expert and MLX's sorted gather still runs `gather_qmv`
+//! for each pair), and the shapes its `gather_qmv_fast` takes (inputs in 512s), whose lanes add in
+//! another order. A block of up to eight rows (the most a draft block makes) is not sorted at all
+//! when this kernel serves it: sorting and unsorting cost kernels and the sorted gather read each
+//! expert once for every pair of it. The router's top-K are distinct experts, so an expert has at most one pair a row and at
 //! most `N` pairs: the kernel holds no more (a row that named an expert twice would leave its
 //! second pair unwritten).
 //!
@@ -48,11 +50,12 @@ use mlx_rs::{Array, Dtype};
 use crate::metal_kernel::{MetalKernel, MetalKernelConfig};
 
 lumen_flags::flag! {
-    /// Run the routed experts of a verify block (two to seven rows) as one Metal kernel that reads
+    /// Run the routed experts of a verify block (two to eight rows) as one Metal kernel that reads
     /// each distinct expert's weights once for every row that routes to it, in place of MLX's
-    /// `gather_qmv`, which reads them once for every (row, expert) pair. Bit for bit what the
-    /// gather gives (the tests compare bits). NVFP4 experts only; a pass of one row or of eight
-    /// and more (which the model sorts) keeps MLX's kernels.
+    /// `gather_qmv`, which reads them once for every (row, expert) pair, and skip the sort and
+    /// unsort of the pairs a block of eight rows needs. Bit for bit what the gather gives (the
+    /// tests compare bits). NVFP4 experts only; a pass of one row or of nine and more (a prefill
+    /// chunk, which the model sorts) keeps MLX's kernels.
     pub(crate) group {
         env: "LUMEN_INKLING2_EXPERT_GROUP",
         default: true,
@@ -76,10 +79,11 @@ const FAST_INPUTS: i32 = 512;
 /// and 7 at every row count (5 rows: 20.1, 17.4, 18.3 and 19.5 ms).
 const MEMBERS: i32 = 2;
 
-/// The rows a block may have for the kernel to serve it: eight rows of eight experts are 64 pairs,
-/// where the model sorts them and MLX runs its sorted kernels (which read an expert once). The
-/// kernel was checked up to seven rows.
-const MAX_ROWS: i32 = 7;
+/// The rows a block may have for the kernel to serve it: the draft head proposes `block_size - 1`
+/// = 7 tokens, so a verify block has 8 rows, 64 pairs, which is what the vote's 64-bit mask holds.
+/// Past that (a prefill chunk) the model sorts the pairs by expert and MLX's sorted gather runs
+/// `gather_qmv` for each pair, reading an expert's weights once for every pair of it.
+const MAX_ROWS: i32 = 8;
 
 /// MLX's `fp4_e2m1` and `fp8_e4m3` conversions, copied (a lookup would give the same floats, but a
 /// copy cannot differ).
@@ -129,7 +133,7 @@ const SOURCE: &str = r#"
     const int lane = thread_index_in_simdgroup;
 
     // The pairs that route to this expert, as a mask of pair numbers: lane `l` reads pair `l` and
-    // pair `l + 32` (fewer than 64 pairs), one load each, and the simdgroup votes.
+    // pair `l + 32` (at most 64 pairs), one load each, and the simdgroup votes.
     const uint expert = idx[pair];
     const bool has_lo = lane < NPAIRS;
     const bool has_hi = lane + 32 < NPAIRS;
@@ -263,11 +267,25 @@ pub(super) fn launches() -> usize {
 
 /// Whether [`group_gather`] can run this gather and give MLX's bits: NVFP4 weights of group 16 and
 /// 4 bits, bfloat16 rows, uint32 indices `[N, K]` of distinct experts a row with `N` in
-/// `2..=MAX_ROWS` (one row has nothing to share; eight and more are sorted by the model), `x`
-/// `[N, 1, 1, I]` or `[N, K, 1, I]`, outputs in eights and inputs in whole quantization groups
-/// (the lane's eight inputs divide them), and not the shapes MLX's fast kernel takes.
+/// `2..=MAX_ROWS` (one row has nothing to share) and at most 64 pairs, `x` `[N, 1, 1, I]` or
+/// `[N, K, 1, I]`, outputs in eights and inputs in whole quantization groups (the lane's eight
+/// inputs divide them), and not the shapes MLX's fast kernel takes.
 pub(super) fn serves(
     x: &Array,
+    w: &Array,
+    scales: &Array,
+    idx: &Array,
+    group_size: i32,
+    bits: i32,
+) -> bool {
+    serves_for(x.shape(), x.dtype(), w, scales, idx, group_size, bits)
+}
+
+/// [`serves`] for rows described by their shape and dtype: the model asks before it has made the
+/// second projection's input (`[N, K, 1, I]`), to decide whether to sort a block's pairs at all.
+pub(super) fn serves_for(
+    x_shape: &[i32],
+    x_dtype: Dtype,
     w: &Array,
     scales: &Array,
     idx: &Array,
@@ -281,19 +299,19 @@ pub(super) fn serves(
         return false;
     };
     let inputs = packed * 8;
-    let rows_ok = match *x.shape() {
+    let rows_ok = match *x_shape {
         [n, 1, 1, i] => n == rows && i == inputs,
         [n, k, 1, i] => n == rows && k == top_k && i == inputs,
         _ => false,
     };
     rows_ok
-        && x.dtype() == Dtype::Bfloat16
+        && x_dtype == Dtype::Bfloat16
         && idx.dtype() == Dtype::Uint32
         && w.dtype() == Dtype::Uint32
         && scales.dtype() == Dtype::Uint8
         && scales.shape() == [experts, outputs, inputs / GROUP_SIZE]
         && (2..=MAX_ROWS).contains(&rows)
-        && rows * top_k < 64
+        && rows * top_k <= 64
         && inputs % GROUP_SIZE == 0
         && outputs % 8 == 0
         && inputs % FAST_INPUTS != 0
@@ -527,7 +545,7 @@ mod tests {
         for (at, (inputs, outputs)) in [(2304, 2304), (1152, 2304)].into_iter().enumerate() {
             let (w, sc) = weights(31 + at as u64, 128, outputs, inputs);
             for round in 0..60u64 {
-                for rows in [2, 3, 4, 5, 6, 7] {
+                for rows in [2, 3, 4, 5, 6, 7, 8] {
                     let idx = indices(40 + round * 13 + rows as u64, rows, 8, 128, 0);
                     let x = if at == 0 {
                         rows_bf16(60 + round, &[rows, 1, 1, inputs])
@@ -550,7 +568,7 @@ mod tests {
         eprintln!("{compared} values compared at the real sizes, none differs");
     }
 
-    /// What `serves` leaves to MLX: one row, eight rows (64 pairs: MLX sorts them), the shapes of
+    /// What `serves` leaves to MLX: one row, more than eight rows (a prefill chunk), the shapes of
     /// MLX's fast kernel, other quantizations, other dtypes, and shapes that do not match.
     #[test]
     fn the_group_kernel_leaves_the_other_gathers_to_mlx() {
@@ -560,12 +578,16 @@ mod tests {
         assert!(serves(&x(2), &w, &sc, &idx(2), 16, 4));
         assert!(serves(&x(7), &w, &sc, &idx(7), 16, 4));
         assert!(
+            serves(&x(8), &w, &sc, &idx(8), 16, 4),
+            "a draft block of eight rows is 64 pairs"
+        );
+        assert!(
             !serves(&x(1), &w, &sc, &idx(1), 16, 4),
             "one row has nothing to share"
         );
         assert!(
-            !serves(&x(8), &w, &sc, &idx(8), 16, 4),
-            "eight rows are sorted by MLX"
+            !serves(&x(9), &w, &sc, &idx(9), 16, 4),
+            "nine rows are a prefill chunk"
         );
         assert!(
             !serves(&x(2), &w, &sc, &idx(2), 32, 4),
@@ -605,12 +627,12 @@ mod tests {
             !serves(&x(2), &wo, &sco, &idx(2), 16, 4),
             "outputs not in eights"
         );
-        // Fewer experts a token: eight rows are 32 pairs, which MLX does not sort, but the kernel
-        // was checked for up to seven rows. More: seventy pairs do not fit the vote.
-        let x8 = rows_bf16(1, &[8, 1, 1, 2304]);
+        // Fewer experts a token: nine rows are 36 pairs, which MLX does not sort, but the kernel was
+        // checked for up to eight rows. More: seventy pairs do not fit the vote.
+        let x9 = rows_bf16(1, &[9, 1, 1, 2304]);
         assert!(
-            !serves(&x8, &w, &sc, &indices(2, 8, 4, 16, 0), 16, 4),
-            "eight rows of four"
+            !serves(&x9, &w, &sc, &indices(2, 9, 4, 16, 0), 16, 4),
+            "nine rows of four"
         );
         let x7 = rows_bf16(1, &[7, 1, 1, 2304]);
         assert!(

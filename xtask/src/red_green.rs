@@ -4270,10 +4270,10 @@ static DEFECTS: &[Defect] = &[
     },
     Defect {
         name: "inkling2-expert-group-takes-seventy-pairs",
-        symptom: "the grouped expert kernel took more pairs than its vote holds, 64 or more, which MLX sorts anyway",
+        symptom: "the grouped expert kernel took more pairs than its vote holds, 64 or more, which the model sorts and MLX runs a pair at a time",
         revert: &[Mutation {
             path: MLX,
-            find: "&& rows * top_k < 64",
+            find: "&& rows * top_k <= 64",
             replace: "&& true /* defect: any number of pairs */",
         }],
         guards: &[mlx(
@@ -4282,11 +4282,11 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
-        name: "inkling2-expert-group-takes-eight-rows",
-        symptom: "the grouped expert kernel took blocks of more than the seven rows it was checked for",
+        name: "inkling2-expert-group-takes-more-than-eight-rows",
+        symptom: "the grouped expert kernel took blocks of more than the eight rows (a draft block's most) it was checked for",
         revert: &[Mutation {
             path: MLX,
-            find: "const MAX_ROWS: i32 = 7;",
+            find: "const MAX_ROWS: i32 = 8;",
             replace: "const MAX_ROWS: i32 = 15;",
         }],
         guards: &[mlx(
@@ -4321,6 +4321,45 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "inkling2-expert-group-sorts-a-block-it-groups",
+        symptom: "the experts sorted the (token, expert) pairs of an eight-row block before the grouped kernel, whose pairs are in row order, so the sort, the unsort and MLX's per-pair sorted gather were paid for nothing",
+        revert: &[Mutation {
+            path: MLX,
+            find: "!(w13.groups(xe.shape(), xe.dtype(), inds) && w2.groups(&act, xe.dtype(), inds))",
+            replace: "true /* defect: every block of 64 pairs or more is sorted */",
+        }],
+        guards: &[mlx(
+            "inkling2::model::expert_dispatch_tests::a_block_the_group_kernel_takes_is_not_sorted",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-asks-only-the-first-projection-before-sorting",
+        symptom: "the experts skipped the sort of an eight-row block when only the first projection could be grouped, so the second ran MLX's gather on pairs that were never sorted for it",
+        revert: &[Mutation {
+            path: MLX,
+            find: "!(w13.groups(xe.shape(), xe.dtype(), inds) && w2.groups(&act, xe.dtype(), inds))",
+            replace: "!w13.groups(xe.shape(), xe.dtype(), inds) /* defect: the second projection is not asked */",
+        }],
+        guards: &[mlx(
+            "inkling2::model::expert_dispatch_tests::a_block_the_group_kernel_takes_is_not_sorted",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-sorts-under-64-pairs",
+        symptom: "the experts sorted a block of fewer than 64 pairs when the grouped kernel was off, where the reference does not sort until there are 64, so a seven-row block ran MLX's sorted gather",
+        revert: &[Mutation {
+            path: MLX,
+            find: "    if inds.size() < 64 {\n        return false;\n    }",
+            replace: "    if false /* defect: no threshold */ {\n        return false;\n    }",
+        }],
+        guards: &[mlx(
+            "inkling2::model::expert_dispatch_tests::a_block_the_group_kernel_takes_is_not_sorted",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "inkling2-expert-group-takes-another-group-size",
         symptom: "the grouped expert kernel took weights quantized in groups of other than 16 (MXFP4 or affine), whose scales it reads as E4M3",
         revert: &[Mutation {
@@ -4351,7 +4390,7 @@ static DEFECTS: &[Defect] = &[
         symptom: "the grouped expert kernel took rows that are not bfloat16, which it reads as bfloat16",
         revert: &[Mutation {
             path: MLX,
-            find: "&& x.dtype() == Dtype::Bfloat16",
+            find: "&& x_dtype == Dtype::Bfloat16",
             replace: "&& true /* defect: any dtype */",
         }],
         guards: &[mlx(
@@ -4377,8 +4416,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "the experts of a verify block ran as MLX's gather although the grouped kernel was on, so the flag saved nothing",
         revert: &[Mutation {
             path: MLX,
-            find: "        if !sorted\n            && self.mode == MODE_NVFP4",
-            replace: "        if false /* defect: the experts never take the kernel */\n            && !sorted\n            && self.mode == MODE_NVFP4",
+            find: "if !sorted && self.groups(x.shape(), x.dtype(), idx) {",
+            replace: "if false /* defect: the experts never take the kernel */ && !sorted && self.groups(x.shape(), x.dtype(), idx) {",
         }],
         guards: &[mlx(
             "inkling2::model::expert_dispatch_tests::a_verify_blocks_experts_run_as_the_group_kernel_and_give_the_gathers_bits",
@@ -4390,8 +4429,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "the experts took the grouped kernel for a call that says its indices are sorted, where MLX runs its sorted kernels, whose sums differ",
         revert: &[Mutation {
             path: MLX,
-            find: "        if !sorted\n            && self.mode == MODE_NVFP4",
-            replace: "        if self.mode == MODE_NVFP4 // defect: the sorted flag is not read",
+            find: "if !sorted && self.groups(x.shape(), x.dtype(), idx) {",
+            replace: "if self.groups(x.shape(), x.dtype(), idx) { // defect: the sorted flag is not read",
         }],
         guards: &[mlx(
             "inkling2::model::expert_dispatch_tests::a_verify_blocks_experts_run_as_the_group_kernel_and_give_the_gathers_bits",
@@ -4730,7 +4769,10 @@ fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
         | (_, "inkling2-early-eval-is-never-called-from-the-pass")
         | (_, "inkling2-early-eval-counts-the-visits-from-zero") => "inkling2/model.rs",
         (_, "inkling2-expert-group-is-never-chosen-by-the-experts")
-        | (_, "inkling2-expert-group-takes-a-pass-called-sorted") => "inkling2/model.rs",
+        | (_, "inkling2-expert-group-takes-a-pass-called-sorted")
+        | (_, "inkling2-expert-group-sorts-a-block-it-groups")
+        | (_, "inkling2-expert-group-asks-only-the-first-projection-before-sorting")
+        | (_, "inkling2-expert-group-sorts-under-64-pairs") => "inkling2/model.rs",
         (_, n) if n.starts_with("inkling2-expert-group-") => "inkling2/expert_kernel.rs",
         (_, n) if n.starts_with("inkling2-loop-kernel-") => "inkling2/loop_kernel.rs",
         (_, n) if n.starts_with("inkling2-early-eval-") => "inkling2/early_eval.rs",

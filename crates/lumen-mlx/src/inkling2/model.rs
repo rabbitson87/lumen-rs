@@ -275,19 +275,29 @@ impl ExpertProj {
         Ok(Some(take_axis(table, idx, 0)?))
     }
 
-    fn apply(&self, x: &Array, idx: &Array, sorted: bool) -> Result<Array> {
-        // A verify block's rows share experts: read each distinct expert once, to the bit.
-        if !sorted
-            && self.mode == MODE_NVFP4
-            && expert_kernel::serves(
-                x,
+    /// The inputs a row of this projection takes.
+    fn inputs(&self) -> i32 {
+        self.weight.shape()[2] * 8
+    }
+
+    /// Whether the grouped kernel runs this projection for rows of `x_shape` and `x_dtype` routed
+    /// by `idx` `[N, K]`: a verify block's rows share experts, and it reads each distinct expert
+    /// once, to the bit.
+    fn groups(&self, x_shape: &[i32], x_dtype: Dtype, idx: &Array) -> bool {
+        self.mode == MODE_NVFP4
+            && expert_kernel::serves_for(
+                x_shape,
+                x_dtype,
                 &self.weight,
                 &self.scales,
                 idx,
                 self.group_size,
                 self.bits,
             )
-        {
+    }
+
+    fn apply(&self, x: &Array, idx: &Array, sorted: bool) -> Result<Array> {
+        if !sorted && self.groups(x.shape(), x.dtype(), idx) {
             return expert_kernel::group_gather(x, &self.weight, &self.scales, idx);
         }
         gather_qmm_with_mode(
@@ -304,6 +314,23 @@ impl ExpertProj {
             sorted,
         )
     }
+}
+
+/// Whether the experts of a block of rows sort the (token, expert) pairs by expert first. The
+/// reference sorts once there are 64 or more of them, so that each expert's rows are contiguous for
+/// the sorted gather kernel; but MLX's sorted gather still runs a matrix-vector product for each
+/// pair, and a block the grouped kernel takes (up to eight rows: the draft block's most) reads each
+/// distinct expert once without the sort and the unsort. `xe` is `[N, 1, 1, H]`, `inds` `[N, K]`.
+fn sorts_the_pairs(w13: &ExpertProj, w2: &ExpertProj, xe: &Array, inds: &Array) -> bool {
+    if inds.size() < 64 {
+        return false;
+    }
+    let &[rows, top_k] = inds.shape() else {
+        return true;
+    };
+    // The second projection's rows are the activations, one for each pair.
+    let act = [rows, top_k, 1, w2.inputs()];
+    !(w13.groups(xe.shape(), xe.dtype(), inds) && w2.groups(&act, xe.dtype(), inds))
 }
 
 /// A float32 `[Q, hidden]` query table that mixes the depth sources (the attention residual).
@@ -781,9 +808,7 @@ impl Moe {
     fn experts(&self, x: &Array, inds: &Array, weights: &Array) -> Result<Array> {
         let k = inds.shape()[1];
         let xe = mlx_rs::ops::expand_dims_axes(x, &[-2, -3])?; // [N, 1, 1, H]
-        // The reference sorts the (token, expert) pairs by expert once there are 64 or more of
-        // them, so each expert's rows are contiguous for the sorted gather kernel.
-        let do_sort = inds.size() >= 64;
+        let do_sort = sorts_the_pairs(&self.w13, &self.w2, &xe, inds);
         let (xe, idx, inverse) = if do_sort {
             let flat_inds = mlx_rs::ops::flatten(inds, 0, -1)?;
             let order = mlx_rs::ops::argsort(&flat_inds)?;
@@ -1926,12 +1951,12 @@ mod expert_dispatch_tests {
         }
     }
 
-    /// The experts of a verify block (two to seven rows) go to the grouped kernel when it is on and
+    /// The experts of a verify block (two to eight rows) go to the grouped kernel when it is on and
     /// give the bits MLX's gather gives; one row, a pass MLX sorts, and the flag off stay MLX's.
     #[test]
     fn a_verify_blocks_experts_run_as_the_group_kernel_and_give_the_gathers_bits() {
         let proj = projection(64, 64, 2304);
-        for rows in [2, 5, 7] {
+        for rows in [2, 5, 7, 8] {
             let idx = indices(5 + rows as u64, rows, 8, 64, 0);
             let x = rows_bf16(6, &[rows, 1, 1, 2304]);
             let before = expert_kernel::launches();
@@ -1970,7 +1995,8 @@ mod expert_dispatch_tests {
             "indices called sorted are MLX's"
         );
 
-        // The pass MLX sorts (64 pairs or more): the pairs in order of expert, one row each.
+        // A pass the model sorts (64 pairs or more, asked sorted): the pairs in order of expert, one row
+        // each, MLX's sorted gather.
         let idx = indices(11, 8, 8, 64, 0);
         let mut order: Vec<u32> = idx.as_slice::<u32>().to_vec();
         order.sort_unstable();
@@ -1978,5 +2004,47 @@ mod expert_dispatch_tests {
         proj.apply(&rows_bf16(6, &[64, 1, 1, 2304]), &sorted, true)
             .unwrap();
         assert_eq!(expert_kernel::launches(), before, "a sorted pass is MLX's");
+    }
+
+    /// A block the grouped kernel takes is not sorted by expert (the sort and the unsort cost kernels
+    /// and MLX's sorted gather reads an expert once for every pair of it); blocks it leaves to MLX
+    /// are sorted from 64 pairs on, as the reference does.
+    #[test]
+    fn a_block_the_group_kernel_takes_is_not_sorted() {
+        let w13 = projection(64, 64, 2304);
+        let w2 = projection(64, 64, 1152);
+        let sorts = |rows: i32, w2: &ExpertProj| {
+            let xe = rows_bf16(6, &[rows, 1, 1, 2304]);
+            let inds = indices(5 + rows as u64, rows, 8, 64, 0);
+            sorts_the_pairs(&w13, w2, &xe, &inds)
+        };
+        for rows in [2, 7] {
+            assert!(
+                !sorts(rows, &w2),
+                "{rows} rows are under 64 pairs: never sorted"
+            );
+        }
+        assert!(
+            !sorts(8, &w2),
+            "a draft block of eight rows is grouped, not sorted"
+        );
+        assert!(
+            sorts(9, &w2),
+            "nine rows are a prefill chunk: sorted as the reference does"
+        );
+        expert_kernel::group::with(false, || {
+            assert!(
+                sorts(8, &w2),
+                "the flag is off: eight rows are sorted as before"
+            );
+            assert!(
+                !sorts(7, &w2),
+                "56 pairs are under 64: never sorted, flag or not"
+            );
+        });
+        // A second projection the kernel cannot take (inputs in 512s: MLX's fast gather) keeps
+        // the whole block sorted: the first projection must not skip a sort the second needs.
+        let fast = projection(64, 64, 1024);
+        assert!(sorts(8, &fast), "the second projection is MLX's");
     }
 }
