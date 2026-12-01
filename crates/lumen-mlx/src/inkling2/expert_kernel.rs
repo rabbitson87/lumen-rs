@@ -407,6 +407,36 @@ pub(in crate::inkling2) mod support {
         )
     }
 
+    /// Random packed 4-bit affine weights (any nibble), bfloat16 scales of moderate size and
+    /// biases, group size 64.
+    pub(in crate::inkling2) fn affine_weights(
+        seed: u64,
+        experts: i32,
+        outputs: i32,
+        inputs: i32,
+    ) -> (Array, Array, Array) {
+        let mut s = seed;
+        let w: Vec<u32> = (0..experts * outputs * inputs / 8)
+            .map(|_| lcg(&mut s))
+            .collect();
+        let mut small = |n: i32, spread: f32, shift: f32| {
+            let v: Vec<f32> = (0..n)
+                .map(|_| ((lcg(&mut s) >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * spread + shift)
+                .collect();
+            Array::from_slice(&v, &[experts, outputs, inputs / 64])
+                .as_dtype(Dtype::Bfloat16)
+                .unwrap()
+        };
+        let groups = experts * outputs * inputs / 64;
+        let sc = small(groups, 0.05, 0.06);
+        let bi = small(groups, 0.4, 0.0);
+        (
+            Array::from_slice(&w, &[experts, outputs, inputs / 8]),
+            sc,
+            bi,
+        )
+    }
+
     /// Rows of bfloat16 values over a wide range of magnitudes (a factor of 2^16 between them, as a
     /// real model's activations have). Products of an FP4 weight and a bfloat16 value are exact in
     /// float, and so are sums of values of one size: with similar magnitudes the order of the
@@ -488,7 +518,7 @@ pub(in crate::inkling2) mod support {
 mod tests {
     use super::support::{bits, indices, reference, rows_bf16, weights};
     use super::*;
-    use crate::native_quant::{MODE_NVFP4, gather_qmm_with_mode};
+    use crate::native_quant::{MODE_AFFINE, MODE_NVFP4, gather_qmm_with_mode};
 
     /// The kernel is MLX's gather to the bit: the real expert shapes (w13: 2304 inputs, w2: 1152, a
     /// width whose last block holds half the lanes), the row counts of a verify block, routing that
@@ -601,6 +631,56 @@ mod tests {
                     assert!(
                         want.len() == got.len() && wrong == 0,
                         "I {inputs} O {outputs} rows {rows} routing {kind}: {wrong} of {} values changed a bit",
+                        want.len()
+                    );
+                }
+            }
+        }
+        // The affine experts (4 bits, group 64) take the same tile through their own kernel.
+        for (at, (inputs, outputs)) in [(192, 72), (128, 40), (320, 64)].into_iter().enumerate() {
+            let (w, sc, bi) =
+                super::support::affine_weights(91 + at as u64, experts, outputs, inputs);
+            for rows in [16, 64, 128, 512] {
+                for kind in [0u32, 3] {
+                    let routed = indices(
+                        170 + rows as u64 + u64::from(kind),
+                        rows,
+                        top_k,
+                        experts,
+                        kind,
+                    );
+                    let flat = mlx_rs::ops::reshape(&routed, &[-1]).unwrap();
+                    flat.eval().unwrap();
+                    let mut sorted: Vec<u32> = flat.as_slice::<u32>().to_vec();
+                    sorted.sort_unstable();
+                    let pairs = sorted.len() as i32;
+                    let idx = Array::from_slice(&sorted, &[pairs]);
+                    let x = rows_bf16(180 + rows as u64, &[pairs, 1, inputs]);
+                    let call = || {
+                        gather_qmm_with_mode(
+                            &x,
+                            &w,
+                            &sc,
+                            Some(&bi),
+                            None,
+                            Some(&idx),
+                            true,
+                            64,
+                            4,
+                            MODE_AFFINE,
+                            true,
+                        )
+                        .unwrap()
+                    };
+                    stock_tile(true);
+                    let want = bits(&call());
+                    stock_tile(false);
+                    let got = bits(&call());
+                    let wrong = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+                    compared += want.len();
+                    assert!(
+                        want.len() == got.len() && wrong == 0,
+                        "affine I {inputs} O {outputs} rows {rows} routing {kind}: {wrong} of {} values changed a bit",
                         want.len()
                     );
                 }
