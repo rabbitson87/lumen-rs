@@ -5138,7 +5138,7 @@ mod tests {
     fn every_mutation_names_a_file_that_exists() {
         for d in DEFECTS {
             for m in d.revert {
-                assert!(file_for(m).is_file(), "{}: {}", d.name, m.path);
+                assert!(file_for(d, m).is_file(), "{}: {}", d.name, m.path);
             }
         }
     }
