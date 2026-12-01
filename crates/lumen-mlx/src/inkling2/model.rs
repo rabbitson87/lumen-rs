@@ -17,7 +17,7 @@ use mlx_rs::{Array, Dtype};
 use super::conv_kernel;
 use super::early_eval;
 use super::expert_kernel;
-use super::fused;
+use super::fused::{self, Fuse};
 use super::loop_kernel;
 use super::mix_kernel;
 use super::ops::{
@@ -347,10 +347,10 @@ impl AttnResQuery {
         })
     }
 
-    /// The mix of the depth sources: one Metal kernel when `fuse` (decode-sized) and the kernel is
-    /// on (`mix_kernel.rs`), compiled when only `fuse` (`fused.rs`), the composed ops otherwise.
-    fn mix(&self, blocks: &[Array], partial_n: &Array, fuse: bool) -> Result<Array> {
-        let run = match (fuse, mix_kernel::enabled()) {
+    /// The mix of the depth sources: one Metal kernel when `fuse.kernels` (decode-sized) and the kernel
+    /// is on (`mix_kernel.rs`), compiled when only `fuse.compiled` (`fused.rs`), the composed ops otherwise.
+    fn mix(&self, blocks: &[Array], partial_n: &Array, fuse: Fuse) -> Result<Array> {
+        let run = match (fuse.compiled, fuse.kernels && mix_kernel::enabled()) {
             (true, true) => mix_kernel::attn_res_mix,
             (true, false) => fused::attn_res_mix,
             (false, _) => attn_res_mix,
@@ -368,9 +368,9 @@ impl AttnResQuery {
         blocks: &mut Blocks,
         h: &Array,
         want_partial_n: bool,
-        fuse: bool,
+        fuse: Fuse,
     ) -> Result<(Array, Option<Array>)> {
-        if fuse && mix_kernel::folds() {
+        if fuse.kernels && mix_kernel::folds() {
             return mix_kernel::attn_res_mix_raw(
                 blocks.stacked()?,
                 h,
@@ -567,7 +567,7 @@ impl Attention {
         k_state: &Array,
         v_state: &Array,
         tau: Option<&Array>,
-        fuse: bool,
+        fuse: Fuse,
     ) -> Result<Projected> {
         let (out, gate, sink) = match &self.proj {
             AttnProj::Local {
@@ -632,7 +632,7 @@ impl Attention {
                 let from = [&srcs[0], &srcs[1], &srcs[2]];
                 // One launch (and the relative-bias matmul) for a decode-sized pass, bit for bit the
                 // compiled region (`project_kernel.rs`).
-                let out = if fuse
+                let out = if fuse.kernels
                     && tau.is_none()
                     && project_kernel::enabled()
                     && project_kernel::serves(&cfg, from, &fixed)
@@ -715,13 +715,13 @@ impl Attention {
     /// The projection region of this layer kind (`regions.rs`), compiled when `fuse` (`fused.rs`):
     /// `lead` are the pieces it starts from (q, k, v, r with their states and taps, or the global
     /// layer's), after which come the layer's scales and relative projection and the position scaling.
-    fn region(&self, lead: &[&Array], tau: Option<&Array>, fuse: bool) -> Result<[Array; 6]> {
+    fn region(&self, lead: &[&Array], tau: Option<&Array>, fuse: Fuse) -> Result<[Array; 6]> {
         let local = matches!(self.proj, AttnProj::Local { .. });
         let cfg = self.proj_cfg();
         let mut args: Vec<&Array> = lead.to_vec();
         args.extend([&self.q_scale, &self.r_scale, &self.rel_proj]);
         args.extend(tau);
-        let run: fn(&ProjCfg, &[&Array]) -> Result<[Array; 6]> = match (local, fuse) {
+        let run: fn(&ProjCfg, &[&Array]) -> Result<[Array; 6]> = match (local, fuse.compiled) {
             (true, true) => fused::project_local,
             (true, false) => regions::project_local,
             (false, true) => fused::project_global,
@@ -737,8 +737,8 @@ impl Attention {
 
     /// The output projection of the attention output `out`, gated by `gate`: the gate is one
     /// compiled region when `fuse` (`fused.rs`).
-    fn output(&self, out: &Array, gate: &Array, fuse: bool) -> Result<Array> {
-        let run = if fuse {
+    fn output(&self, out: &Array, gate: &Array, fuse: Fuse) -> Result<Array> {
+        let run = if fuse.compiled {
             fused::attn_gate
         } else {
             regions::attn_gate
@@ -875,7 +875,7 @@ impl Moe {
         let mut args: Vec<&Array> = vec![&z, weights];
         args.extend(s2.as_ref());
         // A decode-sized pass takes the compiled region (it compiles per shape), as the others do.
-        let combine = if fused::serves(inds.shape()[0] as usize) {
+        let combine = if Fuse::of(inds.shape()[0] as usize).compiled {
             fused::moe_combine
         } else {
             regions::moe_combine
@@ -1021,7 +1021,7 @@ impl Layer {
     /// convolution's padded input window.
     fn conv_residual(
         &self,
-        fuse: bool,
+        fuse: Fuse,
         x: &Array,
         w: &Array,
         state: &Array,
@@ -1031,12 +1031,14 @@ impl Layer {
         args.extend(h);
         // The kernel (`conv_kernel.rs`) serves a single sequence of decode-sized rows, as the compiled
         // regions do (`fused.rs`); the composed ops serve everything else.
-        let run: fn(f32, &[&Array]) -> Result<[Array; 2]> =
-            match (fuse, conv_kernel::enabled() && x.shape()[0] == 1) {
-                (true, true) => conv_kernel::conv_residual,
-                (true, false) => fused::conv_residual,
-                (false, _) => regions::conv_residual,
-            };
+        let run: fn(f32, &[&Array]) -> Result<[Array; 2]> = match (
+            fuse.compiled,
+            fuse.kernels && conv_kernel::enabled() && x.shape()[0] == 1,
+        ) {
+            (true, true) => conv_kernel::conv_residual,
+            (true, false) => fused::conv_residual,
+            (false, _) => regions::conv_residual,
+        };
         let [residual, window] = run(self.attn.sconv_scale, &args)?;
         Ok((residual, window))
     }
@@ -1045,19 +1047,21 @@ impl Layer {
     /// output and the convolution's padded input window.
     fn conv_next(
         &self,
-        fuse: bool,
+        fuse: Fuse,
         m: &Array,
         w: &Array,
         state: &Array,
         residual: &Array,
         dtype: Dtype,
     ) -> Result<(Array, Array)> {
-        let run: fn(f32, Dtype, &[&Array]) -> Result<[Array; 2]> =
-            match (fuse, conv_kernel::enabled() && m.shape()[0] == 1) {
-                (true, true) => conv_kernel::conv_next,
-                (true, false) => fused::conv_next,
-                (false, _) => regions::conv_next,
-            };
+        let run: fn(f32, Dtype, &[&Array]) -> Result<[Array; 2]> = match (
+            fuse.compiled,
+            fuse.kernels && conv_kernel::enabled() && m.shape()[0] == 1,
+        ) {
+            (true, true) => conv_kernel::conv_next,
+            (true, false) => fused::conv_next,
+            (false, _) => regions::conv_next,
+        };
         let [next, window] = run(self.attn.sconv_scale, dtype, &[m, w, state, residual])?;
         Ok((next, window))
     }
@@ -1076,10 +1080,11 @@ impl Layer {
         let dtype = h.dtype();
         let (b, length, hidden) = (h.shape()[0], h.shape()[1], h.shape()[2]);
         let taps = args.sconv_kernel_size;
-        // The compiled regions (`fused.rs`) serve decode-sized inputs.
-        let fuse = fused::serves(length as usize);
+        // The compiled regions (`fused.rs`) serve decode-sized inputs and a full prefill chunk; the
+        // kernels, decode-sized ones only.
+        let fuse = Fuse::of(length as usize);
         let mix_msgs = |x: &Array, message: &Array, down: &Array, gain_forget: &Array| {
-            let run = if fuse {
+            let run = if fuse.compiled {
                 fused::mix_messages
             } else {
                 mix_messages
@@ -1144,7 +1149,7 @@ impl Layer {
             let (down, gain_forget) = (ctl.down.try_index(..3)?, ctl.gain_forget.try_index(..3)?);
             let by_kernel = match &attn_mixed {
                 Some(mx)
-                    if fuse
+                    if fuse.kernels
                         && loop_kernel::enabled()
                         && loop_kernel::serves(mx, m, 3, 0, &down, &gain_forget) =>
                 {
@@ -1230,7 +1235,7 @@ impl Layer {
         profile::mark("mlp_input mix", &[&y])?;
         if let (Some(m), Some(ctl)) = (&messages, &self.loop_ctl) {
             let (down, gain_forget) = (ctl.down.try_index(3..)?, ctl.gain_forget.try_index(3..)?);
-            let mixed = if fuse
+            let mixed = if fuse.kernels
                 && loop_kernel::enabled()
                 && loop_kernel::serves(&mlp_mixed, m, 1, 3, &down, &gain_forget)
             {
@@ -1910,7 +1915,7 @@ impl Inkling2Model {
             .mix(
                 &blocks.list,
                 &unit_rms(&h.as_dtype(Dtype::Float32)?)?,
-                false,
+                Fuse::PLAIN,
             )?
             .try_index((.., .., 0))?;
         let out = mlx_rs::fast::rms_norm(&x, self.norm.for_input(&x), self.args.rms_norm_eps)?

@@ -1297,6 +1297,83 @@ fn the_compiled_regions_give_the_logits_the_plain_ops_give() {
     });
 }
 
+/// A full prefill chunk (`PREFILL_CHUNK` rows) takes the compiled regions and gives the plain ops'
+/// logits. A pass one row shorter or longer, and a run with `LUMEN_INKLING2_FUSE_PREFILL` off, serve
+/// none of the regions that compile per shape (the shapeless swiglu and expert scale serve every
+/// length), so a long prompt adds one compiled shape a region and its tail chunk stays plain. The
+/// Metal kernels are made for a few rows: a chunk never launches one, with them on.
+#[test]
+fn a_full_prefill_chunk_takes_the_compiled_regions() {
+    const PER_SHAPE: [&str; 8] = [
+        "local projection",
+        "global projection",
+        "conv residual",
+        "conv next",
+        "mix messages",
+        "attention-residual mix",
+        "attention gate",
+        "moe combine",
+    ];
+    let rows = super::backend::PREFILL_CHUNK;
+    let model = load_replica();
+    let base = prompt_ids(&reference("outputs.safetensors"));
+    let ids = |n: usize| -> Vec<u32> { (0..n).map(|i| base[i % base.len()]).collect() };
+    let logits = |n: usize, fused: bool, prefill: bool| {
+        super::fused::fuse::with(fused, || {
+            super::fused::fuse_prefill::with(prefill, || {
+                let mut cache = model.make_cache();
+                host_f32(&model.forward(&ids(n), &mut cache, true).unwrap())
+            })
+        })
+    };
+    let per_shape = |before: &BTreeMap<&'static str, usize>| -> usize {
+        served_since(before)
+            .into_iter()
+            .filter(|(name, _)| PER_SHAPE.contains(name))
+            .map(|(_, ran)| ran)
+            .sum()
+    };
+    without_kernels(|| {
+        let plain = logits(rows, false, true);
+        let before = super::fused::served();
+        let compiled = logits(rows, true, true);
+        for name in PER_SHAPE {
+            let ran = served_since(&before)
+                .into_iter()
+                .find_map(|(n, ran)| (n == name).then_some(ran))
+                .unwrap();
+            assert!(ran > 0, "a full chunk never served the {name} region");
+        }
+        assert_same_logits("a full prefill chunk", &[plain], &[compiled]);
+        let before = super::fused::served();
+        logits(rows, true, false);
+        assert_eq!(per_shape(&before), 0, "the flag is off");
+        for n in [rows - 1, rows + 1] {
+            let before = super::fused::served();
+            logits(n, true, true);
+            assert_eq!(per_shape(&before), 0, "a pass of {n} rows served a region");
+        }
+    });
+    let launched = || {
+        let [conv_a, conv_b] = super::conv_kernel::launches();
+        [
+            super::mix_kernel::launches(),
+            super::route_kernel::launches(),
+            super::project_kernel::launches(),
+            super::loop_kernel::launches(),
+            conv_a,
+            conv_b,
+        ]
+    };
+    let before = launched();
+    logits(rows, true, true);
+    assert_eq!(
+        launched(),
+        before,
+        "a prefill chunk launched a decode kernel"
+    );
+}
+
 /// The replica with other clip thresholds in its config: the same shapes and weights, other
 /// constants for the compiled projection regions. The directory lives as long as the returned guard.
 fn load_replica_with_clips(qk: f32, rel: f32) -> (Inkling2Model, tempfile::TempDir) {

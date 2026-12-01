@@ -28,6 +28,7 @@ value → on.
 | `LUMEN_INKLING2_EARLY_EVAL` | on | Optimization | `lumen_mlx::inkling2::early_eval::early` |
 | `LUMEN_INKLING2_EXPERT_GROUP` | on | Optimization | `lumen_mlx::inkling2::expert_kernel::group` |
 | `LUMEN_INKLING2_FUSE` | on | Optimization | `lumen_mlx::inkling2::fused::fuse` |
+| `LUMEN_INKLING2_FUSE_PREFILL` | on | Optimization | `lumen_mlx::inkling2::fused::fuse_prefill` |
 | `LUMEN_INKLING2_LOOP_GATE` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::gate` |
 | `LUMEN_INKLING2_LOOP_GEMV` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::gemv` |
 | `LUMEN_INKLING2_LOOP_KERNEL` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::kernel` |
@@ -288,6 +289,15 @@ Run the routed experts of a verify block (two to eight rows) as one Metal kernel
 
 Serve the compiled (fused) forms of the Inkling 2 elementwise helpers: the length-1 decode
  step makes a third of the kernel dispatches. `=0` restores the plain composed ops.
+
+### `LUMEN_INKLING2_FUSE_PREFILL`
+
+*Optimization, default on.*
+
+Serve the compiled forms of the Inkling 2 regions to a full prefill chunk too (512 rows; a
+ shorter tail chunk and any other length keep the plain ops, so a long prompt adds one compiled
+ shape a region): a chunk's elementwise chains run as a few kernels in place of one launch an
+ op. Needs `LUMEN_INKLING2_FUSE`. `=0` keeps a prefill chunk on the plain composed ops.
 
 ### `LUMEN_INKLING2_LOOP_GATE`
 

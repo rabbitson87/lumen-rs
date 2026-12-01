@@ -49,7 +49,7 @@ use crate::text_tokenizer::{TextTokenizer, TokenizeStats};
 /// 13.2 / 18.4 s, on 15.5 GiB of weights. Unlike the Qwen path, where a smaller chunk costs
 /// latency, here the unfused masked attention over a long chunk is the expensive part, so 512 is
 /// both the fastest and nearly the lowest.
-const PREFILL_CHUNK: usize = 512;
+pub(super) const PREFILL_CHUNK: usize = 512;
 
 lumen_flags::flag! {
     /// Speculative decoding for Inkling 2: the checkpoint's bundled DSpark draft head

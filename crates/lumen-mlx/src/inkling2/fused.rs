@@ -24,6 +24,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use mlx_rs::error::Exception;
 use mlx_rs::{Array, Dtype};
 
+use super::backend::PREFILL_CHUNK;
 use super::ops::{self, DECODE_ROWS};
 use super::regions::{self, ProjCfg};
 use crate::keyed_compile::KeyedCompiled;
@@ -43,10 +44,47 @@ pub(super) fn enabled() -> bool {
     fuse::get()
 }
 
+lumen_flags::flag! {
+    /// Serve the compiled forms of the Inkling 2 regions to a full prefill chunk too (512 rows; a
+    /// shorter tail chunk and any other length keep the plain ops, so a long prompt adds one compiled
+    /// shape a region): a chunk's elementwise chains run as a few kernels in place of one launch an
+    /// op. Needs `LUMEN_INKLING2_FUSE`. `=0` keeps a prefill chunk on the plain composed ops.
+    pub(crate) fuse_prefill {
+        env: "LUMEN_INKLING2_FUSE_PREFILL",
+        default: true,
+        kind: Optimization,
+    }
+}
+
 /// Whether a pass of `rows` rows takes the compiled forms of the regions that compile per shape: they
 /// are on, and it is a decode step.
 pub(super) fn serves(rows: usize) -> bool {
     enabled() && rows <= DECODE_ROWS
+}
+
+/// What a pass of some rows runs in place of the plain composed ops. A decode step takes the compiled
+/// regions and the Metal kernels built on them; a full prefill chunk takes the compiled regions only
+/// (the kernels are made for a few rows); any other length takes neither.
+#[derive(Clone, Copy)]
+pub(super) struct Fuse {
+    pub compiled: bool,
+    pub kernels: bool,
+}
+
+impl Fuse {
+    /// The plain composed ops.
+    pub(super) const PLAIN: Self = Self {
+        compiled: false,
+        kernels: false,
+    };
+
+    pub(super) fn of(rows: usize) -> Self {
+        let kernels = serves(rows);
+        Self {
+            compiled: kernels || (enabled() && fuse_prefill::get() && rows == PREFILL_CHUNK),
+            kernels,
+        }
+    }
 }
 
 #[cfg(test)]

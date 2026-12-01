@@ -4554,6 +4554,58 @@ static DEFECTS: &[Defect] = &[
         )],
         ..PLAIN
     },
+    Defect {
+        name: "inkling2-prefill-chunk-keeps-the-plain-ops",
+        symptom: "a full prefill chunk ran the plain composed ops, so a long prompt lost the compiled regions' gain (about 7% of its prefill) with nothing failing",
+        revert: &[Mutation {
+            path: MLX,
+            find: "&& rows == PREFILL_CHUNK)",
+            replace: "&& rows == PREFILL_CHUNK + 1) /* defect: a full chunk is not served */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_full_prefill_chunk_takes_the_compiled_regions",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-prefill-chunk-runs-the-decode-kernels",
+        symptom: "a full prefill chunk launched the decode-sized Metal kernels (the mix, convolution, projection and loop kernels), made for a few rows, in a regime nothing had checked them in",
+        revert: &[Mutation {
+            path: MLX,
+            find: "let kernels = serves(rows);",
+            replace: "let kernels = serves(rows) || rows == PREFILL_CHUNK; // defect: the kernels serve a full chunk",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_full_prefill_chunk_takes_the_compiled_regions",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-prefill-flag-is-ignored",
+        symptom: "`LUMEN_INKLING2_FUSE_PREFILL=0` did not keep a prefill chunk on the plain ops, so the flag that restores the old path (and the A/B against it) did nothing",
+        revert: &[Mutation {
+            path: MLX,
+            find: "enabled() && fuse_prefill::get() && rows == PREFILL_CHUNK",
+            replace: "enabled() && rows == PREFILL_CHUNK /* defect: the flag is ignored */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_full_prefill_chunk_takes_the_compiled_regions",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-prefill-compiles-every-chunk-length",
+        symptom: "every prefill length above a decode step took the compiled regions, so each distinct tail length of a long prompt compiled and cached a new shape of every region",
+        revert: &[Mutation {
+            path: MLX,
+            find: "enabled() && fuse_prefill::get() && rows == PREFILL_CHUNK",
+            replace: "enabled() && fuse_prefill::get() && rows > DECODE_ROWS /* defect: any length above a decode step */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_full_prefill_chunk_takes_the_compiled_regions",
+        )],
+        ..PLAIN
+    },
 ];
 
 /// The file each mutation edits. `Mutation::path` names the source *directory*
@@ -4788,6 +4840,10 @@ fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
         | (_, "inkling2-moe-expert-scale-is-dropped") => "inkling2/ops.rs",
         (_, "inkling2-draft-head-skips-its-first-position")
         | (_, "inkling2-draft-head-reads-the-anchors-row") => "inkling2/draft.rs",
+        (_, "inkling2-prefill-chunk-keeps-the-plain-ops")
+        | (_, "inkling2-prefill-chunk-runs-the-decode-kernels")
+        | (_, "inkling2-prefill-flag-is-ignored")
+        | (_, "inkling2-prefill-compiles-every-chunk-length") => "inkling2/fused.rs",
         _ => unreachable!("no file mapped for {}", defect.name),
     };
     repo_root().join(m.path).join(leaf)
