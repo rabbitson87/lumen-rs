@@ -37,6 +37,7 @@ value → on.
 | `LUMEN_INKLING2_MIX_KERNEL` | on | Behavior | `lumen_mlx::inkling2::mix_kernel::kernel` |
 | `LUMEN_INKLING2_PROJECT_KERNEL` | on | Optimization | `lumen_mlx::inkling2::project_kernel::kernel` |
 | `LUMEN_INKLING2_ROUTE_KERNEL` | on | Behavior | `lumen_mlx::inkling2::route_kernel::kernel` |
+| `LUMEN_INKLING2_SLICE_LOOP_PROJECTION` | on | Optimization | `lumen_mlx::inkling2::model::slice_loop_projection` |
 | `LUMEN_INKLING2_STAGE_SYNC` | off | Diagnostic | `lumen_mlx::inkling2::profile::stage_sync` |
 | `LUMEN_JOINT_PREFILL` | on | Optimization | `lumen_mlx::joint_prefill` |
 | `LUMEN_KV_DISK` | on | Optimization | `lumen_mlx::kv_disk::kv_disk_tier` |
@@ -399,6 +400,17 @@ Pick each token's experts in one Metal kernel instead of the composed ops (a sig
  of them, none by more than 1.7 bfloat16 steps (together with the mix kernel 1.06%, up to
  8.7 steps), against 0.9 to 1.3% (up to 7 steps) for the verify blocks that
  `LUMEN_INKLING2_DRAFT` ships on. `=0` restores the composed ops.
+
+### `LUMEN_INKLING2_SLICE_LOOP_PROJECTION`
+
+*Optimization, default on.*
+
+Project the three inputs of a loop revisit on a local layer with the columns each one reads
+ (views of the fused projection's weights) in place of one stacked matmul that computes every
+ column for every input and keeps a third of them. Only for a pass of enough rows that MLX
+ runs the stacked matmul and each of the four as the same plain matmul kernel, so the same
+ bits come out of a third of the work; a decode step and a short tail keep the stack.
+ `=0` keeps the stacked projection.
 
 ### `LUMEN_INKLING2_STAGE_SYNC`
 

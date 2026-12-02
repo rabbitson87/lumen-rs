@@ -2991,4 +2991,79 @@ mod real_checkpoint_tests {
         }
         eprintln!("{compared} logits compared, none differs");
     }
+
+    /// The sliced loop projection (`LoopColumns` in `model.rs`) gives the stacked projection's logits
+    /// to the bit on the real checkpoint, around the row counts where it hands over: the stacked
+    /// matmul and each of the four slices must run MLX's plain matmul kernel, and MLX cuts K of a
+    /// small grid into partitions summed afterwards (`qmm_splitk`), which `QLinear::splits_k` copies.
+    /// Up to 256 rows the grid of the 1,024-column k and v slices is small enough for that, so the
+    /// stack stays; from 257 rows each takes the columns. The last row's logits after a block and
+    /// after a second block continuing it must be the bit the stack gives.
+    #[test]
+    #[ignore = "needs the real checkpoint; set LUMEN_INKLING2_MODEL_DIR"]
+    fn the_sliced_loop_projection_gives_the_stacked_logits_to_the_bit_on_the_real_checkpoint() {
+        let b = backend();
+        let text = include_str!("../../../../docs/maintainer-workflow.md");
+        let ids = b
+            .build_prompt(
+                &[ChatTurn::User(
+                    &text[..(0..=text.len().min(16_000))
+                        .rev()
+                        .find(|&i| text.is_char_boundary(i))
+                        .unwrap()],
+                )],
+                &[],
+                &ResolvedToolChoice::Auto,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(ids.len() >= 1_200, "the prompt has {} tokens", ids.len());
+        let last_row_bits = |logits: mlx_rs::Array| -> Vec<u32> {
+            logits.eval().unwrap();
+            logits
+                .as_slice::<f32>()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect()
+        };
+        let run = |on: bool, rows: usize| -> (Vec<u32>, Vec<u32>, usize) {
+            super::super::model::slice_loop_projection::with(on, || {
+                let before = super::super::model::sliced_projections();
+                let mut cache = b.model.make_cache();
+                let first = b.model.forward(&ids[..rows], &mut cache, true).unwrap();
+                let first = last_row_bits(first);
+                let second = b
+                    .model
+                    .forward(&ids[rows..rows + 40], &mut cache, true)
+                    .unwrap();
+                let second = last_row_bits(second);
+                (
+                    first,
+                    second,
+                    super::super::model::sliced_projections() - before,
+                )
+            })
+        };
+        let mut compared = 0usize;
+        for rows in [32usize, 33, 64, 200, 256, 257, 258, 300, 512, 513, 1_000] {
+            let (off_first, off_second, off_sliced) = run(false, rows);
+            assert_eq!(off_sliced, 0, "{rows} rows: the flag is off");
+            let (on_first, on_second, on_sliced) = run(true, rows);
+            // The second block has 40 rows and keeps the stack, so the count is the first block's.
+            assert_eq!(
+                on_sliced > 0,
+                rows >= 257,
+                "{rows} rows: {on_sliced} sliced projections"
+            );
+            assert_eq!(off_first, on_first, "{rows} rows: the first block's logits");
+            assert_eq!(
+                off_second, on_second,
+                "{rows} rows: the second block's logits"
+            );
+            compared += off_first.len() + off_second.len();
+            eprintln!("{rows} rows: {on_sliced} sliced projections, same to the bit");
+        }
+        eprintln!("{compared} logits compared, none differs");
+    }
 }

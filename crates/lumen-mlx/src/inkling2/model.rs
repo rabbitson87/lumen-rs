@@ -172,6 +172,35 @@ impl QLinear {
             MODE_AFFINE,
         )
     }
+
+    /// Outputs `lo..hi` of this projection as views of its weights (nothing is copied): a row of a
+    /// quantized weight is one output with its own groups, so rows slice cleanly.
+    fn outputs(&self, lo: i32, hi: i32) -> Result<Self> {
+        let view = |a: &Array| -> Result<Array> { Ok(a.try_index((lo..hi, ..))?) };
+        Ok(Self {
+            weight: view(&self.weight)?,
+            scales: view(&self.scales)?,
+            biases: view(&self.biases)?,
+            group_size: self.group_size,
+            bits: self.bits,
+        })
+    }
+
+    /// Whether MLX runs this projection of `rows` rows as a split-K matmul (the K loop cut into
+    /// partitions that are summed afterwards, which changes the order the sums are taken in). A copy
+    /// of `qmm_splitk` in `mlx/backend/metal/quantized.cpp`, which targets 512 threadgroups of
+    /// 32 x 32 outputs and cuts K only into whole groups of 32 or more inputs.
+    fn splits_k(&self, rows: i32) -> bool {
+        let (outputs, packed) = (self.weight.shape()[0], self.weight.shape()[1]);
+        let inputs = packed * 32 / self.bits;
+        let tiles = ((rows + 31) / 32) * ((outputs + 31) / 32);
+        let align = self.group_size.max(32);
+        let mut split = (512 / tiles).max(1).min(inputs / align);
+        while split > 1 && inputs % (split * align) != 0 {
+            split -= 1;
+        }
+        split > 1
+    }
 }
 
 /// The 8-bit affine token embedding: rows are looked up, then dequantized.
@@ -419,10 +448,92 @@ struct LoopCtl {
 
 // ---- attention -------------------------------------------------------------------------------
 
+lumen_flags::flag! {
+    /// Project the three inputs of a loop revisit on a local layer with the columns each one reads
+    /// (views of the fused projection's weights) in place of one stacked matmul that computes every
+    /// column for every input and keeps a third of them. Only for a pass of enough rows that MLX
+    /// runs the stacked matmul and each of the four as the same plain matmul kernel, so the same
+    /// bits come out of a third of the work; a decode step and a short tail keep the stack.
+    /// `=0` keeps the stacked projection.
+    pub(crate) slice_loop_projection {
+        env: "LUMEN_INKLING2_SLICE_LOOP_PROJECTION",
+        default: true,
+        kind: Optimization,
+    }
+}
+
+/// The fewest rows a sliced projection serves. Below a vector limit that depends on the GPU
+/// generation (at most 33) MLX multiplies with a matrix-vector kernel, whose sums run in another
+/// order than the matrix kernel's the stacked matmul (three times the rows) already takes.
+pub(super) const MIN_SLICED_ROWS: i32 = 33;
+
+#[cfg(test)]
+thread_local! {
+    static SLICED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many loop-revisit projections have taken the sliced form on this thread (a test's check that
+/// it served; the flag override is per thread too).
+#[cfg(test)]
+pub(super) fn sliced_projections() -> usize {
+    SLICED.with(std::cell::Cell::get)
+}
+
+/// What each input of a loop revisit reads of a local layer's fused projection, as views of the
+/// same weights: the q input its `q` columns and the tail after `v` (the relative query, the gate and
+/// the sink), the k input its `k` columns, the v input its `v` columns. Every output keeps its own K
+/// loop, so a column's sum is the one the stacked matmul takes.
+struct LoopColumns {
+    q: QLinear,
+    k: QLinear,
+    v: QLinear,
+    tail: QLinear,
+}
+
+impl LoopColumns {
+    /// `cuts` are the fused projection's split points (q | k | v | r | gate | sink), `rows` its width.
+    fn of(in_proj: &QLinear, cuts: &[i32], rows: i32, bag: &mut Bag) -> Result<Self> {
+        let cols = Self {
+            q: in_proj.outputs(0, cuts[0])?,
+            k: in_proj.outputs(cuts[0], cuts[1])?,
+            v: in_proj.outputs(cuts[1], cuts[2])?,
+            tail: in_proj.outputs(cuts[2], rows)?,
+        };
+        // Evaluated with the other weights, on the loading thread.
+        for part in [&cols.q, &cols.k, &cols.v, &cols.tail] {
+            bag.used.extend([
+                part.weight.clone(),
+                part.scales.clone(),
+                part.biases.clone(),
+            ]);
+        }
+        Ok(cols)
+    }
+
+    /// Whether a loop revisit of `rows` rows takes the columns: it is on, a short pass keeps the
+    /// stack, and none of the four slices is split along K, which would sum the K loop in another
+    /// order than the stack's. The stack (three times the rows, every column) has a larger grid than
+    /// any slice, so it is not split when no slice is.
+    fn serves(&self, rows: i32) -> bool {
+        slice_loop_projection::get()
+            && rows >= MIN_SLICED_ROWS
+            && [&self.q, &self.k, &self.v, &self.tail]
+                .into_iter()
+                .all(|part| !part.splits_k(rows))
+    }
+}
+
+/// The rows of an activation: the product of every dimension but the last.
+fn rows_of(x: &Array) -> i32 {
+    x.shape()[..x.ndim().saturating_sub(1)].iter().product()
+}
+
 enum AttnProj {
     /// One fused projection: q | k | v | r | gate | sink, with static short convolutions on k, v.
     Local {
         in_proj: QLinear,
+        /// The columns each input of a loop revisit reads.
+        cols: LoopColumns,
         k_conv: Array,
         v_conv: Array,
     },
@@ -496,19 +607,23 @@ impl Attention {
         let pre = format!("model.layers.{layer}.attn");
         let (proj, cuts) = if sliding {
             let rows = dq + 2 * dkv + dr + dq + nh;
+            let cuts = vec![
+                dq,
+                dq + dkv,
+                dq + 2 * dkv,
+                dq + 2 * dkv + dr,
+                dq + 2 * dkv + dr + dq,
+            ];
+            let in_proj = QLinear::load(bag, quant, &format!("{pre}.in_proj"), rows, h)?;
+            let cols = LoopColumns::of(&in_proj, &cuts, rows, bag)?;
             (
                 AttnProj::Local {
-                    in_proj: QLinear::load(bag, quant, &format!("{pre}.in_proj"), rows, h)?,
+                    in_proj,
+                    cols,
                     k_conv: bag.get_shaped(&format!("{pre}.k_conv"), &[dkv, taps])?,
                     v_conv: bag.get_shaped(&format!("{pre}.v_conv"), &[dkv, taps])?,
                 },
-                vec![
-                    dq,
-                    dq + dkv,
-                    dq + 2 * dkv,
-                    dq + 2 * dkv + dr,
-                    dq + 2 * dkv + dr + dq,
-                ],
+                cuts,
             )
         } else {
             let rows = dq + dr + dq + nh;
@@ -572,10 +687,12 @@ impl Attention {
         let (out, gate, sink) = match &self.proj {
             AttnProj::Local {
                 in_proj,
+                cols,
                 k_conv,
                 v_conv,
             } => {
-                // `srcs`: the projection outputs q and the relative query, k, and v are cut from.
+                // `srcs`: the projection outputs q and the relative query, k, and v are cut from
+                // (the decode kernel reads them; a sliced projection has none and never runs it).
                 let (q, k, v, r, gate, sink, srcs) = match (xk, xv) {
                     (None, None) => {
                         let full = in_proj.apply(xq)?;
@@ -586,7 +703,31 @@ impl Attention {
                         };
                         let (q, k, v, r, gate, sink) =
                             (next()?, next()?, next()?, next()?, next()?, next()?);
-                        (q, k, v, r, gate, sink, [full.clone(), full.clone(), full])
+                        (
+                            q,
+                            k,
+                            v,
+                            r,
+                            gate,
+                            sink,
+                            Some([full.clone(), full.clone(), full]),
+                        )
+                    }
+                    (Some(xk), Some(xv)) if cols.serves(rows_of(xq)) => {
+                        // Each input takes only the columns it reads: a third of the stack's work.
+                        #[cfg(test)]
+                        SLICED.with(|n| n.set(n.get() + 1));
+                        let (q, k, v) = (cols.q.apply(xq)?, cols.k.apply(xk)?, cols.v.apply(xv)?);
+                        let tail = cols.tail.apply(xq)?;
+                        let at = self.cuts[2];
+                        let sections = [self.cuts[3] - at, self.cuts[4] - at];
+                        let mut p = mlx_rs::ops::split_sections(&tail, &sections, -1)?.into_iter();
+                        let mut next = || {
+                            p.next()
+                                .ok_or_else(|| anyhow!("split yielded too few parts"))
+                        };
+                        let (r, gate, sink) = (next()?, next()?, next()?);
+                        (q, k, v, r, gate, sink, None)
                     }
                     (Some(xk), Some(xv)) => {
                         // Looped passes give q, k and v their own inputs; one stacked projection
@@ -614,7 +755,7 @@ impl Attention {
                             (next()?, next()?, next()?, next()?, next()?, next()?);
                         let k = pk.try_index((.., .., self.cuts[0]..self.cuts[1]))?;
                         let v = pv.try_index((.., .., self.cuts[1]..self.cuts[2]))?;
-                        (q, k, v, r, gate, sink, [pq, pk, pv])
+                        (q, k, v, r, gate, sink, Some([pq, pk, pv]))
                     }
                     _ => bail!("a local layer takes either one input or all three"),
                 };
@@ -629,18 +770,22 @@ impl Attention {
                     &self.r_scale,
                     &self.rel_proj,
                 ];
-                let from = [&srcs[0], &srcs[1], &srcs[2]];
+                let from = srcs.as_ref().map(|s| [&s[0], &s[1], &s[2]]);
                 // One launch (and the relative-bias matmul) for a decode-sized pass, bit for bit the
                 // compiled region (`project_kernel.rs`).
-                let out = if fuse.kernels
-                    && tau.is_none()
-                    && project_kernel::enabled()
-                    && project_kernel::serves(&cfg, from, &fixed)
-                {
-                    project_kernel::project_local(&cfg, &self.cuts, from, &fixed)?
-                } else {
-                    let lead = [&q, &k, &v, &r, k_state, v_state, k_conv, v_conv];
-                    self.region(&lead, tau, fuse)?
+                let out = match from {
+                    Some(from)
+                        if fuse.kernels
+                            && tau.is_none()
+                            && project_kernel::enabled()
+                            && project_kernel::serves(&cfg, from, &fixed) =>
+                    {
+                        project_kernel::project_local(&cfg, &self.cuts, from, &fixed)?
+                    }
+                    _ => {
+                        let lead = [&q, &k, &v, &r, k_state, v_state, k_conv, v_conv];
+                        self.region(&lead, tau, fuse)?
+                    }
                 };
                 (out, gate, sink)
             }
@@ -2051,5 +2196,169 @@ mod expert_dispatch_tests {
         // the whole block sorted: the first projection must not skip a sort the second needs.
         let fast = projection(64, 64, 1024);
         assert!(sorts(8, &fast), "the second projection is MLX's");
+    }
+}
+
+#[cfg(test)]
+mod loop_columns_tests {
+    use super::super::expert_kernel::support::{bits, rows_bf16};
+    use super::*;
+
+    /// A quantized projection of `outputs` x `inputs` (the weights are never evaluated by the shape
+    /// tests: only their shapes matter there).
+    fn shaped(outputs: i32, inputs: i32, group_size: i32, bits: i32) -> QLinear {
+        let zeros = |cols: i32| Array::zeros::<u32>(&[outputs, cols]).unwrap();
+        QLinear {
+            weight: zeros(inputs * bits / 32),
+            scales: zeros(inputs / group_size),
+            biases: zeros(inputs / group_size),
+            group_size,
+            bits,
+        }
+    }
+
+    /// The real model's projection shape: 8-bit affine, group 64, 2,304 inputs.
+    fn projection(outputs: i32) -> QLinear {
+        shaped(outputs, 2304, 64, 8)
+    }
+
+    /// The real model's slices of the fused projection (q 3,072 | k 1,024 | v 1,024 | tail 3,480
+    /// columns of 8,600).
+    fn columns(all: &QLinear) -> LoopColumns {
+        LoopColumns {
+            q: all.outputs(0, 3072).unwrap(),
+            k: all.outputs(3072, 4096).unwrap(),
+            v: all.outputs(4096, 5120).unwrap(),
+            tail: all.outputs(5120, 8600).unwrap(),
+        }
+    }
+
+    /// MLX cuts K of a quantized matmul whose grid of 32 x 32 tiles is at most 256 (`qmm_splitk`);
+    /// the real model's slices are such grids up to 256 rows for k and v and 64 rows for q and the
+    /// tail. The expected answers are worked by hand from MLX's rule, not computed by the copy.
+    #[test]
+    fn the_split_k_rule_is_mlxs_on_the_real_models_slices() {
+        let (kv, q, tail, all) = (
+            projection(1024),
+            projection(3072),
+            projection(3480),
+            projection(8600),
+        );
+        assert!(kv.splits_k(256), "8 x 32 tiles: cut in two");
+        assert!(!kv.splits_k(257), "9 x 32 tiles: not cut");
+        assert!(q.splits_k(64) && !q.splits_k(65));
+        assert!(tail.splits_k(64) && !tail.splits_k(65));
+        for rows in [1, 33, 64, 256, 513, 1536] {
+            assert!(!all.splits_k(rows), "the whole projection at {rows} rows");
+        }
+    }
+
+    /// The rest of the rule: a cut must divide K into whole groups of at least 32 inputs, and the
+    /// count is lowered until it does (33 groups of 64 inputs: two parts do not divide it, three do),
+    /// and 4-bit weights of group 32 pack differently.
+    #[test]
+    fn the_split_k_rule_lowers_the_cut_until_it_divides_k() {
+        let odd = shaped(1024, 2112, 64, 8);
+        assert!(
+            !odd.splits_k(256),
+            "2 parts of 1,056 inputs: not whole groups of 64"
+        );
+        assert!(odd.splits_k(64), "8 parts asked for, 3 divide 33 groups");
+        let four_bit = shaped(1024, 2304, 32, 4);
+        assert!(four_bit.splits_k(256) && !four_bit.splits_k(257));
+        let one_group = shaped(1024, 64, 64, 8);
+        assert!(!one_group.splits_k(1), "K is one group: nothing to cut");
+    }
+
+    /// The columns serve a pass only from the row count where every slice runs the plain matmul:
+    /// not a decode step, not a short tail chunk, not with the flag off.
+    #[test]
+    fn the_columns_serve_only_passes_of_enough_rows() {
+        let cols = columns(&projection(8600));
+        for rows in [1, 16, 32, 33, 64, 200, 256] {
+            assert!(!cols.serves(rows), "{rows} rows keep the stack");
+        }
+        for rows in [257, 300, 512, 513, 4394] {
+            assert!(cols.serves(rows), "{rows} rows take the columns");
+        }
+        slice_loop_projection::with(false, || {
+            assert!(!cols.serves(512), "the flag is off");
+        });
+    }
+
+    /// The real model's fused projection with random 8-bit weights, in `dtype`.
+    fn real_projection(dtype: Dtype) -> QLinear {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let words: Vec<u32> = (0..8600 * 576).map(|_| next() as u32).collect();
+        let mut small = |spread: f32, shift: f32| -> Array {
+            let v: Vec<f32> = (0..8600 * 36)
+                .map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * spread + shift)
+                .collect();
+            Array::from_slice(&v, &[8600, 36]).as_dtype(dtype).unwrap()
+        };
+        QLinear {
+            weight: Array::from_slice(&words, &[8600, 576]),
+            scales: small(0.02, 0.02),
+            biases: small(0.4, 0.0),
+            group_size: 64,
+            bits: 8,
+        }
+    }
+
+    /// How many values of each of the four slices differ in a bit from the same columns of the
+    /// stacked projection of `rows` rows (activations over a wide range of magnitudes, so that a
+    /// K loop summed in another order moves bits).
+    fn moved_bits(all: &QLinear, cols: &LoopColumns, rows: i32, dtype: Dtype) -> [usize; 4] {
+        let x = |seed| rows_bf16(seed, &[1, rows, 2304]).as_dtype(dtype).unwrap();
+        let (xq, xk, xv) = (x(1), x(2), x(3));
+        let stacked = mlx_rs::ops::concatenate_axis(&[&xq, &xk, &xv], 0).unwrap();
+        let parts = mlx_rs::ops::split(all.apply(&stacked).unwrap(), 3, 0).unwrap();
+        let moved = |stack: &Array, from: i32, to: i32, slice: &QLinear, input: &Array| {
+            let want = bits(&stack.try_index((.., .., from..to)).unwrap());
+            let got = bits(&slice.apply(input).unwrap());
+            assert_eq!(want.len(), got.len());
+            want.iter().zip(&got).filter(|(a, b)| a != b).count()
+        };
+        [
+            moved(&parts[0], 0, 3072, &cols.q, &xq),
+            moved(&parts[1], 3072, 4096, &cols.k, &xk),
+            moved(&parts[2], 4096, 5120, &cols.v, &xv),
+            moved(&parts[0], 5120, 8600, &cols.tail, &xq),
+        ]
+    }
+
+    /// On the real model's shapes and a real GPU (no checkpoint): wherever the columns serve a pass,
+    /// every slice is the stacked projection's bits, in the activation dtype of the model (bfloat16)
+    /// and in float32, where a K loop summed in another order shows in most values. And the test
+    /// can see the hazard it guards: at 256 rows MLX cuts K of the 1,024-column k slice into two
+    /// parts, and the float32 slice is not the stack's bits. If that last check ever fails, MLX no
+    /// longer cuts K there and `QLinear::splits_k` is stale (only costing speed).
+    #[test]
+    fn the_columns_give_the_stacks_bits_on_the_real_models_shapes() {
+        for dtype in [Dtype::Bfloat16, Dtype::Float32] {
+            let all = real_projection(dtype);
+            let cols = columns(&all);
+            for rows in [257, 258, 300, 513] {
+                assert!(cols.serves(rows), "{rows} rows must take the columns");
+                assert_eq!(
+                    moved_bits(&all, &cols, rows, dtype),
+                    [0; 4],
+                    "{dtype:?}, {rows} rows: a slice differs from the stack"
+                );
+            }
+        }
+        let all = real_projection(Dtype::Float32);
+        let cols = columns(&all);
+        assert!(!cols.serves(256));
+        assert!(
+            moved_bits(&all, &cols, 256, Dtype::Float32)[1] > 0,
+            "256 rows: the k slice, cut along K by MLX, should not be the stack's bits"
+        );
     }
 }

@@ -1421,6 +1421,70 @@ fn the_band_mask_kernel_gives_the_logits_the_composed_mask_gives() {
     }
 }
 
+/// A loop revisit on a local layer projects each input with the columns it reads and not with one
+/// stacked matmul of every column (`LoopColumns` in `model.rs`), and gives the stack's logits to
+/// the bit: blocks of rows, a second block after earlier keys, then single tokens, with the
+/// bf16 rounding of the loop controllers off and on. A block of `MIN_SLICED_ROWS` rows takes the
+/// columns and one row fewer keeps the stack, so does a decode step and a run with the flag off.
+#[test]
+fn the_sliced_loop_projection_gives_the_stacked_logits_to_the_bit() {
+    let base = prompt_ids(&reference("outputs.safetensors"));
+    let ids = |n: usize| -> Vec<u32> { (0..n).map(|i| base[i % base.len()]).collect() };
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    // 33 is above every GPU generation's vector limit in MLX (at most 33): written here as a number so
+    // that lowering the constant fails this test.
+    let min = 33usize;
+    assert_eq!(super::model::MIN_SLICED_ROWS as usize, min);
+    for (label, model) in [
+        ("replica", load_replica()),
+        ("rounded replica", load_replica_rounded()),
+    ] {
+        let run = |on: bool| {
+            super::model::slice_loop_projection::with(on, || {
+                let mut cache = model.make_cache();
+                let mut sliced = Vec::new();
+                let mut step = |tokens: Vec<u32>| {
+                    let before = super::model::sliced_projections();
+                    let logits = host_f32(&model.forward(&tokens, &mut cache, true).unwrap());
+                    sliced.push(super::model::sliced_projections() - before);
+                    bits(&logits)
+                };
+                let mut out = vec![step(ids(48)), step(ids(40))];
+                out.push(step(ids(min - 1)));
+                out.push(step(ids(min)));
+                for t in ids(3) {
+                    out.push(step(vec![t]));
+                }
+                (out, sliced)
+            })
+        };
+        let (off, off_sliced) = run(false);
+        assert!(
+            off_sliced.iter().all(|&n| n == 0),
+            "{label}: the stack was off the columns while the flag was off: {off_sliced:?}"
+        );
+        let (on, on_sliced) = run(true);
+        assert!(
+            on_sliced[0] > 0 && on_sliced[1] > 0,
+            "{label}: a block of rows never took the columns: {on_sliced:?}"
+        );
+        assert_eq!(
+            on_sliced[2],
+            0,
+            "{label}: {} rows took the columns",
+            min - 1
+        );
+        assert_eq!(on_sliced[3], on_sliced[0], "{label}: {min} rows");
+        assert!(
+            on_sliced[4..].iter().all(|&n| n == 0),
+            "{label}: a decode step took the columns: {on_sliced:?}"
+        );
+        for (n, (a, b)) in off.iter().zip(&on).enumerate() {
+            assert_eq!(a, b, "{label}: step {n}'s logits differ");
+        }
+    }
+}
+
 /// The replica with other clip thresholds in its config: the same shapes and weights, other
 /// constants for the compiled projection regions. The directory lives as long as the returned guard.
 fn load_replica_with_clips(qk: f32, rel: f32) -> (Inkling2Model, tempfile::TempDir) {

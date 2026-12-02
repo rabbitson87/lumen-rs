@@ -4740,6 +4740,100 @@ static DEFECTS: &[Defect] = &[
         )],
         ..PLAIN
     },
+    Defect {
+        name: "inkling2-sliced-projection-ignores-the-flag",
+        symptom: "`LUMEN_INKLING2_SLICE_LOOP_PROJECTION=0` did not keep the stacked projection, so the flag that restores it (and the A/B against it) did nothing",
+        revert: &[Mutation {
+            path: MLX,
+            find: "slice_loop_projection::get()",
+            replace: "true /* defect: ignores the flag */",
+        }],
+        guards: &[
+            mlx("inkling2::tests::the_sliced_loop_projection_gives_the_stacked_logits_to_the_bit"),
+            mlx(
+                "inkling2::model::loop_columns_tests::the_columns_serve_only_passes_of_enough_rows",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sliced-projection-takes-short-passes",
+        symptom: "a decode step and a short tail chunk took the sliced columns, where MLX multiplies them with a matrix-vector kernel whose sums run in another order than the stack's",
+        revert: &[Mutation {
+            path: MLX,
+            find: "rows >= MIN_SLICED_ROWS",
+            replace: "rows >= 0 /* defect: any pass */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_sliced_loop_projection_gives_the_stacked_logits_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sliced-projection-ignores-split-k",
+        symptom: "a pass whose slices MLX cuts along K took the sliced columns, so a K loop was summed in partitions and the logits moved by rounding with nothing failing but the real checkpoint",
+        revert: &[Mutation {
+            path: MLX,
+            find: ".all(|part| !part.splits_k(rows))",
+            replace: ".all(|_| true /* defect: a slice may be split along K */)",
+        }],
+        guards: &[mlx(
+            "inkling2::model::loop_columns_tests::the_columns_serve_only_passes_of_enough_rows",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sliced-projection-split-k-target-is-off",
+        symptom: "the copy of MLX's split-K rule used another threadgroup target than MLX's, so the columns served passes MLX cuts along K (or kept the stack where it does not)",
+        revert: &[Mutation {
+            path: MLX,
+            find: "(512 / tiles)",
+            replace: "(256 / tiles) /* defect: half MLX's target */",
+        }],
+        guards: &[mlx(
+            "inkling2::model::loop_columns_tests::the_split_k_rule_is_mlxs_on_the_real_models_slices",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sliced-projection-k-reads-the-v-columns",
+        symptom: "the k input was projected with the v columns, so every loop revisit's keys were wrong",
+        revert: &[Mutation {
+            path: MLX,
+            find: "k: in_proj.outputs(cuts[0], cuts[1])?,",
+            replace: "k: in_proj.outputs(cuts[1], cuts[2])?, // defect: k reads v's columns",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_sliced_loop_projection_gives_the_stacked_logits_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sliced-projection-k-reads-the-q-input",
+        symptom: "the k columns were applied to the q input in place of the k input, so a revisit's keys came from the wrong stream",
+        revert: &[Mutation {
+            path: MLX,
+            find: "cols.k.apply(xk)?",
+            replace: "cols.k.apply(xq)? /* defect: the q input */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_sliced_loop_projection_gives_the_stacked_logits_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sliced-projection-cuts-the-tail-wrong",
+        symptom: "the tail columns (relative query, gate, sink) were cut at the wrong place, so the gate and the sink read the wrong columns",
+        revert: &[Mutation {
+            path: MLX,
+            find: "let sections = [self.cuts[3] - at, self.cuts[4] - at];",
+            replace: "let sections = [self.cuts[3] - at, self.cuts[3] - at + 1]; // defect: the gate is one column",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_sliced_loop_projection_gives_the_stacked_logits_to_the_bit",
+        )],
+        ..PLAIN
+    },
 ];
 
 /// The file each mutation edits. `Mutation::path` names the source *directory*
@@ -4979,6 +5073,7 @@ fn file_for(defect: &Defect, m: &Mutation) -> PathBuf {
         | (_, "inkling2-prefill-flag-is-ignored")
         | (_, "inkling2-prefill-compiles-every-chunk-length") => "inkling2/fused.rs",
         (_, n) if n.starts_with("inkling2-mask-kernel-") => "inkling2/mask_kernel.rs",
+        (_, n) if n.starts_with("inkling2-sliced-projection-") => "inkling2/model.rs",
         _ => unreachable!("no file mapped for {}", defect.name),
     };
     repo_root().join(m.path).join(leaf)
