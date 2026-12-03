@@ -20,9 +20,14 @@ value → on.
 | `LUMEN_GEMMA4_FUSE_ROUTER` | on | Optimization | `lumen_mlx::gemma4_moe::imp::fuse_router` |
 | `LUMEN_GEMMA4_FUSE_ROUTING_EXPERTS` | on | Optimization | `lumen_mlx::gemma4_moe::imp::fuse_routing_experts` |
 | `LUMEN_GEMMA4_FUSE_SOFTCAP` | on | Optimization | `lumen_mlx::gemma4_moe::imp::fuse_softcap` |
+| `LUMEN_GEMMA4_LM_HEAD_4BIT` | off | Behavior | `lumen_mlx::gemma4_lm_head::lm_head_4bit` |
+| `LUMEN_GEMMA4_NORM_KERNELS` | on | Optimization | `lumen_mlx::gemma4_norm_kernels::norm_kernels` |
 | `LUMEN_GEMMA4_PREFILL_CHUNK_LOG` | off | Diagnostic | `lumen_mlx::gemma4_moe::imp::prefill_chunk_log` |
+| `LUMEN_GEMMA4_QKV_KERNEL` | on | Optimization | `lumen_mlx::gemma4_qkv_kernel::qkv_kernel` |
 | `LUMEN_GEMMA4_QUANT_KV_FUSED_ATTN` | on | Behavior | `lumen_mlx::gemma4_moe::imp::quant_kv_fused_attn` |
 | `LUMEN_GEMMA4_QUANT_KV_PREFILL_DEQUANT` | on | Behavior | `lumen_mlx::gemma4_moe::imp::quant_kv_prefill_dequant` |
+| `LUMEN_GEMMA4_ROUTE_KERNEL` | off | Optimization | `lumen_mlx::gemma4_route_kernel::route_kernel` |
+| `LUMEN_GEMMA4_STAGE_SYNC` | off | Diagnostic | `lumen_mlx::gemma4_moe::imp::stage_sync` |
 | `LUMEN_INKLING2_CONV_KERNEL` | on | Optimization | `lumen_mlx::inkling2::conv_kernel::kernel` |
 | `LUMEN_INKLING2_DRAFT` | on | Behavior | `lumen_mlx::inkling2::backend::inkling2_draft` |
 | `LUMEN_INKLING2_EARLY_EVAL` | on | Optimization | `lumen_mlx::inkling2::early_eval::early` |
@@ -150,6 +155,9 @@ Fuse the expert gather + GLU. Output-identical.
 Fuse the per-layer epilogue. Default OFF — opt-in; land path is enable,
  measure, promote if positive.
 
+ The norm kernels (`LUMEN_GEMMA4_NORM_KERNELS`, on by default) compute the epilogue
+ themselves, so while this is on every pass keeps the composed ops, where the slot runs.
+
 ### `LUMEN_GEMMA4_FUSE_NORM_ROUTING_EXPERTS`
 
 *Optimization, default off.*
@@ -157,12 +165,19 @@ Fuse the per-layer epilogue. Default OFF — opt-in; land path is enable,
 Fold the pre/post norms into the fused routing+experts path. Default OFF —
  opt-in; land path is enable, measure, promote if positive.
 
+ The norm kernels (`LUMEN_GEMMA4_NORM_KERNELS`, on by default) compute these norms
+ themselves, so while this is on every pass keeps the composed ops, where the slot runs
+ (on affine 4-bit experts; other experts keep the composed ops without it).
+
 ### `LUMEN_GEMMA4_FUSE_PRE_POST_NORM_DENSE_MLP`
 
 *Optimization, default off.*
 
 Fold the pre/post RMSNorm into the dense-MLP fusion. Default OFF — opt-in;
  land path is enable, measure, promote if positive.
+
+ The norm kernels (`LUMEN_GEMMA4_NORM_KERNELS`, on by default) compute these norms
+ themselves, so while this is on every pass keeps the composed ops, where the slot runs.
 
 ### `LUMEN_GEMMA4_FUSE_ROUTER`
 
@@ -185,6 +200,54 @@ Fuse routing into the expert dispatch, replacing the two-slot
 
 Fuse the attention logit softcap. Output-identical.
 
+### `LUMEN_GEMMA4_LM_HEAD_4BIT`
+
+*Behavior, default off.*
+
+Compute Gemma 4's logits from a 4-bit copy of the tied LM head instead of the
+ embedding table itself. Off by default: the build it applies to keeps an 8-bit embedding
+ for quality (the catalog's qmax tier). The 4-bit builds already read a 4-bit head — their
+ embedding is 4-bit (`mlx-community/gemma-4-26b-a4b-it-nvfp4` and the smin tier: nvfp4;
+ `mlx-community/gemma-4-26b-a4b-it-4bit`: affine) — so for them this flag changes nothing. The copy (`LM_HEAD_4BIT_FORMAT`, affine 4-bit group
+ 32) is built at load from an embedding of more than 4 bits; a bf16 or already 4-bit
+ embedding gets no copy and keeps its head, and so does a checkpoint whose critical-logit
+ correction sidecar is applied (`LUMEN_GEMMA4_CRITICAL_LOGIT_CORRECTION`; the corrections
+ are fitted to its own head). A copy that fails to build leaves the head as it is.
+
+ On gemma-4-26b-a4b NVFP4 (embedding affine 8-bit group 64, 262,144 × 2,816) the head
+ reads 784 MB a decode step and the copy 461 MB: −1.10 ms of a 15.7 ms step (−7.0%,
+ in-process ABBA). Against the 8-bit head over 22,517 teacher-forced positions of 11 texts
+ it agrees on the top token 92.6% of the time, mean KL 0.032, perplexity +1.2% (group 64:
+ 91.5%, 0.046, +3.5%; NVFP4: 91.5%, 0.044, +0.5%). GSM8K 0-39: 37/40 against the 8-bit
+ head's 37/40, and 45 tool calls over the fixed agent tasks with no syntax, schema or path
+ error. Measured with `examples/gemma4_lm_head_quality.rs`.
+
+ The embedding lookup keeps reading the 8-bit table, so the copy is 461 MB of memory on
+ top. Built 16,384 rows at a time (92 MB of bf16 a chunk; joining the chunks holds the
+ copy twice for a moment), which makes the load about 0.2 s longer.
+
+ Read per step, so `examples/gemma4_profile.rs --ab LUMEN_GEMMA4_LM_HEAD_4BIT` can flip it
+ between blocks; the copy exists only if the flag was on at load.
+
+### `LUMEN_GEMMA4_NORM_KERNELS`
+
+*Optimization, default on.*
+
+Run the norm-and-residual glue of each Gemma 4 decoder layer as two Metal kernels: after
+ the attention (post-attention norm, residual add, and the input norms of the dense MLP, the
+ router and the experts) and at the end of the layer (both branches' output norms, their
+ sum, the feed-forward norm, the residual add, the layer scalar and the next layer's input
+ norm). Twelve dispatches a layer become two. Bit for bit what the composed ops give.
+ Decode-sized passes only (an MTP verify block too); a prefill chunk keeps the composed ops.
+ So does every pass while one of the opt-in slots that fold a norm of this glue is on
+ (`LUMEN_GEMMA4_FUSE_PRE_POST_NORM_DENSE_MLP`, `LUMEN_GEMMA4_FUSE_NORM_ROUTING_EXPERTS`,
+ `LUMEN_GEMMA4_FUSE_LAYER_EPILOGUE`): the kernels compute those norms themselves, so under
+ them the slot would never run.
+
+ On by default: a decode token 0.45 ms (2.8%) faster on gemma-4-26b-a4b NVFP4 (M3 Max,
+ 12 same-process ABBA blocks, paired standard error 0.017 ms), 301 fewer dispatches a token,
+ the same continuation in 48 of 48 runs. `=0` restores the composed ops.
+
 ### `LUMEN_GEMMA4_PREFILL_CHUNK_LOG`
 
 *Diagnostic, default off.*
@@ -195,6 +258,19 @@ Log each chunked-prefill chunk's wall time and MLX memory (active,
  costs as the context grows. The last chunk is evaluated too, so the
  returned logits are no longer lazy; every chunk already ends in an
  eval, so no barrier is added inside a forward.
+
+### `LUMEN_GEMMA4_QKV_KERNEL`
+
+*Optimization, default on.*
+
+Run the Gemma 4 attention's q/k/v norms and RoPE as one Metal kernel on a one-row decode
+ pass: five dispatches a layer become one. Bit for bit what `rms_norm` and `rope` give.
+ Every KV-cache kind takes its output; a verify block or a prefill chunk keeps the composed
+ ops.
+
+ On by default: a decode token 0.25 ms (1.6%) faster on gemma-4-26b-a4b NVFP4 (M3 Max,
+ 20 same-process ABBA blocks, every block faster, paired standard error 0.028 ms), 120 fewer
+ dispatches a token, the same continuation in 80 of 80 runs. `=0` restores the composed ops.
 
 ### `LUMEN_GEMMA4_QUANT_KV_FUSED_ATTN`
 
@@ -229,6 +305,35 @@ Run quantized-KV prefill (queries of more than one token) through
  bf16 KV it matches the quantized path it replaces: 90.64% vs 90.88%
  at 4 bits, 95.40% vs 94.74% at 8 (`examples/gemma4_kv_quality.rs`).
  `=0` restores the quantized matmuls.
+
+### `LUMEN_GEMMA4_ROUTE_KERNEL`
+
+*Optimization, default off.*
+
+Pick each token's experts and weigh them in one Metal kernel (the top-k, the chosen
+ scores' softmax and the per-expert scale): five dispatches a layer become one. Bit for bit
+ what `argpartition` and the routing tail give, in the same order. Runs inside the
+ decoder layers' kernel path, so it takes effect with `LUMEN_GEMMA4_NORM_KERNELS`;
+ decode-sized passes only.
+
+ Off: 120 fewer dispatches a token and the same continuation in every run on
+ gemma-4-26b-a4b NVFP4, but only 0.06 ms a token faster, at 1.9 paired standard errors (16
+ same-process ABBA blocks on a quiet machine), where the q/k/v kernel, removing as many
+ dispatches, is 0.25 ms. The kernel itself is the cost: a GPU shader timeline shows it
+ running 7.1 µs a call, against the 9.3 µs sort plus the softmax, gather and multiply it
+ replaces, because one threadgroup ranks every expert against every other. A decode step's
+ kernels run one at a time, so that time is the step's. A top-k of `k` rounds of `simd_max`
+ would be the faster shape. Bit for bit on an affine 4-bit checkpoint too, where the
+ experts run in their compile slot with the combine outside it.
+
+### `LUMEN_GEMMA4_STAGE_SYNC`
+
+*Diagnostic, default off.*
+
+Evaluate every Gemma 4 decode step stage by stage (embed, attention projections, norms
+ and RoPE, cache, SDPA, the two feed-forward branches, router, experts, epilogue, head)
+ and record each stage's build time, evaluation time and MLX's primitive and dispatch
+ counts. Costs a sync per stage; for diagnosis only (`examples/gemma4_profile.rs`).
 
 ### `LUMEN_INKLING2_CONV_KERNEL`
 

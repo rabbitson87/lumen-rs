@@ -251,7 +251,7 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         label: "Gemma 4 — Quality-Max (NVFP4 hybrid)",
         approx_size_gb: 16,
         min_ram_gb: 22,
-        notes: "**Quality tier** — NVFP4 base + 8-bit tied embed_tokens + 8-bit attention on the last 13 layers. Lower perplexity than the base (53.9 vs 56.5) and the closest token agreement of any variant — a refined NVFP4. Best for: output quality, tool-calling / agentic robustness, thinking-mode tasks. GSM8K 84% (base 88%, within noise). ~16 GB, ~60 tok/s decode. Pair with `LUMEN_GEMMA4_GRAMMAR_LARK=1` for structural tool-call enforcement.",
+        notes: "**Quality tier** — NVFP4 base + 8-bit tied embed_tokens + 8-bit attention on the last 13 layers. Lower perplexity than the base (53.9 vs 56.5) and the closest token agreement of any variant — a refined NVFP4. Best for: output quality, tool-calling / agentic robustness, thinking-mode tasks. GSM8K 84% (base 88%, within noise). ~16 GB, ~60 tok/s decode. Pair with `LUMEN_GEMMA4_GRAMMAR_LARK=1` for structural tool-call enforcement. `LUMEN_GEMMA4_LM_HEAD_4BIT=1` reads a 4-bit copy of the output head instead: about 7% faster decode for 92.6% top-token agreement with the 8-bit head (+0.46 GB).",
     },
     RecommendedModel {
         // Size-min derivation: the MoE experts (the size bulk) re-quantized to
