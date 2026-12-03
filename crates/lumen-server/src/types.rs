@@ -90,7 +90,11 @@ pub struct ChatCompletionRequest {
     /// `"minimal"` / `"none"` / `"low"` / `"medium"` / `"high"`. Any value
     /// other than `minimal`/`none` enables thinking on supported families
     /// (Gemma 4, Qwen 3.5).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "effort_spelling"
+    )]
     pub reasoning_effort: Option<String>,
     /// vLLM / SGLang convention for chat-template-controlled thinking
     /// toggles (Qwen3, DeepSeek-R1, …). Sent as `extra_body` from the
@@ -193,6 +197,7 @@ impl ChatCompletionRequest {
             presence_penalty: self.presence_penalty,
             frequency_penalty: self.frequency_penalty,
             stop: stop_field_vec(&self.stop),
+            reasoning_effort_raw: self.reasoning_effort.clone(),
             parallel_tool_calls: self.parallel_tool_calls,
             // Only meaningful when thinking is actually on — the upstream
             // template gates its whole effort block on `enable_thinking`. The
@@ -279,16 +284,36 @@ impl ChatCompletionRequest {
             }
         }
         if let Some(eff) = self.reasoning_effort.as_deref() {
-            return !matches!(
-                eff.trim().to_ascii_lowercase().as_str(),
-                "minimal" | "none" | "off" | "disabled" | ""
-            );
+            let eff = eff.trim().to_ascii_lowercase();
+            // A number is a level (Inkling 2 reads one up to 0.99): 0 is no reasoning.
+            let zero = eff.parse::<f32>().is_ok_and(|level| level <= 0.0);
+            return !zero && !matches!(eff.as_str(), "minimal" | "none" | "off" | "disabled" | "");
         }
         if self.thinking {
             return true;
         }
         backend_default_on
     }
+}
+
+/// `reasoning_effort` as the text the rest of the server reads. A number (`0.5`) is a level, as the
+/// OpenAI field never is but Inkling 2's template takes one, and is kept as its spelling.
+fn effort_spelling<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Spelling {
+        Text(String),
+        Number(serde_json::Number),
+    }
+    Ok(
+        Option::<Spelling>::deserialize(deserializer)?.map(|value| match value {
+            Spelling::Text(text) => text,
+            Spelling::Number(number) => number.to_string(),
+        }),
+    )
 }
 
 /// Detect imatrix-AWQ-quantized builds by id substring. The Lumen-shipped
@@ -836,12 +861,14 @@ pub fn refusal_message(msg: &str) -> String {
 }
 
 /// The status an inference failure goes out with: 400 for a prompt the size
-/// guard refused — the client's to fix, and one an SDK must not retry the way
-/// it retries a 5xx — and 500 for everything else.
+/// guard refused or a request the backend cannot serve (`UnsupportedRequest`: a
+/// field or an input it does not implement) — the client's to fix, and ones an
+/// SDK must not retry the way it retries a 5xx — and 500 for everything else.
 pub fn inference_error_status(e: &anyhow::Error) -> u16 {
-    if e.chain()
-        .any(|cause| cause.is::<crate::engine::PromptTooLarge>())
-    {
+    if e.chain().any(|cause| {
+        cause.is::<crate::engine::PromptTooLarge>()
+            || cause.is::<lumen_mlx::chat_io::UnsupportedRequest>()
+    }) {
         400
     } else {
         500
@@ -1022,6 +1049,7 @@ impl CompletionRequest {
             presence_penalty: self.presence_penalty,
             frequency_penalty: self.frequency_penalty,
             stop: stop_field_vec(&self.stop),
+            reasoning_effort_raw: None,
             // /v1/completions has no tools, so no tool-call count to cap.
             parallel_tool_calls: None,
             // Raw-prompt completions bypass the chat template entirely, so
@@ -1044,6 +1072,7 @@ impl AnthropicRequest {
             presence_penalty: None,
             frequency_penalty: None,
             stop: self.stop_sequences.clone().unwrap_or_default(),
+            reasoning_effort_raw: None,
             // Anthropic hangs the knob off `tool_choice`, inverted.
             parallel_tool_calls: self
                 .tool_choice
@@ -2190,6 +2219,26 @@ mod tool_calling_serde {
     }
 
     #[test]
+    fn a_numeric_reasoning_effort_is_a_level_and_zero_is_none() {
+        let level = |v: serde_json::Value| -> ChatCompletionRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": "x",
+                "messages": [],
+                "reasoning_effort": v,
+            }))
+            .expect("a number is accepted")
+        };
+        let half = level(serde_json::json!(0.5));
+        assert_eq!(half.reasoning_effort.as_deref(), Some("0.5"));
+        assert!(half.enable_thinking());
+        let zero = level(serde_json::json!(0));
+        assert_eq!(zero.reasoning_effort.as_deref(), Some("0"));
+        assert!(!zero.enable_thinking());
+        let none = level(serde_json::Value::Null);
+        assert_eq!(none.reasoning_effort, None);
+    }
+
+    #[test]
     fn openai_chat_template_kwargs_overrides_thinking() {
         // Even if `thinking: true` and `reasoning_effort: "high"` would
         // both enable, vLLM-style explicit override wins.
@@ -2324,6 +2373,40 @@ mod reasoning_effort_wiring_tests {
 
     fn req(json: serde_json::Value) -> ChatCompletionRequest {
         serde_json::from_value(json).expect("request parses")
+    }
+
+    #[test]
+    fn the_effort_as_spelled_reaches_the_overrides_even_when_it_turns_thinking_off() {
+        // Qwen's three levels cannot say these; Inkling 2 reads the spelling itself.
+        for sent in ["minimal", "none", "high", "max", "0.5"] {
+            let r = req(serde_json::json!({
+                "model": "q",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": sent,
+            }));
+            assert_eq!(
+                r.sampling_overrides().reasoning_effort_raw.as_deref(),
+                Some(sent)
+            );
+        }
+        let none = req(serde_json::json!({
+            "model": "q",
+            "messages": [{"role": "user", "content": "hi"}],
+        }));
+        assert_eq!(none.sampling_overrides().reasoning_effort_raw, None);
+    }
+
+    #[test]
+    fn a_request_the_backend_cannot_serve_is_a_400_not_a_500() {
+        let unsupported: anyhow::Error =
+            lumen_mlx::chat_io::UnsupportedRequest("no images".into()).into();
+        assert_eq!(inference_error_status(&unsupported), 400);
+        let wrapped = unsupported.context("chat");
+        assert_eq!(inference_error_status(&wrapped), 400);
+        assert_eq!(
+            inference_error_status(&anyhow::anyhow!("a Metal failure")),
+            500
+        );
     }
 
     #[test]

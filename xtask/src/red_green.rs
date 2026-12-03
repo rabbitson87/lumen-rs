@@ -141,6 +141,15 @@ const fn srv_checkpoint_test(target: &'static str, filter: &'static str) -> Guar
     }
 }
 
+/// `lumen-mlx` lib guard built in release: a test that generates gigabytes of random weights on
+/// the host spends minutes doing it in a debug build.
+const fn mlx_release(filter: &'static str) -> Guard {
+    Guard {
+        release: true,
+        ..mlx(filter)
+    }
+}
+
 /// `lumen-mlx` lib guard over a real checkpoint: release, since a debug forward
 /// over thousands of tokens takes minutes. Pair with `needs_checkpoint`.
 const fn mlx_checkpoint(filter: &'static str) -> Guard {
@@ -156,6 +165,15 @@ const fn mlx_oldest_metal(filter: &'static str) -> Guard {
     Guard {
         release: true,
         env: &[("MLX_METAL_LANGUAGE_VERSION", "3.1")],
+        ..mlx(filter)
+    }
+}
+
+/// `lumen-mlx` lib guard run with the prefill mask kernel off, so a block of any length builds its
+/// mask from the composed ops (the kernel's oracle, and what a decode-sized block always uses).
+const fn mlx_composed_mask(filter: &'static str) -> Guard {
+    Guard {
+        env: &[("LUMEN_INKLING2_MASK_KERNEL", "0")],
         ..mlx(filter)
     }
 }
@@ -2764,6 +2782,2612 @@ static DEFECTS: &[Defect] = &[
         }],
         guards: &[mlx(
             "stage_profile::tests::marks_after_the_pass_drops_are_not_recorded",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-conv-state-dropped",
+        symptom: "the short convolutions' key state was not carried from one pass to the next, so a decode step or the second chunk of a prefill convolved the new keys with zeros instead of the tokens before them: the first pass was exact and every later one drifted, the logits of a long prompt fed in chunks differed from the same prompt fed at once",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "Some(next_conv_state(&p.k_window, taps)?),",
+            replace: "None, // defect: the key convolution's state is dropped",
+        }],
+        guards: &[
+            mlx("inkling2::tests::prefill_then_single_token_decode_matches_the_reference"),
+            mlx("inkling2::tests::chunked_prefill_matches_a_single_prefill"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-decode-without-sinks",
+        symptom: "a decode step attended without the layer's attention sinks, so single-token steps put the sink's share of the softmax on the real keys: the prefill matched the reference and every generated token after it was a little off, which showed only in the continuation",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/ops.rs",
+            find: "Some(&sinks),",
+            replace: "None::<&Array>, // defect: the sinks are left out of a decode step",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-log-scaling-ignores-the-cache-offset",
+        symptom: "the global layers' log scaling of the queries was computed from position zero on every pass instead of from the tokens already cached, so a decode step or a later chunk scaled its queries as if it were at the start of the prompt",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "log_tau(cache.kv.offset(), length as usize)",
+            replace: "log_tau(0, length as usize) /* defect: always from the start */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-bank-keeps-the-first-core-block",
+        symptom: "the message bank the next loop pass reads included the core's first block, which every pass rebuilds, instead of the blocks the last pass wrote after it: passes 2 and 3 of the looped layers mixed in a stale message and the logits were wrong from the first prompt",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "blocks.list[prelude_blocks.list.len() + 1..]",
+            replace: "blocks.list[prelude_blocks.list.len()..] /* defect */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_full_prefill_matches_the_reference_logits",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-window-one-token-too-wide",
+        symptom: "the sliding window of a local layer let a token see one more token than the window holds (`<=` for `<`): invisible while a prompt is shorter than the window, wrong from the first token past it",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/ops.rs",
+            find: "mlx_rs::ops::lt(&dist, Array::from_int(window))?",
+            replace: "mlx_rs::ops::le(&dist, Array::from_int(window))? /* defect: one too wide */",
+        }],
+        guards: &[mlx_composed_mask(
+            "inkling2::tests::a_full_prefill_matches_the_reference_logits",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-effort-before-the-system-messages",
+        symptom: "the thinking-effort message was written before the first message of any kind instead of after the leading system messages, so a conversation with a system prompt rendered a prompt the model was not trained on (Hugging Face's rendering of the template put it after them)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/chat.rs",
+            find: "if !effort_emitted && !matches!(turn, ChatTurn::System(_)) {",
+            replace: "if !effort_emitted { // defect: ahead of the system messages",
+        }],
+        guards: &[mlx(
+            "inkling2::chat::tests::every_golden_prompt_is_what_the_template_renders",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-reuse-takes-the-whole-prompt",
+        symptom: "a retained conversation could be reused up to the whole of a repeated prompt, leaving no token to feed, so there were no logits for the next token and the request had nothing to sample from",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/backend.rs",
+            find: ".filter(|&len| len > 0 && len < new.len() && len <= seen.len())",
+            replace: ".filter(|&len| len > 0 && len <= new.len() && len <= seen.len()) // defect: may take the whole prompt",
+        }],
+        guards: &[mlx(
+            "inkling2::backend::tests::a_point_is_reusable_when_its_tokens_are_a_proper_prefix_of_the_new_prompt",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-vision-tower-runs-in-float32",
+        symptom: "the vision tower's adapter used mlx-rs's `nn::gelu`, which writes its constants as float32 arrays and so turns a bfloat16 activation into float32: on the checkpoint's bfloat16 weights the whole tower ran in float32 after the first MLP, the features came out `Float32` and sat farther from the reference's bfloat16 run (cosine 0.99974 against 0.99988); a float32 replica cannot see it",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/vision.rs",
+            find: "Ok(mlx_rs::ops::matmul(gelu(&projected)?, &self.proj_out_t)?)",
+            replace: "Ok(mlx_rs::ops::matmul(mlx_rs::nn::gelu(&projected)?, &self.proj_out_t)?) // defect: promotes bfloat16",
+        }],
+        guards: &[mlx(
+            "inkling2::vision_tests::a_bfloat16_tower_stays_bfloat16_to_the_end",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-vision-rope-axes-swapped",
+        symptom: "the tower's axial rotary embedding took the row as the width and the column as the height, so the picture was read transposed: a square drawn on the left was attended as if it were above",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/vision.rs",
+            find: "let (cos, sin) = axial_rope(&row, &col, a);",
+            replace: "let (cos, sin) = axial_rope(&col, &row, a); // defect: axes swapped",
+        }],
+        guards: &[mlx(
+            "inkling2::vision_tests::the_tower_matches_the_reference_at_every_stage",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-image-rows-ignore-the-chunk-start",
+        symptom: "image features were put at the positions of the chunk as if every chunk began the prompt, so a prompt fed in chunks (anything over 512 tokens) spliced the first rows of the picture into every chunk: a picture past the first chunk was garbled",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "h = images.splice(&h, cache.len())?;",
+            replace: "h = images.splice(&h, 0)?; // defect: every chunk read from the start",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_prompt_fed_in_chunks_splices_each_chunk_with_its_own_rows",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-same-grid-images-share-a-cache-key",
+        symptom: "the retained conversation's key for an image token was the token alone, and two pictures of one size have the same tokens, so a new picture on the same grid reused the caches of the old one and the model answered about the wrong picture",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/backend.rs",
+            find: "hasher.finish()",
+            replace: "{ let _ = hasher.finish(); 0u64 } /* defect: no identity */",
+        }],
+        guards: &[mlx(
+            "inkling2::backend::tests::two_images_of_one_grid_are_different_prompts_and_the_same_image_is_not",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-transparent-image-rounds-down",
+        symptom: "a transparent image was composited over the checkerboard without the `+ 127` that rounds to nearest, so every semi-transparent pixel came out one level darker than the reference processor's and the blocks differed from the first pixel",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/pixels.rs",
+            find: "background * (255 - alpha) + 127) / 255",
+            replace: "background * (255 - alpha)) / 255 /* defect: rounds down */",
+        }],
+        guards: &[mlx(
+            "inkling2::pixels::tests::the_blocks_are_the_reference_processors_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-draft-block-queries-one-position-early",
+        symptom: "the draft's block queries were rotated from one position before the anchor's, so the block saw the context at the wrong distance: it still proposed tokens, with a lower chance of the model agreeing and nothing else to show for it",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/draft.rs",
+            find: "let q = self.rope(&q, total)?;",
+            replace: "let q = self.rope(&q, total - 1)?; // defect: one position early",
+        }],
+        guards: &[mlx(
+            "inkling2::draft_tests::the_draft_matches_the_reference_over_five_cycles",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-draft-ring-forgets-skipped-rows",
+        symptom: "context rows older than the window were dropped without counting as positions, so after a long prompt every context key was rotated from the wrong absolute position: the draft agreed with the model less often and only on prompts longer than its window",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/draft.rs",
+            find: "let base = (ctx.total + skip) as i32;",
+            replace: "let base = ctx.total as i32; // defect: skipped rows are not positions",
+        }],
+        guards: &[mlx(
+            "inkling2::draft_tests::the_draft_matches_the_reference_over_five_cycles",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-rollback-cuts-the-wrong-conv-window",
+        symptom: "after a verify pass accepted some of its drafts the convolution states were cut one row early from the pass's windows, so the caches were no longer those of the kept tokens: the next block was checked against a slightly wrong state and every reply after a rejection drifted",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "let (from, to) = (kept as i32, (kept + windows.keep) as i32);",
+            replace: "let (from, to) = (kept as i32 - 1, (kept - 1 + windows.keep) as i32); // defect: one row early",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_rolled_back_verify_pass_leaves_the_caches_a_shorter_prefill_would",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-speculative-loop-never-feeds-the-marker",
+        symptom: "the speculative loop left the end-of-turn marker unfed, so the retained caches stopped one token short of what the plain loop leaves and a client that sent the reply back could not reuse the turn's end",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/backend.rs",
+            find: "    if let Flow::Done { marker: true } = flow {",
+            replace: "    if let Flow::Done { marker: false } = flow { // defect: the marker is not fed",
+        }],
+        guards: &[mlx(
+            "inkling2::backend::speculative_tests::the_limit_the_marker_and_a_stop_end_the_turn_where_the_plain_loop_ends_it",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-speculative-ring-misses-the-cycles-rows",
+        symptom: "the taps of the positions a cycle fed were handed to the drafter but not kept with the retained caches, so the next request on the conversation drafted from a context that stopped at the last prompt",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/backend.rs",
+            find: "ring.push(&rows, plan.keep)?;",
+            replace: "let _ = &rows; // defect: the retained taps miss the cycle's rows",
+        }],
+        guards: &[mlx(
+            "inkling2::backend::speculative_tests::a_drafter_that_is_right_wrong_or_half_right_changes_nothing_but_speed",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sampled-drafts-always-accepted",
+        symptom: "a sampled request accepted every draft instead of with the probability its own sampling gave it, so the reply followed the draft's argmax and not the distribution the request asked for (nothing crashes; the replies are simply less random)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/backend.rs",
+            find: "let verdict = speculative_accept(&p, &q, draft, rng);",
+            replace: "let verdict = lumen_core::sampling::SpecAccept { accepted: true, token: draft }; // defect: always accepted",
+        }],
+        guards: &[mlx(
+            "inkling2::backend::tests::the_sampled_block_rule_draws_what_plain_sampling_draws",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sampled-penalty-window-drops-the-anchor",
+        symptom: "the repeat penalty of a drafted sampled request did not see the newest token, so a token could be repeated right after itself where the plain loop would have penalized it",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/backend.rs",
+            find: "history.push(anchor);",
+            replace: "let _ = anchor; // defect: the anchor is not in the window",
+        }],
+        guards: &[mlx(
+            "inkling2::backend::tests::the_penalty_window_holds_the_anchor_and_the_accepted_drafts",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-reply-ignores-the-context-room",
+        symptom: "a reply was bounded by what the client asked for and nothing else, and a `max_tokens` of 0 (the server's \"until the model ends its turn\") was an empty reply: a long reply grew the caches past the context the model has, and an unbounded setting answered with nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/backend.rs",
+            find: "let room = max_context.saturating_sub(prompt_len);",
+            replace: "let room = { let _ = (max_context, prompt_len); usize::MAX }; // defect: the context's room is not counted",
+        }],
+        guards: &[mlx(
+            "inkling2::backend::tests::a_reply_is_bounded_by_what_the_context_has_room_for_and_zero_is_that_room",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-tool-images-stay-behind",
+        symptom: "when tool results were put in the order of their calls the pictures a tool result carried stayed where they were, so each picture was described as the answer to another call",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/backend.rs",
+            find: ".map(|&i| images.get(i).cloned().unwrap_or_default())",
+            replace: ".map(|_| images.first().cloned().unwrap_or_default()) // defect: the images do not follow their turns",
+        }],
+        guards: &[mlx(
+            "inkling2::backend::tests::tool_results_follow_their_calls_and_take_their_images_along",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-tool-results-arrive-unordered",
+        symptom: "tool results a client sent in the order they finished were rendered in that order, and the template pairs a result with a call by position, so the model read each result as the answer to another call",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/chat_io.rs",
+            find: "order[i + 1..end].sort_by_key(rank);",
+            replace: "let _ = (&rank, end); // defect: the run is not sorted",
+        }],
+        guards: &[mlx(
+            "chat_io::tool_result_order::the_order_is_the_permutation_the_ordered_turns_come_from",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-refused-rollback-drops-the-windows",
+        symptom: "a rollback that was refused (more rejected than the pass had) had already taken the first layer visit's convolution windows, so the corrected rollback that followed failed and the request with it",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "        for visit in &self.visits {\n            let windows = visit\n                .windows\n                .as_ref()\n                .context(\"the last pass did not keep its convolution windows\")?;\n            ensure!(\n                rejected < windows.rows,\n                \"rolling back {rejected} of a pass of {} tokens leaves nothing\",\n                windows.rows\n            );\n",
+            replace: "        for visit in &mut self.visits {\n            let windows = visit\n                .windows\n                .as_ref()\n                .context(\"the last pass did not keep its convolution windows\")?;\n            let rows = windows.rows;\n            if rejected >= rows {\n                visit.windows = None; // defect: consumed before it is refused\n            }\n            ensure!(\n                rejected < rows,\n                \"rolling back {rejected} of a pass of {rows} tokens leaves nothing\"\n            );\n",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_refused_rollback_leaves_the_caches_as_they_were",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-tap-id-found-after-the-pass",
+        symptom: "a tap id past the final norm was refused only after the pass had run, so a request that failed on it had already advanced every layer visit's cache",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: ".find(|&&id| id > self.schedule.len())",
+            replace: ".find(|&&id| id > usize::MAX - 1) /* defect: checked after the pass */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_bad_tap_or_token_id_is_refused_before_anything_runs",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-token-id-unchecked",
+        symptom: "a token id past the vocabulary went to an embedding lookup that does not check bounds on the GPU, so it read whatever memory lay past the table",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "ids.iter().all(|&t| (t as usize) < vocab),",
+            replace: "{ let _ = vocab; true }, // defect: no bound",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_bad_tap_or_token_id_is_refused_before_anything_runs",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-pass-count-unbounded",
+        symptom: "a damaged config naming a huge number of passes sized the layer schedule's allocation from it and ran out of memory (or overflowed) while loading",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/text_config.rs",
+            find: "|| !(2..=MAX_PASSES).contains(&passes)",
+            replace: "|| passes < 2 // defect: no upper bound",
+        }],
+        guards: &[mlx(
+            "inkling2::text_config::tests::a_pass_count_that_is_no_loop_and_a_zero_floor_are_refused",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-accept-takes-a-forbidden-draft",
+        symptom: "the speculative accept test compared with `<=` against a draw in [0, 1), so the one draw in 2^24 that is exactly 0 took a draft the request's own sampling gave no probability at all",
+        revert: &[Mutation {
+            path: "crates/lumen-core/src/sampling.rs",
+            find: "if rng.next_f32() < accept_p {",
+            replace: "if rng.next_f32() <= accept_p { // defect: inclusive",
+        }],
+        guards: &[core(
+            "sampling::tests::spec_accept_never_takes_a_draft_the_distribution_forbids",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-legacy-truncate-keeps-the-cut-rows",
+        symptom: "with `LUMEN_NATIVE_KV_STEP_PREALLOC=0` (the emergency revert to the concat path) `truncate_to` only lowered the offset, so the next append went after the rows it was meant to drop and attention read them as live keys: a rolled-back draft or a conversation rewound to a shared prefix answered from stale K/V (nothing crashes; the answers drift)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_cache.rs",
+            find: "            if !use_step_prealloc() {\n                // Legacy concat path (`LUMEN_NATIVE_KV_STEP_PREALLOC=0`): the buffers are exactly",
+            replace: "            if false && !use_step_prealloc() { // defect: the rows past the cut stay\n                // Legacy concat path (`LUMEN_NATIVE_KV_STEP_PREALLOC=0`): the buffers are exactly",
+        }],
+        guards: &[mlx(
+            "native_cache::lifecycle_tests::truncate_then_append_reads_back_the_kept_rows_and_the_new_one_on_both_append_paths",
+        )],
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-effort-number-rejected",
+        symptom: "`reasoning_effort` was read as text only, so a client sending the level as a number (`0.5`, which Inkling 2's template takes and its model card documents) got a 400 from the request parser",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/types.rs",
+            find: "        skip_serializing_if = \"Option::is_none\",\n        deserialize_with = \"effort_spelling\"\n",
+            replace: "        skip_serializing_if = \"Option::is_none\"\n",
+        }],
+        guards: &[srv(
+            "types::tool_calling_serde::a_numeric_reasoning_effort_is_a_level_and_zero_is_none",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-fused-projection-halves-the-conv-scale",
+        symptom: "the projection region scaled the short convolution's residual by another factor than the reference does, so every step's k and v (and with them every reply) drifted a little, with nothing to crash on",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/regions.rs",
+            find: "static_conv(k, k_conv, k_state, cfg.conv_scale)?;",
+            replace: "static_conv(k, k_conv, k_state, cfg.conv_scale * 0.5)?; // defect: the wrong residual scale",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::every_layer_visit_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-fused-projection-ignores-the-position-scaling",
+        symptom: "the projection region dropped the long-position scaling of q and the relative state, so a reply past the log-scaling floor attended with the wrong sharpness",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/regions.rs",
+            find: "[q_scale, r_scale, rel_proj, tau] => (q_scale, r_scale, rel_proj, Some(tau)),",
+            replace: "[q_scale, r_scale, rel_proj, _] => (q_scale, r_scale, rel_proj, None::<&&Array>), // defect: no tau",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::every_layer_visit_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-fused-residual-forgets-the-stream",
+        symptom: "the residual region returned the convolution's output alone where a non-boundary layer adds it to the stream, so every layer after the first lost what it was given",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/regions.rs",
+            find: "Some(h) => mlx_rs::ops::add(h.as_dtype(Dtype::Float32)?, y)?,",
+            replace: "Some(_) => y, // defect: the stream is not added",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::every_layer_visit_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-fused-mix-doubles-the-softmax-scale",
+        symptom: "the compiled attention-residual mix scaled its dots by another factor than the plain mix, so the depth sources were weighed wrongly in every layer",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/fused.rs",
+            find: "            float_of(single(key)?),\n        )?])",
+            replace: "            float_of(single(key)?) * 2.0, // defect: the wrong scale\n        )?])",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_compiled_regions_give_the_logits_the_plain_ops_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-fused-output-subtracts-the-mlp",
+        symptom: "the output region subtracted the MLP's convolved output from the residual instead of adding it",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/regions.rs",
+            find: "mlx_rs::ops::add(residual, y.as_dtype(Dtype::Float32)?)?.as_dtype(dtype)?;",
+            replace: "mlx_rs::ops::subtract(residual, y.as_dtype(Dtype::Float32)?)?.as_dtype(dtype)?; // defect: subtracted",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::every_layer_visit_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-attn-gate-skips-the-sigmoid",
+        symptom: "the attention gate multiplied the attention output by the raw gate and not by its sigmoid, so every layer's output was scaled by an unbounded, signed factor",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/regions.rs",
+            find: "mlx_rs::ops::sigmoid(gate.as_dtype(Dtype::Float32)?)?,",
+            replace: "gate.as_dtype(Dtype::Float32)?, // defect: no sigmoid",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-attn-gate-does-not-lay-the-heads-side-by-side",
+        symptom: "the attention gate reshaped the heads without moving them next to each other, so with more than one token the heads of different tokens were mixed (a single token hides it)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/regions.rs",
+            find: "mlx_rs::ops::transpose_axes(out, &[0, 2, 1, 3])?,",
+            replace: "mlx_rs::ops::transpose_axes(out, &[0, 1, 2, 3])?, // defect: no transpose",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-attn-gate-is-never-compiled",
+        symptom: "a layer's attention gate ran the plain ops although the compiled forms were on, so five launches a layer stayed in the decode step",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "fused::attn_gate",
+            replace: "regions::attn_gate /* defect: the compiled form is never chosen */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_compiled_regions_give_the_logits_the_plain_ops_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-moe-combine-forgets-the-second-scale",
+        symptom: "the experts' combine dropped the second projection's output scale, so every NVFP4 layer's MLP output was off by the expert's global scale",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/regions.rs",
+            find: "[z, weights, s2] => (z, mlx_rs::ops::multiply(weights, s2)?),",
+            replace: "[z, weights, _s2] => (z, Array::clone(weights)), // defect: the second scale is dropped",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-moe-combine-ignores-the-routing-weights",
+        symptom: "the experts' combine summed the experts' outputs without weighting them by the routing weights, so every MLP output was the plain sum of its experts",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/regions.rs",
+            find: "mlx_rs::ops::expand_dims(&weights, -1)?,",
+            replace: "mlx_rs::ops::expand_dims(&mlx_rs::ops::ones_like(&weights)?, -1)?, // defect: the weights are not used",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-moe-expert-scale-is-dropped",
+        symptom: "the first projection's output scale was not applied to the gate and the up half of an NVFP4 expert, so every such expert's activation was off by its global scale",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/ops.rs",
+            find: "Ok(mlx_rs::ops::multiply(y, scale.as_dtype(y.dtype())?)?)",
+            replace: "Ok(y.clone()) // defect: the scale is not applied",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-moe-scale-table-skips-the-factor",
+        symptom: "the table of NVFP4 global scales was loaded without the division by 6 x 448 that the per-call scale used to apply, so every expert's output was 2688 times too large",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "let scaled = mlx_rs::ops::multiply(a.as_dtype(Dtype::Float32)?, scalar(factor))?;",
+            replace: "let scaled = a.as_dtype(Dtype::Float32)?; // defect: not scaled",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-moe-combine-is-never-compiled",
+        symptom: "the experts' combine ran the plain ops although the compiled forms were on, so four launches a layer stayed in the decode step",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "fused::moe_combine",
+            replace: "regions::moe_combine /* defect: the compiled form is never chosen */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_compiled_regions_give_the_logits_the_plain_ops_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-moe-expert-scale-is-never-compiled",
+        symptom: "the first projection's output scale ran as two launches although the compiled forms were on",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "fused::scaled",
+            replace: "scaled /* defect: the compiled form is never chosen */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_compiled_regions_give_the_logits_the_plain_ops_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-norm-weight-ignores-the-input-dtype",
+        symptom: "a norm was given the narrow weight for a float32 input, so MLX cast the weight again on every call and every norm of a decode step cost a launch more",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "if x.dtype() == Dtype::Float32 {",
+            replace: "if false { // defect: the widened weight is never used",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_float32_input_is_normed_with_the_widened_weight",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-norm-weight-widens-a-bfloat16-input",
+        symptom: "a norm of a bfloat16 input was given the float32 weight, so its result came out float32 and was rounded differently from the bfloat16 norm the reference runs",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "if x.dtype() == Dtype::Float32 {",
+            replace: "if true { // defect: the widened weight for every input",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_float32_input_is_normed_with_the_widened_weight",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-projects-the-first-row-for-every-row",
+        symptom: "the loop controllers' row-by-row projection took row 0 for every row of a block, so the second and later tokens of a verify pass were mixed with the first token's gates and a drafted block was checked against wrong logits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/ops.rs",
+            find: "a.try_index((.., r..r + 1, ..))?",
+            replace: "a.try_index((.., 0..1, ..))? /* defect: always row 0 */",
+        }],
+        // The served path no longer calls `project_rows` (the down and gate kernels replace its two
+        // matmuls), so a chunked prefill never reaches the defect: `project_rows` is what the
+        // kernels are compared with, and the kernels agree with it only while it is right.
+        guards: &[
+            mlx("inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit"),
+            mlx("inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-geometry-keyed-on-the-shape-alone",
+        symptom: "a block's mask geometry was shared by every layer visit of the same shapes, a sliding layer's with a global one's, so one kind attended with the other's window and the replies drifted without any error",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/ops.rs",
+            find: ".find(|(k, _)| *k == key)\n                .map(|(_, g)| g.clone())",
+            replace: ".find(|(k, _)| k.shape == key.shape) /* defect: shapes alone */\n                .map(|(_, g)| g.clone())",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_blocks_mask_geometry_is_shared_only_by_layers_that_would_build_the_same",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-draft-head-skips-its-first-position",
+        symptom: "a draft asked for a few tokens ran the Markov head from the second position, so the tokens it proposed were the full block's second onward and the target rejected them (the replies stay right; the drafting stops paying)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/draft.rs",
+            find: "for s in 0..wanted {",
+            replace: "for s in 1..=wanted { // defect: from the second position",
+        }],
+        guards: &[mlx(
+            "inkling2::draft_tests::a_draft_asked_for_fewer_tokens_proposes_the_start_of_the_full_block",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-draft-head-reads-the-anchors-row",
+        symptom: "a draft asked for a few tokens ran the target's head over the block's first rows counting the anchor's, so every logit was the one of the position before and the proposals were shifted by one",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/draft.rs",
+            find: "1..1 + wanted,",
+            replace: "0..wanted, /* defect: from the anchor's row */",
+        }],
+        guards: &[mlx(
+            "inkling2::draft_tests::the_draft_matches_the_reference_over_five_cycles",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-fused-swiglu-skips-the-cap",
+        symptom: "the swiglu used the raw gate where the reference uses the capped gate, so every expert's activation was a little off in each of the 48 visits and the replies drifted without an error",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/ops.rs",
+            find: "mlx_rs::ops::multiply(&capped_gate, mlx_rs::ops::sigmoid(&g)?)?,",
+            replace: "mlx_rs::ops::multiply(&g, mlx_rs::ops::sigmoid(&g)?)?, /* defect: the raw gate */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::every_layer_visit_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-fused-residual-doubles-the-boundary",
+        symptom: "the residual region doubled the stream at a block boundary (the layers where the residual is the convolution's output alone), so every block started from twice what it should",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/regions.rs",
+            find: "None => y,",
+            replace: "None => mlx_rs::ops::add(&y, &y)?, /* defect: doubled */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::every_layer_visit_matches_the_reference",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-fused-projection-convolves-v-with-the-k-state",
+        symptom: "the projection region convolved the values with the keys' state, so a local layer's values mixed in the wrong history after the first token",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/regions.rs",
+            find: "static_conv(v, v_conv, v_state, cfg.conv_scale)?;",
+            replace: "static_conv(v, v_conv, k_state, cfg.conv_scale)?; /* defect: the k state */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::prefill_then_single_token_decode_matches_the_reference_through_the_compiled_regions",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "compile-constants-left-out-of-the-key",
+        symptom: "a compiled region was handed no constants to key its graphs on, so a second model whose layers differ only in a number baked into the trace (a clip threshold) was served the first model's graph and computed with its constants, with nothing to crash on",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/keyed_compile.rs",
+            find: "                    constants.len(),\n",
+            replace: "                    0, // defect: the constants are not part of the key\n",
+        }],
+        guards: &[
+            mlx(
+                "keyed_compile::imp::tests::a_call_with_other_constants_is_traced_again_and_one_with_the_same_is_replayed",
+            ),
+            mlx("inkling2::tests::a_model_with_other_constants_is_served_graphs_of_its_own"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "compile-regions-share-one-identity",
+        symptom: "every compiled function was named by the same number, so regions that took the same shapes and dtypes were told apart by nothing and one replayed the other's graph",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/keyed_compile.rs",
+            find: "id: NEXT_ID.fetch_add(1, Ordering::Relaxed),",
+            replace: "id: NEXT_ID.load(Ordering::Relaxed), // defect: one identity for all",
+        }],
+        guards: &[mlx(
+            "keyed_compile::imp::tests::two_compiled_functions_never_share_an_identity",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-kernel-skips-the-softmax-shift",
+        symptom: "the mix kernel took the exponential of the raw logits, so a source far ahead of the rest overflowed the softmax to infinity and the layer's input became NaN",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mix_kernel.rs",
+            find: "const float e = exp(weight[s * Q + tid] - top);",
+            replace: "const float e = exp(weight[s * Q + tid]); // defect: no shift by the maximum",
+        }],
+        guards: &[mlx(
+            "inkling2::mix_kernel::tests::a_dominant_source_wins_without_overflow",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-kernel-forgets-the-scale",
+        symptom: "the mix kernel did not scale its dots, so the depth sources were weighed by a softmax far sharper than the model's in every layer",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mix_kernel.rs",
+            find: "weight[s0 * Q + tid] = total * scale;",
+            replace: "weight[s0 * Q + tid] = total; // defect: the scale is not applied",
+        }],
+        guards: &[mlx(
+            "inkling2::mix_kernel::tests::the_kernel_gives_the_composed_mix",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-kernel-does-not-normalise-the-weights",
+        symptom: "the mix kernel weighed the sources by their unnormalised exponentials, so a layer's input was scaled by the sum of them",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mix_kernel.rs",
+            find: "weight[s * Q + tid] /= total;",
+            replace: "weight[s * Q + tid] *= 1.0f; // defect: the weights are not divided by their sum",
+        }],
+        guards: &[mlx(
+            "inkling2::mix_kernel::tests::the_kernel_gives_the_composed_mix",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-kernel-drops-a-simdgroups-share-of-the-dot",
+        symptom: "the mix kernel summed the dot's partial sums over all but the last simdgroup, so every logit lacked that simdgroup's share of the hidden axis (an eighteenth at the model's width)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mix_kernel.rs",
+            find: "for (int g = 0; g < SIMDS; ++g) {",
+            replace: "for (int g = 0; g < SIMDS - 1; ++g) { // defect: the last simdgroup's share is dropped",
+        }],
+        guards: &[mlx(
+            "inkling2::mix_kernel::tests::the_kernel_gives_the_composed_mix",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-kernel-weighs-the-sources-in-reverse",
+        symptom: "the mix kernel gave each source the weight of the one at the mirrored position, so the newest block carried the oldest one's weight",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mix_kernel.rs",
+            find: "acc[q] += weight[s * Q + q] * v;",
+            replace: "acc[q] += weight[(sources - 1 - s) * Q + q] * v; // defect: the weights are mirrored",
+        }],
+        guards: &[mlx(
+            "inkling2::mix_kernel::tests::the_kernel_gives_the_composed_mix",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-kernel-stops-after-the-first-tile-of-sources",
+        symptom: "the mix kernel read the logits of the first twelve sources only, so with more depth sources than that the rest were weighed by whatever the threadgroup memory held",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mix_kernel.rs",
+            find: "for (int s0 = 0; s0 < sources; s0 += TILE) {",
+            replace: "for (int s0 = 0; s0 < sources && s0 < TILE; s0 += TILE) { // defect: one tile only",
+        }],
+        guards: &[mlx(
+            "inkling2::mix_kernel::tests::the_kernel_gives_the_composed_mix",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-kernel-is-never-launched",
+        symptom: "the layer's mix ran the compiled form although the kernel was on, so the flag changed nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "(true, true) => mix_kernel::attn_res_mix,",
+            replace: "(true, true) => fused::attn_res_mix, // defect: the kernel is never chosen",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_mix_kernel_gives_the_logits_the_composed_mix_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-kernel-runs-while-off",
+        symptom: "the layer's mix launched the kernel although it was off, so the default path ran a different numeric regime than the flag said",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "(true, false) => fused::attn_res_mix,",
+            replace: "(true, false) => mix_kernel::attn_res_mix, // defect: the kernel runs while off",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_mix_kernel_gives_the_logits_the_composed_mix_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-fold-skips-the-scaling",
+        symptom: "the folded mix kernel read the raw partial sum as if it were at unit RMS, so the newest source was weighed and mixed at the layer's own magnitude instead of the normalised one",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mix_kernel.rs",
+            find: "tail_scale = metal::precise::rsqrt(total / float(last_shape[1]) + 1e-6f);",
+            replace: "tail_scale = 1.0f; // defect: the partial sum is not scaled to unit RMS",
+        }],
+        guards: &[mlx(
+            "inkling2::mix_kernel::tests::the_raw_mix_gives_the_composed_mix_of_the_scaled_sum",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-fold-emits-the-unscaled-sum",
+        symptom: "the folded mix kernel handed back the partial sum it was given as the block a boundary layer adds, so every later mix of the pass read a block at the layer's magnitude and not at unit RMS",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mix_kernel.rs",
+            find: "emitted[(size_t)row * H4 + h] = load4(tail, h) * tail_scale;",
+            replace: "emitted[(size_t)row * H4 + h] = load4(tail, h); // defect: the emitted block is not scaled",
+        }],
+        guards: &[mlx(
+            "inkling2::mix_kernel::tests::the_raw_mix_gives_the_composed_mix_of_the_scaled_sum",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-fold-sums-the-squares-in-another-order",
+        symptom: "the folded mix kernel added the sum of squares in another order than rms_norm, so its scale differed in the last bit and the fold, promised to be bit for bit the unfolded mix, moved logits (the greedy continuation parted at a near tie)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mix_kernel.rs",
+            find: "const float total = simd_sum(lane < SIMDS ? squares[lane] : 0.0f);",
+            replace: "float total = 0.0f; for (int g = 0; g < SIMDS; ++g) { total += squares[g]; } // defect: the simdgroups' totals are added one after the other",
+        }],
+        guards: &[mlx(
+            "inkling2::mix_kernel::tests::the_raw_mix_is_the_norm_and_the_kernel_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-fold-reads-the-blocks-of-the-first-row",
+        symptom: "the folded mix kernel read every row's blocks from the first row's, so a verify pass mixed each token's depth with the first token's blocks",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mix_kernel.rs",
+            find: "const device float4* base = (const device float4*)(blocks + (size_t)row * nb * H);",
+            replace: "const device float4* base = (const device float4*)(blocks); // defect: no row offset",
+        }],
+        guards: &[mlx(
+            "inkling2::mix_kernel::tests::the_raw_mix_gives_the_composed_mix_of_the_scaled_sum",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-fold-runs-while-off",
+        symptom: "the layer's mix normalised the partial sum inside the kernel although the fold was off, so the flag changed nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mix_kernel.rs",
+            find: "kernel::get() && fold::get()",
+            replace: "kernel::get() // defect: the fold flag is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_folded_mix_gives_the_logits_the_unfolded_kernel_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-fold-is-never-chosen",
+        symptom: "the layer's mix cast, normalised and stacked ahead of the kernel although the fold was on, so the flag saved nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "if fuse.kernels && mix_kernel::folds() {",
+            replace: "if false && fuse.kernels && mix_kernel::folds() { // defect: the fold is never chosen",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_folded_mix_gives_the_logits_the_unfolded_kernel_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mix-fold-takes-prefill-sized-passes",
+        symptom: "a prefill chunk's mix took the folded kernel, which is only the decode-sized passes' (a threadgroup a row, hundreds of rows to a chunk)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "if fuse.kernels && mix_kernel::folds() {",
+            replace: "if mix_kernel::folds() { // defect: the fold is not limited to decode-sized passes",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_folded_mix_gives_the_logits_the_unfolded_kernel_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-blocks-keep-a-stale-stack",
+        symptom: "the stack of the depth blocks was kept after a boundary layer added a block, so every later mix of the pass left that block out",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "self.stacked = None;",
+            replace: "// defect: the stack is not dropped when a block is added",
+        }],
+        guards: &[
+            mlx("inkling2::tests::a_block_added_after_a_stack_is_in_the_next_one"),
+            mlx("inkling2::tests::the_folded_mix_gives_the_logits_the_unfolded_kernel_gives"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-conv-kernel-skips-the-weight-rounding",
+        symptom: "the convolution kernel did not round the sum of the taps to the weight dtype before adding the row, so every convolved row differed from the reference's in the last bits of bfloat16 and the logits moved",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/conv_kernel.rs",
+            find: "const float y = round_as(x, (round_as(w, acc) + current) * scale);",
+            replace: "const float y = round_as(x, (acc + current) * scale); // defect: the sum is not rounded to the weight dtype",
+        }],
+        guards: &[mlx(
+            "inkling2::conv_kernel::tests::the_kernel_is_the_composed_convolution_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-conv-kernel-forgets-the-scale",
+        symptom: "the convolution kernel did not scale the sum of the convolution and the row, so every sublayer's output joined the stream about two and a quarter times too large",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/conv_kernel.rs",
+            find: "const float y = round_as(x, (round_as(w, acc) + current) * scale);",
+            replace: "const float y = round_as(x, round_as(w, acc) + current); // defect: no scale",
+        }],
+        guards: &[mlx(
+            "inkling2::conv_kernel::tests::the_kernel_is_the_composed_convolution_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-conv-kernel-skips-the-row-rounding",
+        symptom: "the convolution kernel kept its result in float32 where the reference rounds it to the row's dtype before the residual add, so the stream drifted from the reference's in the last bits of bfloat16",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/conv_kernel.rs",
+            find: "const float y = round_as(x, (round_as(w, acc) + current) * scale);",
+            replace: "const float y = (round_as(w, acc) + current) * scale; // defect: not rounded to the row dtype",
+        }],
+        guards: &[mlx(
+            "inkling2::conv_kernel::tests::the_kernel_is_the_composed_convolution_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-conv-kernel-mirrors-the-taps",
+        symptom: "the convolution kernel applied the taps in mirrored order, so the newest row met the oldest tap",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/conv_kernel.rs",
+            find: "const float term = float(w[c * TAPS + j]) * v;",
+            replace: "const float term = float(w[c * TAPS + (TAPS - 1 - j)]) * v; // defect: the taps are mirrored",
+        }],
+        guards: &[mlx(
+            "inkling2::conv_kernel::tests::the_kernel_is_the_composed_convolution_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-conv-kernel-drops-the-state-from-the-window",
+        symptom: "the convolution kernel wrote zeros in place of the state rows of the padded window, so the next token convolved with a state of zeros and every token after the first was wrong",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/conv_kernel.rs",
+            find: "window[t * C + c] = state[t * C + c];",
+            replace: "window[t * C + c] = 0.0f; // defect: the state rows are not copied",
+        }],
+        guards: &[mlx(
+            "inkling2::conv_kernel::tests::the_kernel_is_the_composed_convolution_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-conv-kernel-drops-the-stream",
+        symptom: "the convolution kernel returned the convolution alone where the residual stream joins it, so the layer lost everything before it",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/conv_kernel.rs",
+            find: "result = float(h[i]) + y;",
+            replace: "result = y; // defect: the stream is not added",
+        }],
+        guards: &[mlx(
+            "inkling2::conv_kernel::tests::the_kernel_is_the_composed_convolution_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-conv-kernel-residual-is-never-launched",
+        symptom: "the layer's attention convolution ran the compiled form although the kernel was on, so the flag changed nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "(true, true) => conv_kernel::conv_residual,",
+            replace: "(true, true) => fused::conv_residual, // defect: the kernel is never chosen",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_conv_kernel_gives_the_logits_the_compiled_regions_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-conv-kernel-next-is-never-launched",
+        symptom: "the layer's MLP convolution ran the compiled form although the kernel was on, so half of the flag's saving was lost",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "(true, true) => conv_kernel::conv_next,",
+            replace: "(true, true) => fused::conv_next, // defect: the kernel is never chosen",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_conv_kernel_gives_the_logits_the_compiled_regions_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-conv-kernel-next-runs-while-off",
+        symptom: "the layer's MLP convolution launched the kernel although it was off, so the flag changed nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "(true, false) => fused::conv_next,",
+            replace: "(true, false) => conv_kernel::conv_next, // defect: the kernel runs while off",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_conv_kernel_gives_the_logits_the_compiled_regions_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-conv-kernel-takes-prefill-sized-passes",
+        symptom: "a prefill chunk's attention convolution took the kernel, which serves decode-sized passes only (a thread for each channel of each of hundreds of rows, and a window the compiled form never had to build)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "fuse.kernels && conv_kernel::enabled() && x.shape()[0] == 1,",
+            replace: "fuse.compiled && conv_kernel::enabled() && x.shape()[0] == 1, // defect: not limited to decode-sized passes",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_full_prefill_chunk_takes_the_compiled_regions",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-adds-a-wrong-epsilon",
+        symptom: "the projection kernel's clip added an epsilon a thousand times too large to a row's norm, so every clipped query, key and relative query was scaled a little too hard",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/project_kernel.rs",
+            find: "const float denom = norm + 1e-6f;",
+            replace: "const float denom = norm + 1e-3f; // defect: the epsilon is a thousand times too large",
+        }],
+        guards: &[mlx(
+            "inkling2::project_kernel::tests::the_kernel_is_the_composed_projection_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-ignores-the-clip-threshold",
+        symptom: "the projection kernel's clip divided one by the norm in place of the threshold, so a row was scaled to a unit norm and not to the layer's",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/project_kernel.rs",
+            find: "const float ratio = threshold / denom;",
+            replace: "const float ratio = 1.0f / denom; // defect: the threshold is not used",
+        }],
+        guards: &[mlx(
+            "inkling2::project_kernel::tests::the_kernel_is_the_composed_projection_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-never-caps-the-factor",
+        symptom: "the projection kernel's clip did not cap its factor at one, so a row shorter than the threshold was scaled up to it instead of being left alone",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/project_kernel.rs",
+            find: "return ratio < 1.0f ? ratio : 1.0f;",
+            replace: "return ratio; // defect: the factor is not capped at one",
+        }],
+        guards: &[mlx(
+            "inkling2::project_kernel::tests::the_kernel_is_the_composed_projection_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-sums-in-another-order",
+        symptom: "the projection kernel gave each lane another set of the head row's values than MLX's row reduction does, so the sums of squares rounded differently and the layer's logits moved in the last bit",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/project_kernel.rs",
+            find: "own[n_own++] = b * 128 + lane * 4 + i;",
+            replace: "own[n_own++] = b * 128 + lane + 32 * i; // defect: the lanes take strided values",
+        }],
+        guards: &[mlx(
+            "inkling2::project_kernel::tests::the_kernel_is_the_composed_projection_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-skips-the-k-convolution",
+        symptom: "the projection kernel clipped the keys without convolving them, so every key lacked the short convolution of the last three tokens",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/project_kernel.rs",
+            find: "#define X_K(E) conv_y(sk, C0, TOTAL, r, h * HD + (E), k_conv, k_state, DKV, TAPS, scale)",
+            replace: "#define X_K(E) float(sk[r * TOTAL + C0 + h * HD + (E)]) // defect: no convolution",
+        }],
+        guards: &[mlx(
+            "inkling2::project_kernel::tests::the_kernel_is_the_composed_projection_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-ignores-the-q-scale",
+        symptom: "the projection kernel clipped the queries without the layer's learned scale, so every query was too long or too short per channel",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/project_kernel.rs",
+            find: "#define X_Q(E) (float(sq[r * TOTAL + h * HD + (E)]) * float(q_scale[h * HD + (E)]))",
+            replace: "#define X_Q(E) float(sq[r * TOTAL + h * HD + (E)]) // defect: the scale is not applied",
+        }],
+        guards: &[mlx(
+            "inkling2::project_kernel::tests::the_kernel_is_the_composed_projection_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-clips-the-relative-query-by-the-wrong-threshold",
+        symptom: "the projection kernel clipped the relative query to the queries' threshold, so its scores were far too large",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/project_kernel.rs",
+            find: "const float factor = clip_factor(total, rel_clip);",
+            replace: "const float factor = clip_factor(total, qk_clip); // defect: the wrong threshold",
+        }],
+        guards: &[mlx(
+            "inkling2::project_kernel::tests::the_kernel_is_the_composed_projection_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-adds-a-wrong-epsilon-to-the-value-norm",
+        symptom: "the projection kernel's value norm added an epsilon a thousand times too large, so every value was a little too short",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/project_kernel.rs",
+            find: "acc / float(q_scale_shape[1]) + 1e-6f",
+            replace: "acc / float(q_scale_shape[1]) + 1e-3f /* defect: the epsilon is a thousand times too large */",
+        }],
+        guards: &[mlx(
+            "inkling2::project_kernel::tests::the_kernel_is_the_composed_projection_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-drops-the-current-key-from-the-window",
+        symptom: "the projection kernel wrote zeros in place of the current key row in the padded window, so the next token convolved with a key of zero",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/project_kernel.rs",
+            find: "k_window[(TAPS - 1 + r) * DKV + ch] = float(sk[r * TOTAL + C0 + ch]);",
+            replace: "k_window[(TAPS - 1 + r) * DKV + ch] = 0.0f; // defect: the row is not kept",
+        }],
+        guards: &[mlx(
+            "inkling2::project_kernel::tests::the_kernel_is_the_composed_projection_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-drops-the-value-state-from-the-window",
+        symptom: "the projection kernel wrote zeros in place of the value state rows of the padded window, so after the first token every value was convolved with a state of zeros",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/project_kernel.rs",
+            find: "v_window[tt * DKV + ch] = v_state[tt * DKV + ch];",
+            replace: "v_window[tt * DKV + ch] = 0.0f; // defect: the state rows are not copied",
+        }],
+        guards: &[mlx(
+            "inkling2::project_kernel::tests::the_kernel_is_the_composed_projection_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-runs-while-off",
+        symptom: "a local layer's projection launched the kernel although it was off, so the flag changed nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/project_kernel.rs",
+            find: "kernel::get()",
+            replace: "true // defect: the flag is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_project_kernel_gives_the_logits_the_compiled_region_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-is-never-launched",
+        symptom: "a local layer's projection ran the compiled region although the kernel was on, so the flag saved nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "&& project_kernel::enabled()",
+            replace: "&& project_kernel::enabled() && false // defect: the kernel is never chosen",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_project_kernel_gives_the_logits_the_compiled_region_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-takes-prefill-sized-passes",
+        symptom: "a prefill chunk's projection took the kernel, which serves decode-sized passes only (a simdgroup for each head row of each of hundreds of rows)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "if fuse.kernels\n                            && tau.is_none()",
+            replace: "if true /* defect: not limited to decode-sized passes */\n                            && tau.is_none()",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_project_kernel_gives_the_logits_the_compiled_region_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-project-kernel-cuts-k-and-v-from-the-q-projection",
+        symptom: "a looped pass's projection read k and v from the queries' third of the stacked projection, so the keys and values were the queries' input's",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "(q, k, v, r, gate, sink, Some([pq, pk, pv]))",
+            replace: "(q, k, v, r, gate, sink, Some([pq.clone(), pq.clone(), pq])) // defect: one source for all three",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_project_kernel_gives_the_logits_the_compiled_region_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-adds-a-wrong-epsilon-to-the-norm",
+        symptom: "the loop message norm kernel added 1e-5 to the mean of squares instead of 1e-6, so every controller input was scaled a little differently from rms_norm's and the gates it produced drifted",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "total / float(m_shape[2]) + 1e-6f",
+            replace: "total / float(m_shape[2]) + 1e-5f",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-sums-the-norm-in-another-order",
+        symptom: "the loop message norm kernel joined the simdgroups' sums one after another instead of with simd_sum, a different float32 sum from rms_norm's, so the normalised rows differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "const float total = simd_sum(lane < SIMDS ? squares[lane] : 0.0f);",
+            replace: "float total = 0.0f; for (int g = 0; g < SIMDS; ++g) { total += squares[g]; } // defect: another order",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-skips-the-norm-rounding",
+        symptom: "the loop message norm kernel did not round the normalised rows through bfloat16, so the first matmul saw float32 values where the reference sees bfloat16 ones",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "if (ROUND_BF16) {",
+            replace: "if (false) { // defect: never rounded",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-reads-the-wrong-message",
+        symptom: "the loop message norm kernel read message n of the bank mix instead of message first + n, so the MLP's controller was fed the first message (the query's) and not the fourth",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "(m + ((size_t)row * QM + FIRST + n) * H)",
+            replace: "(m + ((size_t)row * QM + n) * H)",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-reads-the-wrong-query-of-x",
+        symptom: "the loop message norm kernel read query 0 of the attention-input mix for every controlled input, so the key's and value's controllers were fed the query's input",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "(mixed + ((size_t)row * QX + (QX == 1 ? 0 : n)) * H)",
+            replace: "(mixed + ((size_t)row * QX) * H)",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-drops-the-second-half-of-the-sum",
+        symptom: "the loop message sum kernel added only the first half of the low-rank product, so the message's contribution to the gates was lost",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "acc += low[at + (size_t)ROWS * R];",
+            replace: "acc += 0.0f; // defect: one half only",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-skips-the-sum-rounding",
+        symptom: "the loop message sum kernel did not round the summed low-rank product through bfloat16, so the second matmul saw float32 values where the reference sees bfloat16 ones",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "out[i] = ROUND_BF16 ? through_bf16(acc) : acc;",
+            replace: "out[i] = acc; // defect: never rounded",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-reads-the-gain-as-the-forget-gate",
+        symptom: "the loop message tail kernel took the forget gate from the gain half of the product, so the inputs were kept by the gain's factor",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "gates[(size_t)nr * 2 * H + H + h]",
+            replace: "gates[(size_t)nr * 2 * H + h]",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-uses-a-fast-tanh",
+        symptom: "the loop message tail kernel used the fast tanh, which is not the precise tanh MLX's elementwise op computes, so the gain differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "metal::precise::tanh(gain_raw)",
+            replace: "metal::fast::tanh(gain_raw)",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-forgets-the-keep-factor",
+        symptom: "the loop message tail kernel kept the input by the forget gate itself and not by one minus it",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "\n    const float keep = 1.0f - forget;",
+            replace: "\n    const float keep = forget; // defect: not one minus the forget gate",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-mixes-the-wrong-message-into-the-tail",
+        symptom: "the loop message tail kernel added the gain times message n instead of message first + n, so the MLP's input was pulled toward the query's message",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "\n    const float message = m[((size_t)row * QM + FIRST + n) * H + h];",
+            replace: "\n    const float message = m[((size_t)row * QM + n) * H + h];",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-contracts-the-tail",
+        symptom: "the loop message tail kernel added the pulled term with a fused multiply-add, one rounding where MLX's two elementwise ops round twice, so the mixed input differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "out[i] = kept + pulled;",
+            replace: "out[i] = fma(gain, message, kept); // defect: contracted",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_kernels_are_the_composed_mix_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-runs-while-off",
+        symptom: "the loop message mix ran as kernels with the flag off, so the flag could not be used to compare against the composed ops",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "    kernel::get()",
+            replace: "    true // defect: the flag is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_loop_kernel_gives_the_logits_the_compiled_region_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-is-never-chosen",
+        symptom: "the loop message mix ran the compiled region although the kernels were on, so the flag saved nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "geometry(mixed, m, controlled, first, down, gain_forget).is_ok()",
+            replace: "false && geometry(mixed, m, controlled, first, down, gain_forget).is_ok() // defect: never served",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_loop_kernel_gives_the_logits_the_compiled_region_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-takes-prefill-sized-attention-passes",
+        symptom: "a prefill chunk's attention controllers took the kernels, which serve decode-sized passes only (the matmuls run row by row up to sixteen rows)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "                    if fuse.kernels\n                        && loop_kernel::enabled()",
+            replace: "                    if true /* defect: not limited to decode-sized passes */\n                        && loop_kernel::enabled()",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_loop_kernel_gives_the_logits_the_compiled_region_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-takes-prefill-sized-mlp-passes",
+        symptom: "a prefill chunk's MLP controller took the kernels, which serve decode-sized passes only",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "let mixed = if fuse.kernels\n                && loop_kernel::enabled()",
+            replace: "let mixed = if true /* defect: not limited to decode-sized passes */\n                && loop_kernel::enabled()",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_loop_kernel_gives_the_logits_the_compiled_region_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-adds-the-lanes-in-another-order",
+        symptom: "the loop message down kernel joined the eight lanes' partial sums in another order than MLX's gemv_t does (the first shuffle by 4 lanes and not 16), so the first matmul's product differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "acc.x += simd_shuffle_down(acc.x, 16);",
+            replace: "acc.x += simd_shuffle_down(acc.x, 4); // defect: the lanes joined in another order",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-skips-the-leftover-rows",
+        symptom: "the loop message down kernel never added the rows past the last whole block of 32, so a width that is not a multiple of 32 lost its last rows from the product",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "if (row0 + t < K) {",
+            replace: "if (false) { // defect: the leftover rows are never added",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-reads-the-wrong-matrix",
+        symptom: "the loop message down kernel multiplied every controlled input's row by the first controller's matrix, so the key's and value's gates came from the query's low-rank projection",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "const device float* mat = down + (size_t)(vec / ROWS) * K * R;",
+            replace: "const device float* mat = down; // defect: matrix 0 for every input",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-forgets-the-blocks-after-the-batches",
+        symptom: "the loop message down kernel added whole batches of blocks and stopped, so a width whose block count is not a multiple of the batch lost its last blocks",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "const float4 c = *(const device float4*)(v + row0);",
+            replace: "const float4 c = float4(0.0f); // defect: the blocks after the batches are not read",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-unfuses-the-multiply-add",
+        symptom: "the loop message down kernel rounded the product before adding it, where MLX's gemv_t adds it with one rounding, so the first matmul's product differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "acc.x += vc * w.x;",
+            replace: "{ const float p = vc * w.x; acc.x += p; } // defect: the product rounded first",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-runs-while-off",
+        symptom: "the loop controllers' first matmul ran as the down kernel with its flag off, so the flag could not be used to compare against MLX's matmul",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "if gemv::get() && down_serves(hidden, rank, rows) {",
+            replace: "if down_serves(hidden, rank, rows) { // defect: the flag is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_down_kernel_gives_the_logits_the_matmul_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-is-never-chosen",
+        symptom: "the loop controllers' first matmul ran as MLX's matmul although the down kernel was on, so the flag saved nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "    rank >= 4\n        && rank % 4 == 0",
+            replace: "    false /* defect: never served */\n        && rank >= 4\n        && rank % 4 == 0",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_down_kernel_gives_the_logits_the_matmul_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-takes-a-wider-pass-than-a-decode",
+        symptom: "the down kernel took a pass of more rows than MLX runs one product a row for, where the matmul is a GEMM that adds in another order",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "        && hidden < 8192\n        && rows <= BY_ROW_MAX as i32",
+            replace: "        && hidden < 8192\n        && rows <= 1000 /* defect: not limited to decode-sized passes */",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_leaves_the_other_shapes_to_the_matmul",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-takes-a-rank-that-is-not-whole-columns",
+        symptom: "the down kernel took a rank that is not a multiple of four, which MLX's gemv_t shifts its last tile inwards for and the kernel reads past the matrix",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "        && rank % 4 == 0\n        && rank < 512",
+            replace: "        && rank < 512 /* defect: any rank */",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_leaves_the_other_shapes_to_the_matmul",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-takes-the-wide-input-gemv",
+        symptom: "the down kernel took an input of 8192 or more values, where MLX's gemv_t uses another lane layout (4 x 8) and adds in another order",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "        && hidden < 8192\n",
+            replace: "        && true /* defect: any width */\n",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_leaves_the_other_shapes_to_the_matmul",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-adds-the-lanes-in-another-order",
+        symptom: "the loop message gate kernel joined the eight lanes' partial sums of the gain column in another order than MLX's gemv_t does (the first shuffle by 4 lanes and not 16), so the gain differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "gain_acc.x += simd_shuffle_down(gain_acc.x, 16);",
+            replace: "gain_acc.x += simd_shuffle_down(gain_acc.x, 4); // defect: the lanes joined in another order",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-reads-the-forget-column-as-the-gain",
+        symptom: "the loop message gate kernel multiplied the forget column's weights with the gain column's, so the forget gate was the gain gate",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "wf[u][t] = *(const device float4*)(at + H);",
+            replace: "wf[u][t] = *(const device float4*)(at); // defect: the gain weights twice",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-skips-the-coefficient-rounding",
+        symptom: "the loop message gate kernel did not round the sum of the low-rank halves through bfloat16, so the second matmul saw float32 values where the reference sees bfloat16 ones",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "return round ? through_bf16(acc) : acc;",
+            replace: "return acc; // defect: never rounded",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-adds-only-the-first-half",
+        symptom: "the loop message gate kernel summed the first half of the low-rank product with itself, so the message's half never reached the gates",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "    acc += b;\n    return round",
+            replace: "    acc += a; // defect: the first half twice\n    return round",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-skips-the-leftover-rows",
+        symptom: "the loop message gate kernel never added the rows of the rank past its last whole block of 32, so a rank that is not a multiple of 32 lost its last rows from the gates",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "if (row0 + t < R) {",
+            replace: "if (false) { // defect: the leftover rows are never added",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-forgets-the-blocks-after-the-batches",
+        symptom: "the loop message gate kernel added whole batches of blocks and stopped, so a rank whose block count is not a multiple of the batch lost its last blocks",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "const float4 c = coefficients(half0 + row0, half1 + row0, ROUND_BF16 != 0);",
+            replace: "const float4 c = float4(0.0f); // defect: the blocks after the batches are not read",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-uses-a-fast-tanh",
+        symptom: "the loop message gate kernel used the fast tanh, which is not the precise tanh MLX's elementwise op computes, so the gain differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "metal::precise::tanh(gain_acc[j])",
+            replace: "metal::fast::tanh(gain_acc[j])",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-contracts-the-tail",
+        symptom: "the loop message gate kernel added the pulled term with a fused multiply-add, one rounding where MLX's two elementwise ops round twice, so the mixed input differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "out[(size_t)nr * H + h] = kept + pulled;",
+            replace: "out[(size_t)nr * H + h] = fma(gain, message, kept); // defect: contracted",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-runs-while-off",
+        symptom: "the loop message mix ran its gates as the gate kernel with its flag off, so the flag could not be used to compare against the three launches",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "if gate::get() && gate_serves(hidden, rank, rows) {",
+            replace: "if gate_serves(hidden, rank, rows) { // defect: the flag is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_gate_kernel_gives_the_logits_the_three_launches_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-is-never-chosen",
+        symptom: "the loop message mix ran the three launches although the gate kernel was on, so the flag saved nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "hidden % 4 == 0 && rows <= BY_ROW_MAX as i32",
+            replace: "false && hidden % 4 == 0 && rows <= BY_ROW_MAX as i32 // defect: never served",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_gate_kernel_gives_the_logits_the_three_launches_give",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-takes-a-wider-pass-than-a-decode",
+        symptom: "the gate kernel took a pass of more rows than MLX runs one product a row for, where the matmul is a GEMM that adds in another order",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "hidden % 4 == 0 && rows <= BY_ROW_MAX as i32",
+            replace: "hidden % 4 == 0 && rows <= 1000 // defect: not limited to decode-sized passes",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_leaves_the_other_shapes_to_the_three_launches",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-takes-a-rank-that-is-not-whole-columns",
+        symptom: "the gate kernel took a rank that is not a multiple of four, whose rows it reads as float4 and misaligned",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "rank >= 4 && rank % 4 == 0 && rank < 512 && hidden % 4 == 0 && rows <= BY_ROW_MAX as i32",
+            replace: "rank >= 4 && rank < 512 && hidden % 4 == 0 && rows <= BY_ROW_MAX as i32 // defect: any rank",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_leaves_the_other_shapes_to_the_three_launches",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-early-eval-runs-while-off",
+        symptom: "a decode pass was handed to the GPU in slices with the early-start flag off, so the flag could not be used to compare against a whole pass",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/early_eval.rs",
+            find: "early::get() && rows <= DECODE_ROWS",
+            replace: "rows <= DECODE_ROWS /* defect: the flag is not read */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::starting_a_pass_early_gives_the_logits_a_whole_pass_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-early-eval-is-never-due",
+        symptom: "no slice of a decode pass was ever handed to the GPU early although the flag was on, so the flag saved nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/early_eval.rs",
+            find: "built >= FIRST && (built - FIRST).is_multiple_of(EVERY)",
+            replace: "false && built >= FIRST && (built - FIRST).is_multiple_of(EVERY) /* defect: never due */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::starting_a_pass_early_gives_the_logits_a_whole_pass_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-early-eval-takes-prefill-sized-passes",
+        symptom: "a prefill chunk was handed to the GPU in slices too, which only decode-sized passes are (a long pass is GPU bound and builds in a blink)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/early_eval.rs",
+            find: "rows <= DECODE_ROWS && built >= FIRST",
+            replace: "true /* defect: not limited to decode-sized passes */ && built >= FIRST",
+        }],
+        guards: &[mlx(
+            "inkling2::early_eval::tests::a_pass_is_handed_over_after_the_second_visit_and_every_fourth",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-early-eval-is-never-called-from-the-pass",
+        symptom: "the layer visit loop never handed its slices to the GPU, so the pass was built whole and then evaluated as before",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "if early_eval::due(visit + 1, ids.len()) && !profile::active() {",
+            replace: "if false && early_eval::due(visit + 1, ids.len()) && !profile::active() { // defect: never called",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::starting_a_pass_early_gives_the_logits_a_whole_pass_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-forgets-the-keep-factor",
+        symptom: "the loop message gate kernel kept the input by the forget gate itself and not by one minus it",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "\n            const float keep = 1.0f - forget;",
+            replace: "\n            const float keep = forget; // defect: not one minus the forget gate",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-mixes-the-wrong-message-into-the-tail",
+        symptom: "the loop message gate kernel added the gain times message n instead of message first + n, so the MLP's input was pulled toward the query's message",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "\n            const float message = m[((size_t)row * QM + FIRST + n) * H + h];",
+            replace: "\n            const float message = m[((size_t)row * QM + n) * H + h];",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_is_the_three_launches_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-early-eval-counts-the-visits-from-zero",
+        symptom: "the layer visit loop asked the schedule about the index of the visit it had just built and not about how many it had built, so every slice went to the GPU one visit late",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "early_eval::due(visit + 1, ids.len())",
+            replace: "early_eval::due(visit, ids.len())",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::starting_a_pass_early_gives_the_logits_a_whole_pass_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-lets-the-leader-leave",
+        symptom: "the grouped expert kernel let the pair that holds an expert first leave and the later pairs do its work, so an expert only one pair routes to was never computed",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "if ((mask & ((1UL << pair) - 1UL)) != 0UL) {",
+            replace: "if ((mask & ((1UL << pair) - 1UL)) == 0UL) { // defect: the leader leaves, the followers work",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-adds-only-the-first-pair",
+        symptom: "the grouped expert kernel collected only the first pair that routes to an expert, so the other rows of a verify block that share it got no output from that expert",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "        if (mask != 0UL) {\n            member[m] = (int)ctz(mask);",
+            replace: "        if (mask != 0UL && m == 0) { // defect: one pair of an expert\n            member[m] = (int)ctz(mask);",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-skips-a-pair-for-the-extra-simdgroups",
+        symptom: "the grouped expert kernel skipped one pair too many before the pairs of a later simdgroup, so an expert that more rows share than one simdgroup adds lost a row's output",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "for (int skip = 0; skip < grp * MT; skip++) {",
+            replace: "for (int skip = 0; skip < grp * MT + (grp > 0 ? 1 : 0); skip++) { // defect: one pair too many skipped",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-reads-a-row-for-every-pair",
+        symptom: "the grouped expert kernel read the input row of pair number `p` where the first projection shares one row between a token's experts, so every expert past the first read another token's row (or past the array)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "xoff[m] = (member[m] / XDIV) * K_IN;",
+            replace: "xoff[m] = member[m] * K_IN; // defect: a row for every pair",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-adds-the-products-in-another-order",
+        symptom: "the grouped expert kernel added the four products of a step from the last to the first, where MLX's qdot adds them from the first, so a sum differed in its last bit and a bfloat16 output now and then",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "        accum += (x_thread[4 * i] * w[4 * i] +\n                  x_thread[4 * i + 1] * w[4 * i + 1] +\n                  x_thread[4 * i + 2] * w[4 * i + 2] +\n                  x_thread[4 * i + 3] * w[4 * i + 3]);",
+            replace: "        accum += (x_thread[4 * i + 3] * w[4 * i + 3] +\n                  x_thread[4 * i + 2] * w[4 * i + 2] +\n                  x_thread[4 * i + 1] * w[4 * i + 1] +\n                  x_thread[4 * i] * w[4 * i]); // defect: the products added from the last",
+        }],
+        guards: &[mlx_release(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit_at_the_real_sizes",
+        )],
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-fuses-the-scale-into-the-sum",
+        symptom: "the grouped expert kernel multiplied the block's scale and added it in one statement, which the compiler fuses into one rounding, where MLX's qdot returns the product and the caller adds it: one logit in a million moved, and then every logit of the verify pass",
+        revert: &[
+            Mutation {
+                path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+                find: "    return scale * accum;",
+                replace: "    return accum;",
+            },
+            Mutation {
+                path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+                find: "result[m][r] += qdot8(xt, d[r], s[r]);",
+                replace: "result[m][r] += s[r] * qdot8(xt, d[r], s[r]);",
+            },
+        ],
+        guards: &[mlx_release(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit_at_the_real_sizes",
+        )],
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-drops-the-block-scale",
+        symptom: "the grouped expert kernel never applied the E4M3 scale of a block of 16 weights, so every expert output was off by the scale",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "    return scale * accum;",
+            replace: "    return accum; // defect: the block scale is not applied",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-stops-before-the-last-block",
+        symptom: "the grouped expert kernel stopped one block of 256 inputs early, so the last inputs of every product were missing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "for (int k = 0; k < K_IN; k += 256) {",
+            replace: "for (int k = 0; k + 256 < K_IN; k += 256) { // defect: the last block is not added",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-advances-the-scales-half-a-block",
+        symptom: "the grouped expert kernel moved its scale pointer half as far as its weight pointer from one block to the next, so every block past the first read the scale of another group of weights",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "        sb += 16;",
+            replace: "        sb += 8; // defect: the scales advance half a block",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-reads-expert-zero",
+        symptom: "the grouped expert kernel read the weights of expert 0 whatever the router chose",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "(const device uint8_t*)w + ((size_t)expert * OUT + out_row) * IN_W + lane * 4;",
+            replace: "(const device uint8_t*)w + ((size_t)0 * OUT + out_row) * IN_W + lane * 4; // defect: expert 0",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-writes-every-pair-to-the-leaders-row",
+        symptom: "the grouped expert kernel wrote every pair of an expert to the output row of the pair that led it, so the other pairs' rows were never written",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "y[(size_t)member[m] * OUT + out_row + r]",
+            replace: "y[(size_t)pair * OUT + out_row + r]",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-gives-both-simdgroups-the-same-rows",
+        symptom: "the grouped expert kernel gave both simdgroups of a threadgroup the first four output rows of the tile, so the other four rows were never computed",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "const int out_row = tile * 8 + sg * 4;",
+            replace: "const int out_row = tile * 8; // defect: the first four rows twice",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-reads-the-weight-sign-as-positive",
+        symptom: "the grouped expert kernel decoded an FP4 weight without its sign bit, so every negative weight counted as its mirror",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "return float((bits & 8) ? -converted : converted);",
+            replace: "return float(converted); // defect: the sign bit is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-reads-the-scale-sign-as-positive",
+        symptom: "the grouped expert kernel decoded an E4M3 block scale without its sign bit",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "ushort sign_bit = ushort((bits >> 7) & 1) << 15;",
+            replace: "ushort sign_bit = 0; // defect: the scale's sign is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_is_the_gather_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-runs-while-off",
+        symptom: "the experts of a verify block ran as the grouped kernel with its flag off, so the flag could not be used to compare against MLX's gather",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "if !group::get() || group_size != GROUP_SIZE || bits != 4 {",
+            replace: "if group_size != GROUP_SIZE || bits != 4 { // defect: the flag is not read",
+        }],
+        guards: &[
+            mlx("inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx"),
+            mlx(
+                "inkling2::model::expert_dispatch_tests::a_verify_blocks_experts_run_as_the_group_kernel_and_give_the_gathers_bits",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-one-row",
+        symptom: "the grouped expert kernel took a single row, which has nothing to share and where MLX's gather is as fast",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "(2..=MAX_ROWS).contains(&rows)",
+            replace: "(1..=MAX_ROWS).contains(&rows)",
+        }],
+        guards: &[
+            mlx("inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx"),
+            mlx(
+                "inkling2::model::expert_dispatch_tests::a_verify_blocks_experts_run_as_the_group_kernel_and_give_the_gathers_bits",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-seventy-pairs",
+        symptom: "the grouped expert kernel took more pairs than its vote holds, 64 or more, which the model sorts and MLX runs a pair at a time",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "&& rows * top_k <= 64",
+            replace: "&& true /* defect: any number of pairs */",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-more-than-eight-rows",
+        symptom: "the grouped expert kernel took blocks of more than the eight rows (a draft block's most) it was checked for",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "const MAX_ROWS: i32 = 8;",
+            replace: "const MAX_ROWS: i32 = 15;",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-the-fast-kernels-shapes",
+        symptom: "the grouped expert kernel took inputs of a multiple of 512, where MLX runs its fast gather with another lane layout and so another order of the sums",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "&& inputs % FAST_INPUTS != 0",
+            replace: "&& true /* defect: any width */",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-inputs-that-are-not-whole-groups",
+        symptom: "the grouped expert kernel took a width that is not a whole number of quantization groups, whose last scale it reads past the array",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "&& inputs % GROUP_SIZE == 0",
+            replace: "&& true /* defect: any width */",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-sorts-a-block-it-groups",
+        symptom: "the experts sorted the (token, expert) pairs of an eight-row block before the grouped kernel, whose pairs are in row order, so the sort, the unsort and MLX's per-pair sorted gather were paid for nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "!(w13.groups(xe.shape(), xe.dtype(), inds) && w2.groups(&act, xe.dtype(), inds))",
+            replace: "true /* defect: every block of 64 pairs or more is sorted */",
+        }],
+        guards: &[mlx(
+            "inkling2::model::expert_dispatch_tests::a_block_the_group_kernel_takes_is_not_sorted",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-asks-only-the-first-projection-before-sorting",
+        symptom: "the experts skipped the sort of an eight-row block when only the first projection could be grouped, so the second ran MLX's gather on pairs that were never sorted for it",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "!(w13.groups(xe.shape(), xe.dtype(), inds) && w2.groups(&act, xe.dtype(), inds))",
+            replace: "!w13.groups(xe.shape(), xe.dtype(), inds) /* defect: the second projection is not asked */",
+        }],
+        guards: &[mlx(
+            "inkling2::model::expert_dispatch_tests::a_block_the_group_kernel_takes_is_not_sorted",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-sorts-under-64-pairs",
+        symptom: "the experts sorted a block of fewer than 64 pairs when the grouped kernel was off, where the reference does not sort until there are 64, so a seven-row block ran MLX's sorted gather",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "    if inds.size() < 64 {\n        return false;\n    }",
+            replace: "    if false /* defect: no threshold */ {\n        return false;\n    }",
+        }],
+        guards: &[mlx(
+            "inkling2::model::expert_dispatch_tests::a_block_the_group_kernel_takes_is_not_sorted",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-another-group-size",
+        symptom: "the grouped expert kernel took weights quantized in groups of other than 16 (MXFP4 or affine), whose scales it reads as E4M3",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "|| group_size != GROUP_SIZE",
+            replace: "|| false /* defect: any group size */",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-another-bit-width",
+        symptom: "the grouped expert kernel took weights of other than 4 bits, which it reads as nibbles",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "|| bits != 4 {",
+            replace: "|| false /* defect: any bit width */ {",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-float-rows",
+        symptom: "the grouped expert kernel took rows that are not bfloat16, which it reads as bfloat16",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "&& x_dtype == Dtype::Bfloat16",
+            replace: "&& true /* defect: any dtype */",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-signed-indices",
+        symptom: "the grouped expert kernel took indices that are not uint32, which it reads as uint32",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/expert_kernel.rs",
+            find: "&& idx.dtype() == Dtype::Uint32",
+            replace: "&& true /* defect: any dtype */",
+        }],
+        guards: &[mlx(
+            "inkling2::expert_kernel::tests::the_group_kernel_leaves_the_other_gathers_to_mlx",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-is-never-chosen-by-the-experts",
+        symptom: "the experts of a verify block ran as MLX's gather although the grouped kernel was on, so the flag saved nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "if !sorted && self.groups(x.shape(), x.dtype(), idx) {",
+            replace: "if false /* defect: the experts never take the kernel */ && !sorted && self.groups(x.shape(), x.dtype(), idx) {",
+        }],
+        guards: &[mlx(
+            "inkling2::model::expert_dispatch_tests::a_verify_blocks_experts_run_as_the_group_kernel_and_give_the_gathers_bits",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-expert-group-takes-a-pass-called-sorted",
+        symptom: "the experts took the grouped kernel for a call that says its indices are sorted, where MLX runs its sorted kernels, whose sums differ",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "if !sorted && self.groups(x.shape(), x.dtype(), idx) {",
+            replace: "if self.groups(x.shape(), x.dtype(), idx) { // defect: the sorted flag is not read",
+        }],
+        guards: &[mlx(
+            "inkling2::model::expert_dispatch_tests::a_verify_blocks_experts_run_as_the_group_kernel_and_give_the_gathers_bits",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-route-kernel-scores-negative-logits-as-positive",
+        symptom: "the router kernel scored a negative logit as its mirror image, so an expert the router disliked scored above one half and was picked ahead of the ones it liked",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/route_kernel.rs",
+            find: "const float s = x < 0.0f ? 1.0f - y : y;",
+            replace: "const float s = y; // defect: a negative logit is scored as its mirror",
+        }],
+        guards: &[mlx(
+            "inkling2::route_kernel::tests::the_kernel_picks_the_composed_experts",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-route-kernel-ignores-the-bias",
+        symptom: "the router kernel ranked the experts by their scores alone, so the load-balancing bias never steered a token toward an expert it would otherwise skip",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/route_kernel.rs",
+            find: "const float biased = s + bias[e];",
+            replace: "const float biased = s; // defect: the router bias is not added to the key",
+        }],
+        guards: &[mlx(
+            "inkling2::route_kernel::tests::the_kernel_picks_the_composed_experts",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-route-kernel-picks-the-worst-experts",
+        symptom: "the router kernel ranked the lowest keys first, so every token was sent to the eight experts the router liked least",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/route_kernel.rs",
+            find: "rank += (other > mine || (other == mine && j < e)) ? 1 : 0;",
+            replace: "rank += (other < mine || (other == mine && j < e)) ? 1 : 0; // defect: the lowest keys rank first",
+        }],
+        guards: &[mlx(
+            "inkling2::route_kernel::tests::the_kernel_picks_the_composed_experts",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-route-kernel-breaks-ties-toward-the-higher-expert",
+        symptom: "the router kernel resolved equal keys toward the higher expert index, so a router that cannot tell experts apart always picked the last ones and the choice differed from the plain form's",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/route_kernel.rs",
+            find: "rank += (other > mine || (other == mine && j < e)) ? 1 : 0;",
+            replace: "rank += (other > mine || (other == mine && j > e)) ? 1 : 0; // defect: ties go to the higher index",
+        }],
+        guards: &[mlx(
+            "inkling2::route_kernel::tests::ties_and_nans_still_give_distinct_valid_experts",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-route-kernel-forgets-the-route-scale",
+        symptom: "the router kernel left the picked weights summing to one instead of the route scale, so every expert layer's output was too small by that factor",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/route_kernel.rs",
+            find: "picked[tid] / total * route_scale;",
+            replace: "picked[tid] / total; // defect: the weights are not scaled by the route scale",
+        }],
+        guards: &[mlx(
+            "inkling2::route_kernel::tests::the_kernel_picks_the_composed_experts",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-route-kernel-ranks-a-nan-key-first",
+        symptom: "the router kernel ranked a NaN key above every real one, so a single NaN logit sent the token to its expert and dropped a real one",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/route_kernel.rs",
+            find: "key[e] = isnan(biased) ? -INFINITY : biased;",
+            replace: "key[e] = isnan(biased) ? INFINITY : biased; // defect: a NaN key outranks every real one",
+        }],
+        guards: &[mlx(
+            "inkling2::route_kernel::tests::ties_and_nans_still_give_distinct_valid_experts",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-route-kernel-is-never-launched",
+        symptom: "the layer picked its experts with the composed ops although the router kernel was on, so the flag changed nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "if fused::serves(rows) && route_kernel::enabled() {",
+            replace: "if false && fused::serves(rows) && route_kernel::enabled() { // defect: the kernel is never chosen",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_route_kernel_gives_the_logits_the_composed_router_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-route-kernel-runs-while-off",
+        symptom: "the layer picked its experts with the router kernel although it was off, so the default path ran a different numeric regime than the flag said",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "if fused::serves(rows) && route_kernel::enabled() {",
+            replace: "if fused::serves(rows) { // defect: the kernel runs while off",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_route_kernel_gives_the_logits_the_composed_router_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-route-kernel-takes-prefill-sized-passes",
+        symptom: "the layer picked the experts of a prefill chunk with the router kernel, so prompt processing ran a numeric regime and a launch per chunk row the decode-sized gate was meant to keep it out of",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "if fused::serves(rows) && route_kernel::enabled() {",
+            replace: "if route_kernel::enabled() { // defect: the kernel is not limited to decode-sized passes",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_route_kernel_gives_the_logits_the_composed_router_gives",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-prefill-chunk-keeps-the-plain-ops",
+        symptom: "a full prefill chunk ran the plain composed ops, so a long prompt lost the compiled regions' gain (about 7% of its prefill) with nothing failing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/fused.rs",
+            find: "&& rows == PREFILL_CHUNK)",
+            replace: "&& rows == PREFILL_CHUNK + 1) /* defect: a full chunk is not served */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_full_prefill_chunk_takes_the_compiled_regions",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-prefill-chunk-runs-the-decode-kernels",
+        symptom: "a full prefill chunk launched the decode-sized Metal kernels (the mix, convolution, projection and loop kernels), made for a few rows, in a regime nothing had checked them in",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/fused.rs",
+            find: "let kernels = serves(rows);",
+            replace: "let kernels = serves(rows) || rows == PREFILL_CHUNK; // defect: the kernels serve a full chunk",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_full_prefill_chunk_takes_the_compiled_regions",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-prefill-flag-is-ignored",
+        symptom: "`LUMEN_INKLING2_FUSE_PREFILL=0` did not keep a prefill chunk on the plain ops, so the flag that restores the old path (and the A/B against it) did nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/fused.rs",
+            find: "enabled() && fuse_prefill::get() && rows == PREFILL_CHUNK",
+            replace: "enabled() && rows == PREFILL_CHUNK /* defect: the flag is ignored */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_full_prefill_chunk_takes_the_compiled_regions",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-prefill-compiles-every-chunk-length",
+        symptom: "every prefill length above a decode step took the compiled regions, so each distinct tail length of a long prompt compiled and cached a new shape of every region",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/fused.rs",
+            find: "enabled() && fuse_prefill::get() && rows == PREFILL_CHUNK",
+            replace: "enabled() && fuse_prefill::get() && rows > DECODE_ROWS /* defect: any length above a decode step */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_full_prefill_chunk_takes_the_compiled_regions",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-is-never-launched",
+        symptom: "the prefill mask kernel never served a block, so every chunk kept the gather, the two selects and the concatenation with nothing failing and the gain was silently lost",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mask_kernel.rs",
+            find: "|| nq <= DECODE_ROWS as i32",
+            replace: "|| true /* defect: never serves */",
+        }],
+        guards: &[
+            mlx("inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit"),
+            mlx("inkling2::tests::the_band_mask_kernel_gives_the_logits_the_composed_mask_gives"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-runs-while-off",
+        symptom: "`LUMEN_INKLING2_MASK_KERNEL=0` still ran the mask kernel, so the flag that restores the composed mask (and the A/B against it) did nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mask_kernel.rs",
+            find: "if !enabled()",
+            replace: "if false /* defect: ignores the flag */",
+        }],
+        guards: &[
+            mlx(
+                "inkling2::mask_kernel::tests::only_prefill_sized_blocks_of_one_sequence_take_the_kernel",
+            ),
+            mlx("inkling2::tests::the_band_mask_kernel_gives_the_logits_the_composed_mask_gives"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-takes-decode-sized-blocks",
+        symptom: "the mask kernel served a decode step's block of rows, which keeps the composed mask whose geometry the layers of a step share",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mask_kernel.rs",
+            find: "|| nq <= DECODE_ROWS as i32",
+            replace: "|| nq < 0 /* defect: decode-sized blocks too */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::only_prefill_sized_blocks_of_one_sequence_take_the_kernel",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-takes-two-sequences",
+        symptom: "the mask kernel served a batch of two sequences, though it reads the bias and the sink of one",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mask_kernel.rs",
+            find: "|| span.b != 1",
+            replace: "|| false /* defect: any batch */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::only_prefill_sized_blocks_of_one_sequence_take_the_kernel",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-forgets-the-window",
+        symptom: "a sliding layer's mask let a query see keys past its window, so those layers attended further back than the model does",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mask_kernel.rs",
+            find: "(window == 0 || dist < window)",
+            replace: "(window == 0 /* defect: no window */)",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-band-edge-off-by-one",
+        symptom: "the key just past the bias band got the last bias value in place of 0, so every query's mask was wrong at one key",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mask_kernel.rs",
+            find: "dist < r ? bias : 0.0f",
+            replace: "dist <= r ? bias : 0.0f /* defect: one key too far */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-shifts-the-band",
+        symptom: "the bias band sat one key off its query, so every key was biased by its neighbour's distance",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mask_kernel.rs",
+            find: "const int dist = i + shift - (col - 1 - fl);",
+            replace: "const int dist = i + shift + 1 - (col - 1 - fl); /* defect: shifted by one */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-sink-reads-the-first-blocks-row",
+        symptom: "the sink logit of a block cut inside a pass was read from the first query's row, so later blocks got the wrong sink",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mask_kernel.rs",
+            find: "v = static_cast<float>(sink[row]);",
+            replace: "v = static_cast<float>(sink[(size_t)i * hq + h]); /* defect: ignores the block's first query */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-fills-a-global-prefix-with-minus-inf",
+        symptom: "a global layer's keys before the bias band were masked out, so it attended only to its band instead of everything behind it",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mask_kernel.rs",
+            find: "v = fill_masked != 0 ? -INFINITY : 0.0f;",
+            replace: "v = -INFINITY; /* defect: the fill is always masked */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-mask-kernel-ignores-the-head",
+        symptom: "every head read the first head's bias and sink, so the heads of a layer shared one mask",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/mask_kernel.rs",
+            find: "const size_t row = (size_t)(i0 + i) * hq + h;",
+            replace: "const size_t row = (size_t)(i0 + i) * hq; /* defect: no head */",
+        }],
+        guards: &[mlx(
+            "inkling2::mask_kernel::tests::the_mask_is_the_composed_mask_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sliced-projection-ignores-the-flag",
+        symptom: "`LUMEN_INKLING2_SLICE_LOOP_PROJECTION=0` did not keep the stacked projection, so the flag that restores it (and the A/B against it) did nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "slice_loop_projection::get()",
+            replace: "true /* defect: ignores the flag */",
+        }],
+        guards: &[
+            mlx("inkling2::tests::the_sliced_loop_projection_gives_the_stacked_logits_to_the_bit"),
+            mlx(
+                "inkling2::model::loop_columns_tests::the_columns_serve_only_passes_of_enough_rows",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sliced-projection-takes-short-passes",
+        symptom: "a decode step and a short tail chunk took the sliced columns, where MLX multiplies them with a matrix-vector kernel whose sums run in another order than the stack's",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "rows >= MIN_SLICED_ROWS",
+            replace: "rows >= 0 /* defect: any pass */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_sliced_loop_projection_gives_the_stacked_logits_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sliced-projection-ignores-split-k",
+        symptom: "a pass whose slices MLX cuts along K took the sliced columns, so a K loop was summed in partitions and the logits moved by rounding with nothing failing but the real checkpoint",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: ".all(|part| !part.splits_k(rows))",
+            replace: ".all(|_| true /* defect: a slice may be split along K */)",
+        }],
+        guards: &[mlx(
+            "inkling2::model::loop_columns_tests::the_columns_serve_only_passes_of_enough_rows",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sliced-projection-split-k-target-is-off",
+        symptom: "the copy of MLX's split-K rule used another threadgroup target than MLX's, so the columns served passes MLX cuts along K (or kept the stack where it does not)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "(512 / tiles)",
+            replace: "(256 / tiles) /* defect: half MLX's target */",
+        }],
+        guards: &[mlx(
+            "inkling2::model::loop_columns_tests::the_split_k_rule_is_mlxs_on_the_real_models_slices",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sliced-projection-k-reads-the-v-columns",
+        symptom: "the k input was projected with the v columns, so every loop revisit's keys were wrong",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "k: in_proj.outputs(cuts[0], cuts[1])?,",
+            replace: "k: in_proj.outputs(cuts[1], cuts[2])?, // defect: k reads v's columns",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_sliced_loop_projection_gives_the_stacked_logits_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sliced-projection-k-reads-the-q-input",
+        symptom: "the k columns were applied to the q input in place of the k input, so a revisit's keys came from the wrong stream",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "cols.k.apply(xk)?",
+            replace: "cols.k.apply(xq)? /* defect: the q input */",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_sliced_loop_projection_gives_the_stacked_logits_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-sliced-projection-cuts-the-tail-wrong",
+        symptom: "the tail columns (relative query, gate, sink) were cut at the wrong place, so the gate and the sink read the wrong columns",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "let sections = [self.cuts[3] - at, self.cuts[4] - at];",
+            replace: "let sections = [self.cuts[3] - at, self.cuts[3] - at + 1]; // defect: the gate is one column",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_sliced_loop_projection_gives_the_stacked_logits_to_the_bit",
         )],
         ..PLAIN
     },

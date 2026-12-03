@@ -28,6 +28,22 @@ value → on.
 | `LUMEN_GEMMA4_QUANT_KV_PREFILL_DEQUANT` | on | Behavior | `lumen_mlx::gemma4_moe::imp::quant_kv_prefill_dequant` |
 | `LUMEN_GEMMA4_ROUTE_KERNEL` | off | Optimization | `lumen_mlx::gemma4_route_kernel::route_kernel` |
 | `LUMEN_GEMMA4_STAGE_SYNC` | off | Diagnostic | `lumen_mlx::gemma4_moe::imp::stage_sync` |
+| `LUMEN_INKLING2_CONV_KERNEL` | on | Optimization | `lumen_mlx::inkling2::conv_kernel::kernel` |
+| `LUMEN_INKLING2_DRAFT` | on | Behavior | `lumen_mlx::inkling2::backend::inkling2_draft` |
+| `LUMEN_INKLING2_EARLY_EVAL` | on | Optimization | `lumen_mlx::inkling2::early_eval::early` |
+| `LUMEN_INKLING2_EXPERT_GROUP` | on | Optimization | `lumen_mlx::inkling2::expert_kernel::group` |
+| `LUMEN_INKLING2_FUSE` | on | Optimization | `lumen_mlx::inkling2::fused::fuse` |
+| `LUMEN_INKLING2_FUSE_PREFILL` | on | Optimization | `lumen_mlx::inkling2::fused::fuse_prefill` |
+| `LUMEN_INKLING2_LOOP_GATE` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::gate` |
+| `LUMEN_INKLING2_LOOP_GEMV` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::gemv` |
+| `LUMEN_INKLING2_LOOP_KERNEL` | on | Optimization | `lumen_mlx::inkling2::loop_kernel::kernel` |
+| `LUMEN_INKLING2_MASK_KERNEL` | on | Optimization | `lumen_mlx::inkling2::mask_kernel::kernel` |
+| `LUMEN_INKLING2_MIX_FOLD` | on | Optimization | `lumen_mlx::inkling2::mix_kernel::fold` |
+| `LUMEN_INKLING2_MIX_KERNEL` | on | Behavior | `lumen_mlx::inkling2::mix_kernel::kernel` |
+| `LUMEN_INKLING2_PROJECT_KERNEL` | on | Optimization | `lumen_mlx::inkling2::project_kernel::kernel` |
+| `LUMEN_INKLING2_ROUTE_KERNEL` | on | Behavior | `lumen_mlx::inkling2::route_kernel::kernel` |
+| `LUMEN_INKLING2_SLICE_LOOP_PROJECTION` | on | Optimization | `lumen_mlx::inkling2::model::slice_loop_projection` |
+| `LUMEN_INKLING2_STAGE_SYNC` | off | Diagnostic | `lumen_mlx::inkling2::profile::stage_sync` |
 | `LUMEN_JOINT_PREFILL` | on | Optimization | `lumen_mlx::joint_prefill` |
 | `LUMEN_KV_DISK` | on | Optimization | `lumen_mlx::kv_disk::kv_disk_tier` |
 | `LUMEN_MEMORY_PLAN_RECLAIMABLE` | on | Behavior | `lumen_mlx::qwen4_exp::runner::plan_reclaimable` |
@@ -318,6 +334,196 @@ Evaluate every Gemma 4 decode step stage by stage (embed, attention projections,
  and RoPE, cache, SDPA, the two feed-forward branches, router, experts, epilogue, head)
  and record each stage's build time, evaluation time and MLX's primitive and dispatch
  counts. Costs a sync per stage; for diagnosis only (`examples/gemma4_profile.rs`).
+
+### `LUMEN_INKLING2_CONV_KERNEL`
+
+*Optimization, default on.*
+
+Run the Inkling 2 short convolution and its residual add (after the attention and after the
+ MLP of each layer visit) as one Metal kernel in place of the compiled composed ops: about
+ eight dispatches each become one. Bit for bit what the composed ops give (the kernel adds
+ the taps and rounds in the same order, and the tests compare bits). Decode-sized passes
+ only (a verify block too): a prefill chunk keeps the composed ops.
+
+ A decode token about 0.5 to 0.6 ms (1.8%) faster: 20 same-session runs an arm against the
+ version without it, 0.53 ms by mean wall time (paired standard error 0.12) and 0.64 ms by
+ the median of steps; 608 fewer dispatches a token.
+
+### `LUMEN_INKLING2_DRAFT`
+
+*Behavior, default on.*
+
+Speculative decoding for Inkling 2: the checkpoint's bundled DSpark draft head
+ (`mtp.safetensors`) proposes a block of tokens and the model checks the block in one pass.
+ A greedy request keeps the tokens the model would have chosen itself; a sampled one accepts
+ each draft with the probability the request's own sampling gives it and draws the
+ replacement from what is left, which is exactly the distribution plain sampling draws from.
+ The number of drafts checked per block follows how often recent drafts agreed, so text the
+ draft cannot predict does not run slower than the plain loop.
+
+ Measured on an M3 Max (Inkling 2 Mini, 150 tokens): 25 tokens/s plain. Greedy, over eight
+ workloads: 26 (a poem, a translation), 29 (prose), 31 (JSON), 32 (code), 35 (random words),
+ 37 (reasoning), 53 (a list of primes), none slower. Sampled at the default temperature:
+ 25 (prose, a poem), 26 (code), 48 (a list of primes). It costs 0.7 GiB for the draft head,
+ loaded with the first request (about a second). A pass over a block does not round exactly
+ like single-token steps in bfloat16, so a greedy continuation can differ from the plain
+ loop's where the two best tokens are within a bfloat16 step or two of each other (about 1
+ position in 200 here); hence a behavior flag. `=0` runs the plain loop.
+
+### `LUMEN_INKLING2_EARLY_EVAL`
+
+*Optimization, default on.*
+
+Hand a decode pass to the GPU in slices while the rest of the pass is built (`async_eval` after
+ the second layer visit and every fourth after it) instead of building the whole pass first:
+ the pass starts about 4 ms sooner (a plain step 28.5 -> 24.3 ms). The same graph, kernels and
+ order, so the bits do not move. Decode-sized passes only.
+
+### `LUMEN_INKLING2_EXPERT_GROUP`
+
+*Optimization, default on.*
+
+Run the routed experts of a verify block (two to eight rows) as one Metal kernel that reads
+ each distinct expert's weights once for every row that routes to it, in place of MLX's
+ `gather_qmv`, which reads them once for every (row, expert) pair, and skip the sort and
+ unsort of the pairs a block of eight rows needs. Bit for bit what the gather gives (the
+ tests compare bits). NVFP4 experts only; a pass of one row or of nine and more (a prefill
+ chunk, which the model sorts) keeps MLX's kernels.
+
+### `LUMEN_INKLING2_FUSE`
+
+*Optimization, default on.*
+
+Serve the compiled (fused) forms of the Inkling 2 elementwise helpers: the length-1 decode
+ step makes a third of the kernel dispatches. `=0` restores the plain composed ops.
+
+### `LUMEN_INKLING2_FUSE_PREFILL`
+
+*Optimization, default on.*
+
+Serve the compiled forms of the Inkling 2 regions to a full prefill chunk too (512 rows; a
+ shorter tail chunk and any other length keep the plain ops, so a long prompt adds one compiled
+ shape a region): a chunk's elementwise chains run as a few kernels in place of one launch an
+ op. Needs `LUMEN_INKLING2_FUSE`. `=0` keeps a prefill chunk on the plain composed ops.
+
+### `LUMEN_INKLING2_LOOP_GATE`
+
+*Optimization, default on.*
+
+Run the loop controllers' sum of the low-rank halves, second matmul (the gain and forget
+ gates, one `[1, r] x [r, 2H]` product a row and controller input) and tanh tail as one Metal
+ kernel in place of three launches (a decode pass of several rows ran the matmul once a row).
+ Bit for bit what they give: the matmul is added in the order of MLX's `gemv_t`. Decode-sized
+ passes only.
+
+### `LUMEN_INKLING2_LOOP_GEMV`
+
+*Optimization, default on.*
+
+Run the loop controllers' first low-rank matmul (the unit-RMS rows against `down`, one
+ `[1, H] x [H, r]` product a row and controller input) as a Metal kernel that adds in the order
+ of MLX's `gemv_t` but keeps many loads in flight: MLX's kernel waits for one round trip to
+ memory for each of its 72 steps, 42 us for 1 MB. Bit for bit what the matmul gives (tests
+ compare bits). Decode-sized passes only.
+
+### `LUMEN_INKLING2_LOOP_KERNEL`
+
+*Optimization, default on.*
+
+Run the loop controllers' message mix (the unit-RMS norms, the bfloat16 roundings, the sum of
+ the low-rank halves, the matmuls and the tanh tail) as Metal kernels in place of the compiled
+ composed ops: 16 launches (11 for the MLP's controller) become 5 around MLX's two matmuls, and
+ 3 with `LUMEN_INKLING2_LOOP_GEMV` and `LUMEN_INKLING2_LOOP_GATE` (the default); the stack and
+ the copies of the inputs are gone. Bit for bit what the composed ops give (every sum is added
+ in MLX's order and the tests compare bits). Decode-sized passes only.
+
+### `LUMEN_INKLING2_MASK_KERNEL`
+
+*Optimization, default on.*
+
+Build the attention mask of a prefill block in one Metal kernel in place of the composed
+ ops (a gather of the relative bias, two selects, a cast, a fill and a concatenation: about
+ nine launches and four mask-sized intermediates a layer visit). The mask is a selection of
+ values, so its bits are the composed ops' bits. Blocks of more than a decode step's rows
+ only. `=0` restores the composed ops.
+
+### `LUMEN_INKLING2_MIX_FOLD`
+
+*Optimization, default on.*
+
+Let the mix kernel read the depth blocks from one stacked array (built when a block is
+ added, not once a mix) and normalise the partial sum itself, in place of a cast, an
+ `rms_norm` and a stack of copies ahead of each of the 96 mixes of a decode token. Needs
+ `LUMEN_INKLING2_MIX_KERNEL` (and is off with it).
+
+ Bit for bit what the mix kernel gives with those ops ahead of it: the kernel adds the sum of
+ squares in the order `rms_norm` does, and the tests compare the scaled sum and the mix to
+ the bit. A decode token about 0.7 ms (2.4%) faster (20 same-session runs against the
+ version without it, standard error 0.13 ms).
+
+### `LUMEN_INKLING2_MIX_KERNEL`
+
+*Behavior, default on.*
+
+Mix the Inkling 2 depth sources (the attention residual) in one Metal kernel instead of
+ the composed ops: a dozen launches a call become one, a decode token about 2 ms (6%) faster.
+ The kernel sums in another order than the composed ops' matmuls, so the mix differs at
+ float32 rounding and a greedy continuation can part from the composed form's at a near
+ tie: a different-but-equivalent numeric regime, not a pure optimization.
+
+ On by default. Teacher-forced over 2,745 positions of 20 prompts it flips the greedy choice
+ at 0.69% of them, none by more than 2.7 bfloat16 steps, against 0.9 to 1.3% (up to 7 steps)
+ for the verify blocks that `LUMEN_INKLING2_DRAFT` ships on. `=0` restores the composed ops.
+
+### `LUMEN_INKLING2_PROJECT_KERNEL`
+
+*Optimization, default on.*
+
+Run a local attention layer's projection region (the short convolutions of k and v, the L2
+ clips of q, k and the relative query, the value norm, the layout of q, k, v) as one Metal
+ kernel in place of the compiled composed ops: 24 dispatches become one (and the relative
+ bias matmul after it). Bit for bit what the composed ops give (the kernel adds every sum in
+ the order MLX's reductions do, and the tests compare bits). Decode-sized passes only (a verify
+ block too): a prefill chunk keeps the composed ops.
+
+ A decode token about 0.7 ms (2.5%) faster: 10 same-session runs an arm against the version
+ without it, 0.73 ms (paired standard error 0.03) by mean wall time and 0.71 ms by the median of
+ steps; 880 fewer dispatches a token (22 for each of the 40 local layer visits).
+
+### `LUMEN_INKLING2_ROUTE_KERNEL`
+
+*Behavior, default on.*
+
+Pick each token's experts in one Metal kernel instead of the composed ops (a sigmoid, an
+ `argpartition`, a gather, a renormalisation: about ten launches a layer visit become one).
+ The kernel returns the chosen experts best first and not in `argpartition`'s order, so the
+ experts' weighted sum adds in another order: a different-but-equivalent numeric regime, not a
+ pure optimization. Decode-sized passes only (a verify block too): prefill keeps the composed ops.
+
+ On by default: a decode token about 0.7 ms (2%) faster (16 same-session runs, standard error
+ 0.17 ms). Teacher-forced over 2,745 positions of 20 prompts it flips the greedy choice at 1.09%
+ of them, none by more than 1.7 bfloat16 steps (together with the mix kernel 1.06%, up to
+ 8.7 steps), against 0.9 to 1.3% (up to 7 steps) for the verify blocks that
+ `LUMEN_INKLING2_DRAFT` ships on. `=0` restores the composed ops.
+
+### `LUMEN_INKLING2_SLICE_LOOP_PROJECTION`
+
+*Optimization, default on.*
+
+Project the three inputs of a loop revisit on a local layer with the columns each one reads
+ (views of the fused projection's weights) in place of one stacked matmul that computes every
+ column for every input and keeps a third of them. Only for a pass of enough rows that MLX
+ runs the stacked matmul and each of the four as the same plain matmul kernel, so the same
+ bits come out of a third of the work; a decode step and a short tail keep the stack.
+ `=0` keeps the stacked projection.
+
+### `LUMEN_INKLING2_STAGE_SYNC`
+
+*Diagnostic, default off.*
+
+Evaluate every Inkling 2 decode step stage by stage (input mixing, projections, attention,
+ router, experts, ...) and record each stage's build time, evaluation time and MLX's
+ primitive and dispatch counts. Costs a sync per stage; for diagnosis only.
 
 ### `LUMEN_JOINT_PREFILL`
 
