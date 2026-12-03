@@ -169,6 +169,15 @@ const fn mlx_oldest_metal(filter: &'static str) -> Guard {
     }
 }
 
+/// `lumen-mlx` lib guard run with the prefill mask kernel off, so a block of any length builds its
+/// mask from the composed ops (the kernel's oracle, and what a decode-sized block always uses).
+const fn mlx_composed_mask(filter: &'static str) -> Guard {
+    Guard {
+        env: &[("LUMEN_INKLING2_MASK_KERNEL", "0")],
+        ..mlx(filter)
+    }
+}
+
 /// `lumen-mlx` lib guard that needs **no** feature — `grammar` is ungated
 /// (pure llguidance + serde_json), so this builds in seconds where an
 /// `mlx-native` lib guard takes minutes.
@@ -2837,7 +2846,7 @@ static DEFECTS: &[Defect] = &[
             find: "mlx_rs::ops::lt(&dist, Array::from_int(window))?",
             replace: "mlx_rs::ops::le(&dist, Array::from_int(window))? /* defect: one too wide */",
         }],
-        guards: &[mlx(
+        guards: &[mlx_composed_mask(
             "inkling2::tests::a_full_prefill_matches_the_reference_logits",
         )],
         ..PLAIN
