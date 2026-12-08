@@ -57,7 +57,21 @@ fn resolve_serve_mode() -> ServeMode {
     }
 }
 
-const DEFAULT_MODEL: &str = "Qwen/Qwen2.5-0.5B";
+/// What the server says when it has no chat model to load.
+const NO_MODEL: &str = "no chat model: set MODEL_ID to a model directory (for Qwen, a Hugging \
+Face repo id works too), e.g. MODEL_ID=~/models/Inkling-2-Mini-oQ4e-mtp. `lumen-server --catalog` \
+lists the models lumen serves, as does the README.";
+
+/// The chat model to load: `MODEL_ID`, else a Gemma 4 directory in `LUMEN_GEMMA4_DIR`. There is no
+/// default model: any default downloads gigabytes nobody asked for, and the former one
+/// (`Qwen/Qwen2.5-0.5B`) is a model the loader cannot read.
+fn resolve_model_id(
+    model_id: Option<String>,
+    gemma4_dir: Option<String>,
+) -> Result<String, &'static str> {
+    let set = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
+    set(model_id).or_else(|| set(gemma4_dir)).ok_or(NO_MODEL)
+}
 // 41110 picked because: (1) far from common services (8080 collides with web
 // dev servers, 11434 collides with Ollama), (2) phonetic "LU-MEN" via leetspeak
 // L=1, U=4(rotated), M=1, EN=10. Override with PORT= env var as before.
@@ -266,7 +280,6 @@ async fn main() -> Result<(), SendableError> {
         }
     }
 
-    let model_id = std::env::var("MODEL_ID").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse().ok())
@@ -287,6 +300,11 @@ async fn main() -> Result<(), SendableError> {
     // LLM engine — loaded only in chat/hybrid modes. In `image` mode the LLM
     // is left unloaded and the chat/completions/messages routes return 503.
     let engine: Option<InferenceEngine> = if serve_mode.loads_llm() {
+        let model_id = resolve_model_id(
+            std::env::var("MODEL_ID").ok(),
+            std::env::var("LUMEN_GEMMA4_DIR").ok(),
+        )
+        .map_err(|why| SendableError::from(why.to_string()))?;
         eprintln!("Loading model: {model_id}");
         let e = InferenceEngine::load(&model_id)
             .map_err(|err| SendableError::from(format!("failed to load model: {err:#}")))?;
@@ -750,7 +768,33 @@ async fn handle_not_found(response: Response<ArenaWriter>) -> Result<(), Sendabl
 
 #[cfg(test)]
 mod serve_mode_tests {
-    use super::ServeMode;
+    use super::{ServeMode, resolve_model_id};
+
+    /// Without a model the server says what to set; it does not fall back to a model of its own.
+    #[test]
+    fn without_a_model_the_server_names_what_to_set_and_loads_nothing() {
+        for (model_id, gemma4_dir) in [(None, None), (Some(String::new()), Some("  ".into()))] {
+            let why = resolve_model_id(model_id, gemma4_dir).expect_err("no model was given");
+            assert!(why.contains("MODEL_ID"), "{why}");
+        }
+    }
+
+    #[test]
+    fn model_id_wins_and_a_gemma_directory_serves_without_it() {
+        let given = |v: &str| Some(v.to_string());
+        assert_eq!(
+            resolve_model_id(given("a/model"), given("/m/gemma-4")),
+            Ok("a/model".to_string())
+        );
+        assert_eq!(
+            resolve_model_id(None, given("/m/gemma-4")),
+            Ok("/m/gemma-4".to_string())
+        );
+        assert_eq!(
+            resolve_model_id(Some(String::new()), given("/m/gemma-4")),
+            Ok("/m/gemma-4".to_string())
+        );
+    }
 
     #[test]
     fn chat_loads_only_llm() {

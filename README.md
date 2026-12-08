@@ -312,9 +312,9 @@ MODEL_ID=~/models/Inkling-2-Mini-oQ4e-mtp \
   cargo run --release -p lumen-server
 ```
 
-**Set `MODEL_ID`.** The built-in default (`Qwen/Qwen2.5-0.5B`) is a leftover
-that the current loader cannot read. `EMBEDDING_MODEL_ID` is optional: without
-it `/v1/embeddings` returns 503.
+**There is no default model**: without `MODEL_ID` (or, for Gemma 4,
+`LUMEN_GEMMA4_DIR`) the server exits and says what to set.
+`EMBEDDING_MODEL_ID` is optional: without it `/v1/embeddings` returns 503.
 
 **Prompts over 16,384 tokens are refused by default.** Raise
 `LUMEN_MAX_PROMPT_TOKENS` for longer ones (the model's own context is still the
@@ -503,8 +503,8 @@ unchanged to six decimal places — the speedup does not move the output.
 
 | Var | Purpose |
 |---|---|
-| `MODEL_ID` | The chat model: a local directory, or a repo id for Qwen. Set it. |
-| `LUMEN_GEMMA4_DIR` | The Gemma 4 directory to use when `MODEL_ID` is a Gemma 4 name rather than a directory. |
+| `MODEL_ID` | The chat model: a local directory, or a repo id for Qwen. The server has no default. |
+| `LUMEN_GEMMA4_DIR` | A Gemma 4 directory (its name containing `gemma-4`), used when `MODEL_ID` is unset or is a Gemma 4 name rather than a directory. |
 | `EMBEDDING_MODEL_ID` | A Qwen3-Embedding MLX checkpoint; enables `/v1/embeddings`. |
 | `PORT`, `LUMEN_HOST` | HTTP listen address (defaults `127.0.0.1:41110`). `HOST` is honoured when it is an IP address. |
 | `LUMEN_API_KEY` | Require this key on every route but `/health`, as `Authorization: Bearer <key>` or `x-api-key: <key>`. Unset = no auth. |
@@ -611,9 +611,9 @@ detail.
 
 ## Troubleshooting
 
-**The server exits with "failed to load model"** — check `MODEL_ID`. Unset, it
-falls back to a default the loader cannot read; Gemma 4 and Inkling 2 need a
-local directory, not a repo id.
+**The server exits at start** — "no chat model" means `MODEL_ID` is not set.
+"failed to load model" with a repo id: Gemma 4 and Inkling 2 need a local
+directory.
 
 **`/v1/embeddings` returns 503** — `EMBEDDING_MODEL_ID` is not set or the path
 doesn't exist. It should hold `config.json`, `tokenizer.json` and safetensors

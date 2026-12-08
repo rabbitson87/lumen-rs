@@ -5433,6 +5433,23 @@ static DEFECTS: &[Defect] = &[
         )],
         ..PLAIN
     },
+    Defect {
+        name: "server-falls-back-to-a-model-it-cannot-load",
+        symptom: "without MODEL_ID the server fell back to `Qwen/Qwen2.5-0.5B`: it downloaded a gigabyte nobody asked for and then failed on its config, instead of saying that no model was given",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/main.rs",
+            find: "set(model_id).or_else(|| set(gemma4_dir)).ok_or(NO_MODEL)",
+            replace: "set(model_id).or_else(|| set(gemma4_dir)).or(Some(\"Qwen/Qwen2.5-0.5B\".into())).ok_or(NO_MODEL) // defect: a default model",
+        }],
+        guards: &[guard(
+            "lumen-server",
+            "",
+            false,
+            "",
+            "serve_mode_tests::without_a_model_the_server_names_what_to_set_and_loads_nothing",
+        )],
+        ..PLAIN
+    },
 ];
 
 /// The file a mutation edits.

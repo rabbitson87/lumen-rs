@@ -104,8 +104,8 @@ MODEL_ID=~/models/Inkling-2-Mini-oQ4e-mtp \
   cargo run --release -p lumen-server
 ```
 
-Set `MODEL_ID`: the built-in default is a model the loader cannot read.
-`EMBEDDING_MODEL_ID` is optional.
+Set `MODEL_ID`: there is no default model, and the server says so and exits
+without one. `EMBEDDING_MODEL_ID` is optional.
 
 Prompts over 16,384 tokens are refused unless `LUMEN_MAX_PROMPT_TOKENS` is
 raised.
