@@ -735,8 +735,8 @@ fn apply_env(
     ram_bytes: Option<u64>,
 ) {
     // ── Core ────────────────────────────────────────────────────────
-    // MODEL_ID selects the LLM; omit it for image-only launches (empty id) so
-    // the server falls back to its own default rather than trying to load "".
+    // MODEL_ID selects the LLM; omit it for image-only launches (empty id), which
+    // load no LLM. In chat mode the server has no default and asks for one.
     if !model_id.is_empty() {
         cmd.env("MODEL_ID", model_id);
     }

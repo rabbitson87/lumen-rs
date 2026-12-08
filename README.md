@@ -5,34 +5,28 @@
 > weights, single binary. No Python subprocess, no PyO3 hops.
 
 **Status: alpha / experimental.** This is a working-in-progress snapshot of
-a personal research project. Apple Silicon only. Currently validated:
+a personal research project. Apple Silicon only. What it serves:
 
-- `/v1/embeddings` via Qwen3-Embedding-0.6B (MLX 8-bit)
-- `/v1/chat/completions` via Gemma 4 26B-A4B MoE — recommended path is the
-  [**lumen 3-tier family**](#chat-model-gemma-4-26b-a4b-moe) (Standard / Quality /
-  Flagship-KR), custom AWQ + imatrix MLX builds validated across 11 measurement
-  axes. The upstream `mlx-community/gemma-4-26b-a4b-mlx-4bit` and `-3bit`
-  variants also work.
-- **Image input** on `/v1/chat/completions` via Gemma 4's native-resolution
-  vision tower — opt in with `LUMEN_VISION=1`. The MLX port is checked
-  tensor-for-tensor against the upstream reference (cosine similarity
-  1.00000000) by `gemma4_vision_parity`. Requires a checkpoint that kept its
-  `vision_tower.*` weights.
+- **Chat** (`/v1/chat/completions`, `/v1/completions`, Anthropic-style
+  `/v1/messages`): Qwen 3.5 / 3.6 / 3.8 (dense and MoE), Qwen 3.8 Flash-Next
+  (125B, run from the SSD), Gemma 4 26B-A4B and Inkling 2 Mini.
+- **Image input**: all of those families, on checkpoints that carry vision
+  weights (see [Image input](#image-input)).
+- **Embeddings** (`/v1/embeddings`): Qwen3-Embedding.
+- **Text to image** (`/v1/images/generations`): FLUX.2 [dev].
 
 Ships in two forms:
 
 1. **Desktop app (`lumen-app`)** — a Tauri 2.x app that wraps the server as
-   a sidecar process, exposes every env-var knob as a typed UI field, and
+   a sidecar process, exposes its settings as typed UI fields, and
    self-updates via GitHub Releases. Recommended for end users who just
    want to run a local LLM.
 2. **CLI server (`lumen-server`)** — the same engine as a plain HTTP
    binary you launch with env vars. Recommended for headless deployments
    and library/research use.
 
-The Candle backend was removed: MLX is the only inference path. That also
-retired the GGUF loader, which had no MLX equivalent — and which had already
-been unreachable in a default build, since backend selection short-circuited to
-MLX before the GGUF check.
+MLX is the only inference path (the earlier Candle backend and its GGUF loader
+were removed).
 
 ---
 
@@ -41,7 +35,7 @@ MLX before the GGUF check.
 - [Requirements](#requirements)
 - [Desktop app](#desktop-app) — install + run the GUI
 - [Install](#install) — CLI / library / source build
-- [Configure models](#configure-models)
+- [Models](#models)
 - [Run the server](#run-the-server)
 - [API reference](#api-reference)
 - [Run the bundled examples](#run-the-bundled-examples)
@@ -53,17 +47,15 @@ MLX before the GGUF check.
 - [Repo layout](#repo-layout)
 - [License](#license)
 
-For a step-by-step walkthrough from a clean clone (build → models →
-server → benches → fixture download → A/B switches), see
+For a step-by-step walkthrough from a clean clone, see
 [**docs/getting-started.md**](docs/getting-started.md). The rest of
 this README is reference material.
 
 For maintainers (and AI agents operating on this repo): see
 [**docs/maintainer-workflow.md**](docs/maintainer-workflow.md) for the
 commit-message conventions, fork-SHA bump procedure, validated-path
-table, perf-regression gates, and feature-flag policy that the `main`
-branch is currently maintained against. Read it before authoring a
-commit on this repo.
+table, perf-regression gates, feature-flag policy, and the rule that model
+changes update the docs. Read it before authoring a commit on this repo.
 
 ---
 
@@ -71,11 +63,11 @@ commit on this repo.
 
 | | |
 |---|---|
-| Hardware | Apple Silicon (M1 / M2 / M3 / M4) |
+| Hardware | Apple Silicon (M1 or later) |
 | OS | macOS 14+ |
-| Toolchain | Rust 1.87+ (edition 2024), 1.90+ for the desktop app. Install via `rustup`. |
-| Disk | ~50 GB free for a full Gemma 4 26B MoE checkpoint + workspace target/ |
-| Memory | Embedding alone: ~1 GB. Gemma 4 26B-A4B lumen Standard (12 GB on disk): runs on 16 GB+ unified memory; ~15 GB peak at 4K context. Quality (14 GB): 24 GB+. Flagship-KR (15 GB): 32 GB+. |
+| Toolchain | Rust 1.87+ (edition 2024), via `rustup` (source builds only) |
+| Disk | The model download (see [Models](#models)), plus several GB for a source build |
+| Memory | See **Min RAM** in the model tables |
 
 Optional (only if running mlx-lm parity benches or regenerating fixtures):
 
@@ -89,7 +81,7 @@ Optional (only if running mlx-lm parity benches or regenerating fixtures):
 
 The Tauri-based GUI (`crates/lumen-app`) is the recommended onboarding
 path. It wraps `lumen-server` as a sidecar, manages model downloads from
-HuggingFace Hub, exposes every memory/context/generation knob the engine
+HuggingFace Hub, exposes the memory/context/generation settings the engine
 reads, and self-updates from GitHub Releases.
 
 ### Install from a release
@@ -141,6 +133,7 @@ The app handles the rest:
 ### Build the desktop app from source
 
 ```bash
+cargo build --release -p lumen-server    # the app runs this binary
 cd crates/lumen-app/frontend
 npm install
 cd ..
@@ -167,8 +160,8 @@ schema-migration policy), see
 ### 1. Clone
 
 ```bash
-cd ~/your-projects/
-git clone <THIS_REPO_URL> lumen-rs
+git clone https://github.com/rabbitson87/lumen-rs
+cd lumen-rs
 ```
 
 No sibling checkouts are needed. The MLX forks are pinned by git URL + SHA in
@@ -177,7 +170,6 @@ No sibling checkouts are needed. The MLX forks are pinned by git URL + SHA in
 ### 2. Build
 
 ```bash
-cd lumen-rs
 cargo build --release      # mlx-native is on by default
 ```
 
@@ -188,113 +180,271 @@ Allow ~10 minutes on a clean M-series machine.
 
 ```bash
 cargo test -p lumen-mlx
-# ~200 tests, a couple of seconds, no GPU or model weights needed
+# the tests that need neither a GPU nor model weights
 ```
 
 ---
 
-## Configure models
+## Models
 
-`lumen-rs` does not bundle any model weights. You point env vars at local
-directories holding MLX checkpoints (`config.json` + `tokenizer.json` +
-`model*.safetensors`).
+`lumen-rs` does not bundle any model weights. These are the models it
+recommends (the desktop app offers the same list); each table row links to its
+Hugging Face repository. The tables are generated from
+[the server's model catalog](crates/lumen-server/src/catalog.rs) and a test
+keeps them in step.
 
-### Embedding model
+<!-- catalog:begin -->
+### Chat models
 
-Download a Qwen3-Embedding MLX 8-bit checkpoint. For example:
+| Model | Repository | Family | Download | Min RAM |
+|---|---|---|---|---|
+| Qwen 3.8 — Flash-Next 125B-A6B mixed 4/8-bit (SSD-streamed) | [`pipenetwork/Qwen3.8-Flash-Next-MLX-mixed-4_8bit`](https://huggingface.co/pipenetwork/Qwen3.8-Flash-Next-MLX-mixed-4_8bit) | Qwen 3.8 Flash-Next | 106 GB | 16 GB |
+| Qwen 3.8 — Flash-Next 125B-A6B 4-bit (SSD-streamed, smaller download) | [`pipenetwork/Qwen3.8-Flash-Next-MLX-4bit`](https://huggingface.co/pipenetwork/Qwen3.8-Flash-Next-MLX-4bit) | Qwen 3.8 Flash-Next | 104 GB | 16 GB |
+| Qwen 3.6 — 35B A3B (MXFP4) | [`mlx-community/Qwen3.6-35B-A3B-mxfp4`](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-mxfp4) | Qwen 3.5/3.6 MoE | 19 GB | 24 GB |
+| Qwen 3.6 — 27B Dense (MTPLX) | [`Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed`](https://huggingface.co/Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed) | Qwen 3.5/3.6 Dense | 16 GB | 24 GB |
+| Qwen 3.8 — 27B Dense (MTPLX) | [`Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed`](https://huggingface.co/Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed) | Qwen 3.5/3.6 Dense | 21 GB | 32 GB |
+| Gemma 4 — Basic (Community NVFP4) | [`mlx-community/gemma-4-26b-a4b-it-nvfp4`](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-nvfp4) | Gemma 4 | 16 GB | 22 GB |
+| Gemma 4 — Quality-Max (NVFP4 hybrid) | [`hsng95/gemma-4-26b-a4b-nvfp4-qmax-mlx`](https://huggingface.co/hsng95/gemma-4-26b-a4b-nvfp4-qmax-mlx) | Gemma 4 | 16 GB | 22 GB |
+| Gemma 4 — Size-Min (NVFP4 hybrid) | [`hsng95/gemma-4-26b-a4b-nvfp4-smin-mlx`](https://huggingface.co/hsng95/gemma-4-26b-a4b-nvfp4-smin-mlx) | Gemma 4 | 12 GB | 16 GB |
+| Inkling 2 Mini — 26.4B-A3.4B looped MoE (oQ4e) | [`mlx-community/Inkling-2-Mini-oQ4e-mtp`](https://huggingface.co/mlx-community/Inkling-2-Mini-oQ4e-mtp) | Inkling 2 | 17 GB | 24 GB |
+
+### Embedding models
+
+| Model | Repository | Download | Min RAM |
+|---|---|---|---|
+| Qwen 3 Embedding — 0.6B (8-bit) | [`mlx-community/Qwen3-Embedding-0.6B-8bit`](https://huggingface.co/mlx-community/Qwen3-Embedding-0.6B-8bit) | 1 GB | 4 GB |
+| Qwen 3 Embedding — 4B (4-bit DWQ) | [`mlx-community/Qwen3-Embedding-4B-4bit-DWQ`](https://huggingface.co/mlx-community/Qwen3-Embedding-4B-4bit-DWQ) | 3 GB | 6 GB |
+| Qwen 3 Embedding — 8B (4-bit DWQ) | [`mlx-community/Qwen3-Embedding-8B-4bit-DWQ`](https://huggingface.co/mlx-community/Qwen3-Embedding-8B-4bit-DWQ) | 5 GB | 10 GB |
+
+### Image models (text to image)
+
+| Model | Repository | Download | Min RAM |
+|---|---|---|---|
+| FLUX.2 dev — text-to-image (4-bit) | `flux2-dev` | 31 GB | 36 GB |
+| FLUX.2 dev — full precision (bf16) | [`black-forest-labs/FLUX.2-dev`](https://huggingface.co/black-forest-labs/FLUX.2-dev) | 113 GB | 128 GB |
+
+<!-- catalog:end -->
+
+### Getting a model
+
+- **Qwen** (including Flash-Next): `MODEL_ID` may be a Hugging Face repo id,
+  downloaded on first start, or a local directory. Give **Qwen 3.8** as a
+  directory: with a repo id its reasoning-effort levels are off.
+- **Gemma 4** and **Inkling 2** need a local directory. Gemma 4 is recognised
+  by the directory name containing `gemma-4` (`LUMEN_MLX_FAMILY` overrides).
+- **Embeddings**: `EMBEDDING_MODEL_ID`, a directory or a repo id.
 
 ```bash
-huggingface-cli download \
-  mlx-community/Qwen3-Embedding-0.6B-8bit-mlx \
+hf download mlx-community/Inkling-2-Mini-oQ4e-mtp \
+  --local-dir ~/models/Inkling-2-Mini-oQ4e-mtp
+hf download mlx-community/gemma-4-26b-a4b-it-nvfp4 \
+  --local-dir ~/models/gemma-4-26b-a4b-it-nvfp4
+hf download mlx-community/Qwen3-Embedding-0.6B-8bit \
   --local-dir ~/models/qwen3-embedding-0.6b-8bit
 ```
 
-(Substitute any MLX 8-bit Qwen3-Embedding fork that suits you.)
+(`huggingface-cli download` does the same on older `huggingface_hub`.)
 
-Then:
+### What each family does
 
-```bash
-export EMBEDDING_MODEL_ID=~/models/qwen3-embedding-0.6b-8bit
-```
+#### Inkling 2
 
-### Chat model (Gemma 4 26B-A4B MoE)
+Thinking Machines' looped mixture-of-experts (Mini: 26.4B parameters, 3.4B
+active; its middle 12 layers run three times per token).
 
-The recommended path is the **lumen 3-tier family** — three custom AWQ + imatrix
-quantizations validated across 11 measurement axes (PPL × 4 corpora + 7 downstream
-tasks: MMLU / ARC / HellaSwag / TruthfulQA / GSM8K / KMMLU / HAERAE):
+- Chat with reasoning and tool calls. `reasoning_effort` takes `none`,
+  `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or a number up to 0.99.
+  It can still write a short reasoning passage when none was asked for.
+- Image input without a flag: one token per 40-pixel block, up to about
+  2,560 x 2,560 pixels (a larger image is refused, not resized); the vision
+  tower (0.6 GB) loads with the first image.
+- Decodes with the draft head bundled in the checkpoint
+  (`LUMEN_INKLING2_DRAFT=0` turns it off).
+- Keeps the previous turn's state, so a follow-up reads only the new tokens.
+- Context is at most 64K tokens (about 192 KB of memory per token); the server's
+  [prompt limit](#run-the-server) applies below that.
+- Not yet: `response_format` and `parallel_tool_calls`; a forced `tool_choice`
+  is treated as `auto`; requests are not batched.
 
-| Tier | Repo | Size | bpw | Min RAM | Specialty |
-|---|---|---|---|---|---|
-| **Standard** | [`hsng95/gemma-4-26b-a4b-mlx-imatrix3plus-awq`](https://huggingface.co/hsng95/gemma-4-26b-a4b-mlx-imatrix3plus-awq) | 12 GB | 3.916 | 16 GB | wikitext / TruthfulQA / GSM8K — best on 24 GB Macs |
-| **Quality** | [`hsng95/gemma-4-26b-a4b-mlx-imatrix3plus-awq-high6`](https://huggingface.co/hsng95/gemma-4-26b-a4b-mlx-imatrix3plus-awq-high6) | 14 GB | 4.674 | 24 GB | MMLU / ARC / KMMLU — most balanced knowledge model |
-| **Flagship-KR** | [`hsng95/gemma-4-26b-a4b-mlx-imatrix3plus-awq-high6-top40`](https://huggingface.co/hsng95/gemma-4-26b-a4b-mlx-imatrix3plus-awq-high6-top40) | 15 GB | 5.057 | 32 GB | HAERAE / Korean chat / lowest tulu PPL |
+The text model, vision tower and draft head follow the
+[oMLX](https://github.com/jundot/omlx) reference implementation (Apache-2.0).
 
-Download the tier matching your RAM:
+#### Qwen 3.5/3.6 MoE
 
-```bash
-# Standard (recommended default for 24 GB Macs):
-huggingface-cli download \
-  hsng95/gemma-4-26b-a4b-mlx-imatrix3plus-awq \
-  --local-dir ~/models/gemma-4-26b-a4b-mlx-imatrix3plus-awq
+Mixture-of-experts builds such as the 35B-A3B. Tool calls (a forced
+`tool_choice` is held by a grammar), `response_format`, reasoning, and image
+input with `LUMEN_VISION=1`. A checkpoint's MTP draft head stays off unless
+`LUMEN_QWEN35_MTP=1`: on these builds it is slower than plain decoding and does
+not give exactly the same output.
 
-# Quality (32 GB+ Macs, broad knowledge):
-huggingface-cli download \
-  hsng95/gemma-4-26b-a4b-mlx-imatrix3plus-awq-high6 \
-  --local-dir ~/models/gemma-4-26b-a4b-mlx-imatrix3plus-awq-high6
+#### Qwen 3.5/3.6 Dense
 
-# Flagship-KR (36 GB+ Macs, Korean chat):
-huggingface-cli download \
-  hsng95/gemma-4-26b-a4b-mlx-imatrix3plus-awq-high6-top40 \
-  --local-dir ~/models/gemma-4-26b-a4b-mlx-imatrix3plus-awq-high6-top40
-```
+The dense 27B builds, **including Qwen 3.8 27B**, which shares the
+architecture. As above; a checkpoint that ships an MTP draft head uses it
+without any setting (`LUMEN_QWEN35_MTP=0` turns it off). Reasoning effort
+levels apply to the chat templates that declare them (Qwen 3.8, given as a
+local directory).
 
-Or use the upstream LM Studio community 4-bit (14 GB, no AWQ, ~7 ppl worse on Tulu PPL):
+#### Qwen 3.8 Flash-Next
 
-```bash
-huggingface-cli download \
-  mlx-community/gemma-4-26b-a4b-mlx-4bit \
-  --local-dir ~/models/gemma-4-26b-a4b-mlx-4bit
-```
+125B parameters, about 6B active. The routed experts and the n-gram table stay
+on the SSD and are read on demand, so it runs from 16 GB of RAM at SSD-bound
+speed; a 3-bit copy of the experts can be built to make it faster, with replies
+that differ slightly. Image input
+with `LUMEN_VISION=1`. Setup, memory and speed:
+[docs/flash-next.md](docs/flash-next.md).
 
-Then point either of:
+#### Gemma 4
 
-```bash
-export MODEL_ID=~/models/gemma-4-26b-a4b-mlx-imatrix3plus-awq
-# or
-export LUMEN_GEMMA4_DIR=~/models/gemma-4-26b-a4b-mlx-imatrix3plus-awq
-```
+The 26B-A4B mixture-of-experts, recommended in NVFP4 builds. Tool calls,
+`response_format`, reasoning, and image input with `LUMEN_VISION=1` on a
+checkpoint that kept its `vision_tower.*` weights (some requantizations drop
+them; the server then logs a warning and leaves images off). Korean-first; for
+English, math and heavy code prefer a Qwen model.
 
 ---
 
 ## Run the server
 
 ```bash
-# Both endpoints enabled:
 EMBEDDING_MODEL_ID=~/models/qwen3-embedding-0.6b-8bit \
-MODEL_ID=~/models/gemma-4-26b-a4b-mlx-imatrix3plus-awq \
-  cargo run --release --features mlx-native --bin lumen-server
+MODEL_ID=~/models/Inkling-2-Mini-oQ4e-mtp \
+  cargo run --release -p lumen-server
 ```
+
+**There is no default model**: without `MODEL_ID` (or, for Gemma 4,
+`LUMEN_GEMMA4_DIR`) the server exits and says what to set.
+`EMBEDDING_MODEL_ID` is optional: without it `/v1/embeddings` returns 503.
+
+**Prompts over 16,384 tokens are refused by default.** Raise
+`LUMEN_MAX_PROMPT_TOKENS` for longer ones (the model's own context is still the
+ceiling; the desktop app sets its own limit under **Tuning**).
 
 The server listens on `127.0.0.1:41110` by default. Override with
 `LUMEN_HOST` / `PORT` (`HOST` is accepted too, as an IP address). Binding
 anything but loopback exposes the API to the network: set `LUMEN_API_KEY`
 first.
 
-### Embedding-only mode
+`LUMEN_SERVE` chooses what is loaded:
 
-If you only want the embedding endpoint (no Gemma 4 checkpoint required):
-
-```bash
-EMBEDDING_MODEL_ID=~/models/qwen3-embedding-0.6b-8bit \
-  cargo run --release --bin lumen-server
-```
-
-The `/v1/chat/completions` route will return 503 when no chat model is
-configured; `/v1/embeddings` will work.
+| Value | Loads |
+|---|---|
+| `chat` (default) | the chat model |
+| `image` | FLUX.2 only (`IMAGE_MODEL_ID`, default `flux2-dev`); chat routes return 503. The server downloads nothing for it: the FLUX.2 component repositories must already be in the Hugging Face cache (the desktop app downloads them) |
+| `hybrid` | both; needs a large-memory Mac (64 GB or more) |
 
 ---
 
 ## API reference
+
+| Route | |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI-compatible chat |
+| `POST /v1/completions` | legacy completions (`prompt`) |
+| `POST /v1/messages` | Anthropic-style messages |
+| `POST /v1/embeddings` | OpenAI-compatible embeddings |
+| `POST /v1/images/generations` | text to image (`LUMEN_SERVE=image` or `hybrid`) |
+| `GET /v1/models`, `GET /health`, `GET /v1/loads` | the chat model (503 in image mode), liveness, load statistics |
+| `DELETE /v1/sessions/{id}`, `DELETE /v1/prefix-cache[/{key}]` | drop retained state |
+
+### `POST /v1/chat/completions`
+
+Streaming (`"stream": true`, with `stream_options.include_usage`) and sampling
+(`temperature`, `top_p`, `top_k`, `min_p`, `seed`, repeat / presence /
+frequency penalties, `stop`) are supported, as are `tools`, `tool_choice`,
+`parallel_tool_calls`, `response_format`, `reasoning_effort` and
+`chat_template_kwargs.enable_thinking`. `max_tokens` defaults to 2048. Where a
+model family lacks one of these, [its section](#what-each-family-does) says so.
+
+Reasoning is returned apart from the answer, as `message.reasoning`
+(`delta.reasoning` when streaming); `LUMEN_REASONING_IN_CONTENT=1` also copies it
+into `content` as a `<think>` block. Thinking is off unless a request asks for it.
+
+Requests are served one at a time by default. `LUMEN_MLX_BATCH_DECODE=1`
+batches the decode of streaming chat requests that are greedy
+(`temperature: 0`), have thinking off and carry no tools, `response_format`,
+`stop` or images (Qwen and Gemma 4); the rest still run one at a time.
+
+```bash
+curl -s localhost:41110/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{
+    "model": "inkling-2-mini",
+    "messages": [
+      {"role": "user", "content": "What is the capital of South Korea?"}
+    ],
+    "max_tokens": 256
+  }' | jq .
+```
+
+### Image input
+
+The endpoint accepts OpenAI-style `image_url` content parts. Inkling 2 reads
+images as it is; Qwen and Gemma 4 need `LUMEN_VISION=1`; all of them need a
+checkpoint that carries vision weights.
+
+```bash
+B64=$(base64 -i photo.png)
+curl -s localhost:41110/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d "{
+    \"model\": \"inkling-2-mini\",
+    \"max_tokens\": 256,
+    \"messages\": [{\"role\": \"user\", \"content\": [
+      {\"type\": \"text\", \"text\": \"Describe this image.\"},
+      {\"type\": \"image_url\", \"image_url\": {\"url\": \"data:image/png;base64,$B64\"}}
+    ]}]
+  }" | jq -r '.choices[0].message.content'
+```
+
+For every family:
+
+- **Only `data:` URLs.** Remote URLs are rejected rather than fetched —
+  the server does not issue outbound requests on a caller's behalf.
+- `POST /v1/messages` takes the same images in Anthropic's shape —
+  `{"type": "image", "source": {"type": "base64", "media_type": …, "data": …}}`.
+  A `url` source is refused for the same SSRF reason, and an unrecognized
+  block type fails the request rather than being silently ignored.
+- PNG, JPEG and WebP decode.
+
+For Qwen and Gemma 4:
+
+- The image is resized preserving aspect ratio onto the patch grid, so no
+  particular input size is required.
+- Images are placed at the **start** of their turn, before that
+  message's text. A message that interleaves text/image/text renders
+  with both text runs after the image.
+- `"stream": true` works. Images are encoded once before prefill and spliced
+  into whichever prefill chunk covers them; decode is pure text.
+- Image requests bypass the prefix cache — it is keyed on text alone, and
+  a vision prompt's placeholder rows only mean anything together with the
+  image they were spliced from. On Qwen they also bypass MTP and
+  speculative decode, for the same reason.
+- `response_format` works alongside images — describing a picture as
+  structured JSON is a first-class path. When a request carries both a schema
+  and tools, the schema wins, matching the text path.
+- Set `"additionalProperties": false` on a `json_schema`. Without it the schema
+  permits any extra key, and a model handed that freedom invents keys until
+  `max_tokens`. lumen leaves this to the caller because the schema means what it
+  says, but it is the first thing to check when a structured reply looks wrong.
+- Tools work alongside images on both APIs, including a tool-calling history
+  (an assistant `tool_calls` turn or a `role:"tool"` / `tool_result` message):
+  the structured renderers carry images on their `User` turns. On
+  `/v1/messages` one message expands into several turns — N `tool_result`
+  blocks become N tool turns before the user turn — and the images are indexed
+  per *turn* so they stay put.
+- An image may only be attached to a **user** message. Attaching one to an
+  assistant turn is refused, because the renderers place the placeholder run
+  at the head of a user turn and an assistant turn carrying tool calls may
+  render no text at all.
+
+Qwen sizes each image to a **token** budget rather than a pixel one,
+since tokens are what the prompt and KV cache pay for:
+
+| Var | Purpose |
+|---|---|
+| `LUMEN_VISION_MAX_IMAGE_TOKENS` | Cap on merged tokens per image (default `1024`). One token covers `merge² × patch²` = 32×32 pixels. |
+| `LUMEN_VISION_MIN_IMAGE_TOKENS` | Floor, so a thumbnail still gets enough patches to read (default `16`). |
 
 ### `POST /v1/embeddings`
 
@@ -310,116 +460,7 @@ curl -s localhost:41110/v1/embeddings \
 # 1024
 ```
 
-Response:
-
-```json
-{
-  "object": "list",
-  "data": [
-    { "object": "embedding", "index": 0, "embedding": [0.012, -0.034, ...] },
-    { "object": "embedding", "index": 1, "embedding": [-0.001,  0.027, ...] }
-  ],
-  "model": "qwen3-embedding-0.6b",
-  "usage": { "prompt_tokens": 6, "total_tokens": 6 }
-}
-```
-
-All vectors are L2-normalized and 1024-dimensional.
-
-### `POST /v1/chat/completions`
-
-OpenAI-compatible. Non-streaming greedy decode (sampling lands in a
-follow-up).
-
-```bash
-curl -s localhost:41110/v1/chat/completions \
-  -H 'content-type: application/json' \
-  -d '{
-    "model": "gemma-4-26b-a4b",
-    "messages": [
-      {"role": "user", "content": "What is the capital of South Korea?"}
-    ],
-    "max_tokens": 64
-  }' | jq .
-```
-
-#### Image input (Gemma 4 and Qwen 3.6 vision towers)
-
-With `LUMEN_VISION=1` and a checkpoint that still carries its
-`vision_tower.*` weights, the endpoint accepts OpenAI-style
-`image_url` content parts. Both native MLX families have a tower:
-Gemma 4's native-resolution ViT and Qwen 3.6's Qwen3-VL ViT.
-
-```bash
-B64=$(base64 -i photo.png)
-curl -s localhost:41110/v1/chat/completions \
-  -H 'content-type: application/json' \
-  -d "{
-    \"model\": \"gemma-4-26b-a4b\",
-    \"max_tokens\": 128,
-    \"messages\": [{\"role\": \"user\", \"content\": [
-      {\"type\": \"text\", \"text\": \"Describe this image.\"},
-      {\"type\": \"image_url\", \"image_url\": {\"url\": \"data:image/png;base64,$B64\"}}
-    ]}]
-  }" | jq -r '.choices[0].message.content'
-```
-
-Notes:
-
-- **Only `data:` URLs.** Remote URLs are rejected rather than fetched —
-  the server does not issue outbound requests on a caller's behalf.
-- `POST /v1/messages` takes the same images in Anthropic's shape —
-  `{"type": "image", "source": {"type": "base64", "media_type": …, "data": …}}`.
-  A `url` source is refused for the same SSRF reason, and an unrecognized
-  block type fails the request rather than being silently ignored.
-- PNG, JPEG and WebP decode; the image is resized preserving aspect
-  ratio onto the patch grid, so no particular input size is required.
-- Images are placed at the **start** of their turn, before that
-  message's text. A message that interleaves text/image/text renders
-  with both text runs after the image.
-- `"stream": true` works on both families. Images are encoded once before
-  prefill and spliced into whichever prefill chunk covers them; decode is
-  pure text.
-- Image requests bypass the prefix cache — it is keyed on text alone, and
-  a vision prompt's placeholder rows only mean anything together with the
-  image they were spliced from. On Qwen 3.6 they also bypass MTP and
-  speculative decode, for the same reason.
-- `response_format` works alongside images on both families — describing a
-  picture as structured JSON is a first-class path. When a request carries both
-  a schema and tools, the schema wins, matching the text path.
-- Set `"additionalProperties": false` on a `json_schema`. Without it the schema
-  permits any extra key, and a model handed that freedom invents keys until
-  `max_tokens`. lumen leaves this to the caller because the schema means what it
-  says, but it is the first thing to check when a structured reply looks wrong.
-- Tools work alongside images on both families and both APIs, including a
-  tool-calling history (an assistant `tool_calls` turn or a `role:"tool"` /
-  `tool_result` message): the structured renderers carry images on their
-  `User` turns. On `/v1/messages` one message expands into several turns —
-  N `tool_result` blocks become N tool turns before the user turn — and the
-  images are indexed per *turn* so they stay put.
-- An image may only be attached to a **user** message. Attaching one to an
-  assistant turn is refused, because the renderers place the placeholder run
-  at the head of a user turn and an assistant turn carrying tool calls may
-  render no text at all.
-- Requires the mlx-native backend. Other backends return an error rather
-  than answering without the image.
-
-Qwen 3.6 sizes each image to a **token** budget rather than a pixel one,
-since tokens are what the prompt and KV cache pay for:
-
-| Var | Purpose |
-|---|---|
-| `LUMEN_VISION_MAX_IMAGE_TOKENS` | Cap on merged tokens per image (default `1024`). One token covers `merge² × patch²` = 32×32 pixels. |
-| `LUMEN_VISION_MIN_IMAGE_TOKENS` | Floor, so a thumbnail still gets enough patches to read (default `16`). |
-
-### `POST /v1/completions`
-
-OpenAI-compatible legacy completions endpoint. Same backend as
-`/v1/chat/completions` but with a plain `prompt` field.
-
-### `GET /v1/models`
-
-Returns the loaded model identifiers.
+Vectors are L2-normalized (1024-dimensional for the 0.6B model).
 
 ---
 
@@ -448,11 +489,7 @@ the Candle implementation this replaced, captured before it was deleted.
 ### Batched vs unbatched embedding
 
 ```bash
-# default: length-bucketed batches of up to 32 rows
-EMBEDDING_MODEL_ID=~/models/qwen3-embedding-0.6b-8bit \
-  cargo run --release --features mlx-native -p lumen-mlx --example embedding_parity
-
-# one sequence at a time (A/B lever)
+# one sequence at a time (A/B lever; the default is length-bucketed batches of up to 32 rows)
 LUMEN_EMBEDDING_BATCH_ROWS=1 EMBEDDING_MODEL_ID=~/models/qwen3-embedding-0.6b-8bit \
   cargo run --release --features mlx-native -p lumen-mlx --example embedding_parity
 ```
@@ -464,68 +501,49 @@ unchanged to six decimal places — the speedup does not move the output.
 
 ## Environment variables
 
-### Required (for the relevant endpoint)
-
 | Var | Purpose |
 |---|---|
-| `EMBEDDING_MODEL_ID` | Local path or HF Hub repo id to a MLX 8-bit Qwen3-Embedding checkpoint. |
-| `MODEL_ID` / `LUMEN_GEMMA4_DIR` | Local path to a MLX Gemma 4 26B-A4B checkpoint (either env works). |
-
-### Optional knobs
-
-| Var | Purpose |
-|---|---|
+| `MODEL_ID` | The chat model: a local directory, or a repo id for Qwen. The server has no default. |
+| `LUMEN_GEMMA4_DIR` | A Gemma 4 directory (its name containing `gemma-4`), used when `MODEL_ID` is unset or is a Gemma 4 name rather than a directory. |
+| `EMBEDDING_MODEL_ID` | A Qwen3-Embedding MLX checkpoint; enables `/v1/embeddings`. |
 | `PORT`, `LUMEN_HOST` | HTTP listen address (defaults `127.0.0.1:41110`). `HOST` is honoured when it is an IP address. |
 | `LUMEN_API_KEY` | Require this key on every route but `/health`, as `Authorization: Bearer <key>` or `x-api-key: <key>`. Unset = no auth. |
 | `LUMEN_CORS` | `off` (default) \| `localhost` \| `all` — which browser origins may read responses. |
-| `LUMEN_MLX_BACKEND` | `native` (or `mlx-native`), the only mlx runner and the default. The removed `pyo3` / `subprocess` runners are refused at load. |
+| `LUMEN_MAX_PROMPT_TOKENS` | Longest prompt accepted (default `16384`, capped by the model's context). |
+| `LUMEN_SERVE` | `chat` (default) \| `image` \| `hybrid`. |
+| `LUMEN_MLX_FAMILY` | Override the model family detected from the checkpoint. |
+| `LUMEN_VISION=1` | Load the image tower of a Qwen or Gemma 4 checkpoint. Off by default, so a text-only deployment keeps its memory footprint. |
 | `LUMEN_EMBEDDING_BATCH_ROWS` | Rows per padded embedding forward pass (default 32; `1` disables batching). |
-| `LUMEN_GEMMA4_PREFILL_SYNC=0` | Disable the explicit eval-sync after prefill (advanced; see source comments). |
-| `LUMEN_GEMMA4_CUSTOM_FLASH_ATTN=0` | Opt-out of the custom flash-attention primitive (default on). |
-| `LUMEN_GEMMA4_PER_STEP_LATENCY=1` | Dump per-step latency table at the end of generation. |
 
-### Vision (Gemma 4 image input)
+Image towers (the soft-token budget is Gemma 4's; the other two apply to Qwen too):
 
 | Var | Purpose |
 |---|---|
-| `LUMEN_VISION=1` | Load the Gemma 4 image tower (~1.1 GB on top of the text weights) and accept `image_url` content parts. Off by default, so text-only deploys keep their exact memory footprint. |
-| `LUMEN_VISION_MAX_SOFT_TOKENS` | Per-image soft-token budget: `70` \| `140` \| `280` \| `560` \| `1120` (default: the checkpoint's `vision_soft_tokens_per_image`, 280 on 26B-A4B). Lower values shrink the patch grid, which cuts attention cost quadratically and activation memory linearly — `140` is a good starting point on 36 GB machines. |
+| `LUMEN_VISION_MAX_SOFT_TOKENS` | Per-image soft-token budget: `70` \| `140` \| `280` \| `560` \| `1120` (default: the checkpoint's `vision_soft_tokens_per_image`, 280 on 26B-A4B). Lower values shrink the patch grid, which cuts attention cost quadratically and activation memory linearly. |
 | `LUMEN_VISION_EVAL_EVERY` | Drain the lazy graph every N encoder layers (default `4`; `0` disables). Without it, all 27 layers' activations stay live until the first eval and peak memory climbs by several GB. |
 | `LUMEN_VISION_F32` | Run the tower in float32 instead of the checkpoint's bf16. Used by the parity test; not for production. |
 
-The tower needs a checkpoint that still ships `vision_tower.*` weights.
-Some requantizations drop them — `mlx-community/gemma-4-26b-a4b-it-4bit`
-keeps all 358 tensors, while
-`hsng95/gemma-4-26b-a4b-mlx-imatrix3plus-awq` has none. When they are
-missing the server logs a warning at load and image input stays off.
-
-A full list of advanced flags lives in source-level docstrings under
-[crates/lumen-mlx/src/env_state.rs](crates/lumen-mlx/src/env_state.rs).
+The registered performance and behaviour flags, with their defaults, are listed
+in [**docs/env-flags.md**](docs/env-flags.md) (generated).
 
 ---
 
 ## Architecture
 
-Three layered components separated by traits so the codec stays portable:
-
-1. **TurboQuant codec** (`lumen-core`) — pure Rust, hardware-agnostic.
-   Lloyd-Max scalar quantization + random orthogonal rotation + 1-bit
-   QJL residual. Implements the [TurboQuant ICLR'26
-   paper](https://arxiv.org/abs/2504.19874).
-2. **KV-cache strategies + model code** (`turboquant-cache`, `lumen-mlx`).
-   Native MLX-rs assembly for Gemma 4 26B-A4B, the shared Qwen3 native
-   runner, and the Qwen3 embedding encoder.
-3. **Serving** (`lumen-server`). atomic_http-based OpenAI-compatible
-   HTTP server, with an MLX continuous-batching scheduler for greedy
-   streaming requests.
-
-Custom kernel work the public release covers:
-
-- **`kestrel_flash_attn_bf16`** mlx Primitive. Bit-near-identical
-  (max|Δ|=1.95e-3) to `mlx::fast::sdpa`. Registered as a first-class
-  mlx Primitive — keeps the kernel in mlx's own command-buffer
-  batching, avoiding the bridge-dispatch cost (~30 ms/step when the
-  pattern is violated).
+- **Model code** (`lumen-mlx`): every family assembled natively on the
+  [mlx-rs](https://github.com/rabbitson87/mlx-rs) bindings — Qwen, Flash-Next,
+  Gemma 4, Inkling 2, the embedding encoder and the vision towers — with custom
+  Metal kernels and compiled graphs where they pay. Most of that speed work is
+  behind a flag that restores the plain operations.
+- **Serving** (`lumen-server`): an
+  [atomic_http](https://crates.io/crates/atomic_http)-based OpenAI-compatible
+  HTTP server.
+- **Image generation** (`lumen-diffusion`): FLUX.2 [dev].
+- **Quantization codec** (`lumen-core`): pure Rust, hardware-agnostic
+  Lloyd-Max scalar quantization + random orthogonal rotation + 1-bit QJL
+  residual, after the [TurboQuant ICLR'26
+  paper](https://arxiv.org/abs/2504.19874). It backs the optional quantized KV
+  caches (`LUMEN_QWEN35_TQ_KV=1` for Qwen; off by default).
 
 ### Gemma 4 vision tower
 
@@ -560,108 +578,57 @@ mask entirely.
 
 | Crate | Feature | Effect |
 |---|---|---|
-| `lumen-mlx` | `mlx-native` | The MLX runner — Gemma 4, Qwen 2.5/3.5/3.6, and the embedding encoder. On by default via `lumen-server`. |
+| `lumen-mlx` | `mlx-native` | The MLX runner: all chat families, the embedding encoder and the vision towers. On by default via `lumen-server`. |
 | `lumen-mlx` | `mlx-native-metal` | `mlx-native` + `mlx-rs/metal`. |
 | `lumen-diffusion` | `mlx-native` | FLUX.2-dev text-to-image backend. |
 | `lumen-server` | `mlx-native` *(default)* | Pulls both of the above. |
 
-`lumen-mlx` builds with `default = []` too, and its ~200 GPU-free tests run in
-a couple of seconds — that configuration is part of the pre-commit gate
-because it is the one that silently rotted before.
-
-Typical command lines:
+`lumen-mlx` builds with `default = []` too, and its GPU-free tests run in a
+couple of seconds — that configuration is part of the pre-commit gate because it
+is the one that silently rotted before.
 
 ```bash
-# The server. mlx-native is on by default.
-cargo build --release -p lumen-server
+cargo build --release -p lumen-server    # mlx-native is on by default
 ```
 
 ---
 
 ## Performance
 
-Indicative numbers on an Apple M3 Max:
+Indicative numbers on an Apple M3 Max (36 GB). Speed depends on the machine,
+the context length and the text, and the model notes in the catalog carry more
+detail.
 
-| Workload | Latency | Notes |
+| Model | Figures | Source |
 |---|---|---|
-| Embedding b=3, len≈18 tokens | 19.4 ms/batch | naive 8-bit kernel: 35.5 ms (−45 %) |
-| Embedding b=25 quality eval | 251 ms (≈10 ms/item) | P@1 = 0.960 on the labelled corpus |
-| Gemma 4 26B-A4B decode | 18.8 ms/step | mlx default sdpa: 19.9 ms (custom flash-attn −5 %) |
-| Gemma 4 26B-A4B prefill 4 k tokens | ~4.0 s | Full path including JIT-compile warmup |
-| Qwen3.6-35B-A3B-mxfp4 decode (N=1, **mlx-native default**) | 13.94 ms/step p50 | **71.6 tok/s** — gather_qmm reads only top-K experts |
-| Qwen3.6-35B-A3B-mxfp4 decode (N=1, Candle) | 22.0 ms/step p50 | 45.5 tok/s (−36 % step latency / +57 % tps when switched to mlx) |
-| Qwen3.6-35B-A3B-mxfp4 decode (PROMPT_LEN=2048, mlx-native) | 14.85 ms/step p50 | 67.3 tok/s |
-| Qwen3.6-35B-A3B-mxfp4 decode (PROMPT_LEN=2048, Candle) | 486 ms/step p50 | 2.0 tok/s — Candle SDPA does not scale to long KV |
-| Qwen3.6-35B-A3B-mxfp4 decode (N=2 CB, Candle) | 81.9 ms/step | aggregate 24.4 tok/s (+17 % over N=1 Candle) |
-
-### Why mlx-native is the default
-
-At single-batch decode the bottleneck is bandwidth, not FLOPs. A 35B-A3B
-MoE *should* read only the top-K active experts per step (~0.5 GB) instead
-of all 256 (~17 GB). The mlx runner achieves this via `gather_qmm`, which
-fuses expert routing + quantized matmul into a single scatter-gather
-kernel. Candle's per-expert loop pays close to full-model bandwidth, which
-shows up as a 1.6× slowdown at short prompts and a 33× cliff at
-PROMPT_LEN=2048 once attention KV joins the read budget.
-
-The server defaults to `LUMEN_MLX_BACKEND=native`. The Candle backend that
-these numbers were measured against has since been removed; they are kept
-because they are why.
-
-### Kernel fusion impact (Qwen3.6-35B-A3B-mxfp4, N=1 — historical, Candle backend)
-
-| Config | p50 step latency | aggregate tps | vs fused |
-|---|---|---|---|
-| Fused (Candle default) | 48.4 ms / 57.4 ms | 20.8 / 13.9 tok/s | baseline |
-| All `LUMEN_DISABLE_*=1` | 66.3 ms / 77.7 ms | 15.1 / 10.3 tok/s | **+27 % slower** |
-
-(Two runs shown to highlight thermal sensitivity; p50 is the stable metric.)
-Fused kernels covered: flash-attn, residual+RMSNorm, input RMSNorm, dense MLP
-residual, MoE gate/up/SiLU/mul, MoE weighted-sum. These apply to the Candle
-path only — the mlx-native runner relies on mlx's `gather_qmm` + custom
-`kestrel_flash_attn_bf16` primitive instead.
-
-### Resident memory
-
-- Qwen3-Embedding 8-bit: ~900 MB GPU footprint (vs ~1.4 GB for plain bf16,
-  −37 %).
-- Gemma 4 26B-A4B MLX 4-bit: ~22 GB unified memory at steady state.
-- Qwen3.6-35B-A3B-mxfp4: ~22 GB unified memory at steady state.
+| Inkling 2 Mini | reads a prompt at about 600 tok/s; decodes about 42 tok/s without the draft head, about 45 (prose) to 79 (very predictable text) with it; first token about 70 ms after a short prompt | measured 2026-12 over HTTP |
+| Gemma 4 26B-A4B (NVFP4) | about 60 tok/s decode (Quality-Max), about 78 (Size-Min) | catalog |
+| Qwen 3.6 27B dense, MTP | about 17.5 tok/s decode | catalog |
+| Qwen 3.8 Flash-Next 4-bit | about 8 tok/s with 15 GB of expert cache (36 GB Mac); less with less memory, see [docs/flash-next.md](docs/flash-next.md) | catalog |
+| Qwen3-Embedding 0.6B | 2.2 ms/item batched | [bundled example](#run-the-bundled-examples) |
 
 ---
 
 ## Troubleshooting
 
-**`error: failed to load source for dependency`candle-core`** — you don't
-have the candle fork at `../candle/`. See [DEPENDENCIES.md](DEPENDENCIES.md).
+**The server exits at start** — "no chat model" means `MODEL_ID` is not set.
+"failed to load model" with a repo id: Gemma 4 and Inkling 2 need a local
+directory.
 
-**Server starts but `/v1/embeddings` returns 503** — `EMBEDDING_MODEL_ID`
-is not set or the path doesn't exist. Confirm `ls $EMBEDDING_MODEL_ID`
-shows `config.json` + `tokenizer.json` + safetensors shards.
+**`/v1/embeddings` returns 503** — `EMBEDDING_MODEL_ID` is not set or the path
+doesn't exist. It should hold `config.json`, `tokenizer.json` and safetensors
+shards.
 
-**`/v1/chat/completions` returns 503** — `MODEL_ID` / `LUMEN_GEMMA4_DIR`
-is unset, or you built without `--features mlx-native`.
+**`/v1/chat/completions` returns 503** — the server runs with
+`LUMEN_SERVE=image`.
 
-**Slow embedding latency (~35 ms instead of ~19 ms)** — the `qmv_fast`
-kernel needs `in_features % 512 == 0 AND out_features % 8 == 0`. The
-Qwen3-Embedding-0.6B shapes (1024 / 3072 in; 512 / 1024 / 3072 / vocab out)
-satisfy both, so this should not trigger.
+**Images are refused or ignored** — Qwen and Gemma 4 need `LUMEN_VISION=1`, and
+every family needs a checkpoint that kept its vision weights (Qwen and Gemma 4
+log a warning at load when they are missing).
 
-(This entry used to end by telling you to unset an env var that does not
-exist. Unsetting it changed nothing — the least useful kind of advice,
-because it appears to work every time.)
-
-**`thread panicked at 'metal command buffer not enqueued'`** — known
-intermittent issue when interleaving Candle and mlx kernels on the same
-queue. Restart the server; this happens during shutdown for the most
-part.
-
-**Out-of-memory on Gemma 4** — the upstream LM Studio 4-bit checkpoint needs
-~22 GB. On 24 GB machines, use the lumen **Standard** tier
-(`hsng95/gemma-4-26b-a4b-mlx-imatrix3plus-awq`, 12 GB on disk, ~15 GB peak at
-4K context) — it both fits better and scores higher on multi-angle eval than
-the community 3-bit. The Quality / Flagship-KR tiers want 24 GB+ / 32 GB+
-respectively. See the "Configure models" section for the full tier table.
+**Out of memory** — pick a model by the **Min RAM** column of the
+[model tables](#models). Flash-Next is the one that runs a very large model in
+little memory.
 
 ---
 
@@ -669,20 +636,19 @@ respectively. See the "Configure models" section for the full tier table.
 
 ```
 crates/
-  lumen-core/         pure-Rust TurboQuant codec (Lloyd-Max + QJL, hardware-agnostic)
-  lumen-mlx/          MLX-native model assemblies — Gemma 4 26B-A4B MoE,
-                      Qwen 2.5/3.5/3.6, the Qwen3 embedding encoder, vision
-                      towers, and custom mlx primitives (kestrel_flash_attn_bf16)
+  lumen-core/         pure-Rust quantization codec (Lloyd-Max + QJL, hardware-agnostic)
+  lumen-flags/        the registry behind the LUMEN_* feature flags
+  lumen-mlx/          MLX-native model assemblies, vision towers and custom kernels
   lumen-diffusion/    FLUX.2-dev text-to-image backend
-  lumen-server/       atomic_http-based OpenAI-compatible HTTP server
-                      (/v1/embeddings, /v1/chat/completions, /v1/completions,
-                      /v1/messages, /v1/images/generations)
+  lumen-server/       the HTTP server and the model catalog
+  lumen-app/          the desktop app (Tauri; not built by default)
   lumen-testkit/      test-only helpers (numeric comparison, deterministic data)
   turboquant-cache/   KVCache trait + SimpleCache
 
+xtask/                the gate, test runs and doc generators (`cargo xtask`)
+vendor/               patched copies of dependencies
 deploy/               example .env + launchd plist for macOS service install
-examples/             end-to-end demo binaries
-docs/                 design notes
+docs/                 design notes and guides
 ```
 
 ---
@@ -695,11 +661,11 @@ MIT — see [LICENSE](LICENSE).
 
 ## Acknowledgements
 
-- The [candle](https://github.com/huggingface/candle) project — the Rust
-  ML stack this builds on.
-- [mlx](https://github.com/ml-explore/mlx) and `mlx-lm` — the reference
-  point for parity comparisons and the kernel-layout patterns that the
-  cooperative 8-bit kernel mirrors.
+- [mlx](https://github.com/ml-explore/mlx),
+  [mlx-lm](https://github.com/ml-explore/mlx-lm) and
+  [mlx-rs](https://github.com/oxiglade/mlx-rs) — the framework lumen runs on and
+  the reference point for parity comparisons.
+- [oMLX](https://github.com/jundot/omlx) (Apache-2.0) — the Inkling 2
+  implementation follows its reference.
 - Google ICLR 2026 [**TurboQuant**](https://arxiv.org/abs/2504.19874)
-  paper — the KV-cache compression algorithm at the heart of the codec
-  module.
+  paper — the KV-cache compression algorithm in the codec crate.

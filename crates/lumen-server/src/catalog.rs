@@ -12,13 +12,17 @@
 //! 3. Append `RecommendedModel` entries to `RECOMMENDED`
 //! 4. Extend `family_of()` to detect repo-id patterns for that family
 //! 5. Hook the actual loader into `engine::load()` (separate concern)
+//! 6. Regenerate the README's model tables and describe the family there
+//!    (`docs/maintainer-workflow.md` §7; `tests/readme_models.rs` fails until both are done)
+//!
+//! A change to a model's entry or notes, or to what it can do, follows step 6 too.
 
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ModelFamily {
-    /// Qwen 2 / 2.5 dense via the Candle backend. Default fallback.
+    /// Qwen 2 / 2.5 dense. Recognised by id only: the native loader cannot read it.
     Qwen25,
     /// Qwen 3.5 / 3.6 Dense (27B). mlx-native backend, requires `qwen3_5_moe`
     /// feature flag (the dense path shares the MoE loader).
@@ -31,7 +35,8 @@ pub enum ModelFamily {
     /// table are served from the SSD. mlx-native backend.
     Qwen4Exp,
     /// Thinking Machines Inkling 2 (`inkling2_loop`, Inkling-2-Mini 26.4B-A3.4B): a looped MoE
-    /// whose middle 12 layers run three times per token. mlx-native backend, text only.
+    /// whose middle 12 layers run three times per token. mlx-native backend: chat, images and a
+    /// bundled draft head.
     Inkling2,
 }
 
@@ -185,15 +190,15 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         // gives higher MTP draft-accept than the 35B MoE, so self-spec decode nets
         // ~17.5 tok/s on M3 Max (≈19 with 3-bit requant via LUMEN_NATIVE_REQUANT_BITS=3).
         // The plain `Qwen/Qwen3.6-27B` base has NO mtp head → no speculative speedup,
-        // so prefer this MTPLX build. Serve with MTP: native runner + LUMEN_QWEN35_MTP=1
-        // + LUMEN_SPEC=mtp + LUMEN_QWEN35_HF_ORIGINAL=<this model dir>.
+        // so prefer this MTPLX build. The head turns on by itself when the model carries one
+        // (LUMEN_QWEN35_MTP=0 turns it off).
         id: "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed",
         revision: None,
         family: ModelFamily::Qwen35Dense,
         label: "Qwen 3.6 — 27B Dense (MTPLX)",
         approx_size_gb: 16,
         min_ram_gb: 24,
-        notes: "Dense 27B, 4-bit affine, with a built-in MTP self-speculative head. Stronger English / math / code than the 35B MoE; ~17.5 tok/s decode on M3 Max with MTP (≈19 at 3-bit). ~16 GB, needs ~24 GB RAM. Enable speculative decode: native runner + `LUMEN_QWEN35_MTP=1` + `LUMEN_SPEC=mtp` (point `LUMEN_QWEN35_HF_ORIGINAL` at the model dir, which holds the `mtp/` head).",
+        notes: "Dense 27B, 4-bit affine, with a built-in MTP self-speculative head. Stronger English / math / code than the 35B MoE; ~17.5 tok/s decode on M3 Max with MTP (≈19 at 3-bit). ~16 GB, needs ~24 GB RAM. The head turns on by itself (`LUMEN_QWEN35_MTP=0` turns it off).",
     },
     RecommendedModel {
         // Qwen3.8's trunk is the SAME architecture as the 3.6-27B above — its
@@ -251,7 +256,7 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         label: "Gemma 4 — Quality-Max (NVFP4 hybrid)",
         approx_size_gb: 16,
         min_ram_gb: 22,
-        notes: "**Quality tier** — NVFP4 base + 8-bit tied embed_tokens + 8-bit attention on the last 13 layers. Lower perplexity than the base (53.9 vs 56.5) and the closest token agreement of any variant — a refined NVFP4. Best for: output quality, tool-calling / agentic robustness, thinking-mode tasks. GSM8K 84% (base 88%, within noise). ~16 GB, ~60 tok/s decode. Pair with `LUMEN_GEMMA4_GRAMMAR_LARK=1` for structural tool-call enforcement. `LUMEN_GEMMA4_LM_HEAD_4BIT=1` reads a 4-bit copy of the output head instead: about 7% faster decode for 92.6% top-token agreement with the 8-bit head (+0.46 GB).",
+        notes: "**Quality tier** — NVFP4 base + 8-bit tied embed_tokens + 8-bit attention on the last 13 layers. Lower perplexity than the base (53.9 vs 56.5) and the closest token agreement of any variant — a refined NVFP4. Best for: output quality, tool-calling / agentic robustness, thinking-mode tasks. GSM8K 84% (base 88%, within noise). ~16 GB, ~60 tok/s decode. Tool calls are held to their schema by a grammar (`LUMEN_GEMMA4_GRAMMAR_LARK=0` turns it off). `LUMEN_GEMMA4_LM_HEAD_4BIT=1` reads a 4-bit copy of the output head instead: about 7% faster decode for 92.6% top-token agreement with the 8-bit head (+0.46 GB).",
     },
     RecommendedModel {
         // Size-min derivation: the MoE experts (the size bulk) re-quantized to
@@ -274,7 +279,8 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         // model is ~15.5 GiB in memory; the 0.6 GiB vision tower is read the first time an image
         // arrives and stays, the 0.6 GiB draft head is read with the first greedy request and stays (`LUMEN_INKLING2_DRAFT=0` leaves it out).
         // Measured on an M3 Max: a 5,167-token prompt
-        // peaks at 17.2 GiB (allocator), prefill 400 tok/s, decode 22-25 tok/s; each cached token
+        // peaks at 17.2 GiB (allocator); prefill about 600 tok/s, plain decode about 42 tok/s
+        // (2026-12); each cached token
         // costs 192 KiB, so the context is capped at 64K tokens (12 GiB).
         id: "mlx-community/Inkling-2-Mini-oQ4e-mtp",
         revision: None,
@@ -282,7 +288,7 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         label: "Inkling 2 Mini — 26.4B-A3.4B looped MoE (oQ4e)",
         approx_size_gb: 17,
         min_ram_gb: 24,
-        notes: "**A looped reasoning MoE: 26.4B parameters, 3.4B active, its middle 12 layers run three times per token.** 4.9 bits per weight, ~16 GB of RAM for the weights plus 192 KB per token of context (64K tokens at most). Chat with reasoning (`reasoning_effort`: none, minimal, low, medium, high, xhigh, max, or a number up to 0.99), tool calls and image input (a picture costs one token per 40-pixel block, no resizing; the 0.6 GB vision tower loads with the first image); reuses the previous turn's state, so a follow-up feeds only the new tokens, pictures included. Requests decode with the bundled draft head, which measured 1.1 to 2.1 times the plain speed for greedy ones and the plain speed up to about 1.9 times for sampled ones on an M3 Max (it adds 0.7 GB; `LUMEN_INKLING2_DRAFT=0` turns it off). Not yet: `response_format` and a forced `tool_choice`. Decode ~22-25 tok/s on an M3 Max.",
+        notes: "**A looped reasoning MoE: 26.4B parameters, 3.4B active, its middle 12 layers run three times per token.** 4.9 bits per weight, ~16 GB of RAM for the weights plus 192 KB per token of context (64K tokens at most). Chat with reasoning (`reasoning_effort`: none, minimal, low, medium, high, xhigh, max, or a number up to 0.99), tool calls and image input (a picture costs one token per 40-pixel block, no resizing; the 0.6 GB vision tower loads with the first image); reuses the previous turn's state, so a follow-up feeds only the new tokens, pictures included. Requests decode with the bundled draft head, which measured 1.1 to 2.1 times the plain speed for greedy ones and the plain speed up to about 1.9 times for sampled ones on an M3 Max (it adds 0.7 GB; `LUMEN_INKLING2_DRAFT=0` turns it off). Not yet: `response_format` and a forced `tool_choice`. On an M3 Max it reads a prompt at about 600 tok/s and decodes about 42 tok/s without the draft head, up to about 79 with it on very predictable text.",
     },
 ];
 
