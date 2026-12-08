@@ -5391,6 +5391,48 @@ static DEFECTS: &[Defect] = &[
         )],
         ..PLAIN
     },
+    Defect {
+        name: "readme-model-table-falls-behind-the-catalog",
+        symptom: "a model's entry changed and the README's tables did not, so the README went on listing the old download size, memory or repository",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/catalog.rs",
+            find: "approx_size_gb: 19,",
+            replace: "approx_size_gb: 18, // defect: the catalog moved on",
+        }],
+        guards: &[srv_test(
+            "readme_models",
+            "the_readme_model_tables_are_the_catalog",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "readme-leaves-a-family-undescribed",
+        symptom: "a family was added or renamed and the README only gained a table row, so nothing said what the family does or does not do",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/catalog.rs",
+            find: "label: \"Inkling 2\",",
+            replace: "label: \"Inkling Next\", // defect: a family the README never describes",
+        }],
+        guards: &[srv_test(
+            "readme_models",
+            "every_catalog_family_is_described_outside_the_tables",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "readme-tells-you-to-download-a-retired-model",
+        symptom: "a recommended repository changed and a download command in the guides kept the old one",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/catalog.rs",
+            find: "id: \"mlx-community/Inkling-2-Mini-oQ4e-mtp\",",
+            replace: "id: \"mlx-community/Inkling-2-Mini-oQ4e-v2\", // defect: the guides keep the old id",
+        }],
+        guards: &[srv_test(
+            "readme_models",
+            "every_download_command_names_a_catalog_model",
+        )],
+        ..PLAIN
+    },
 ];
 
 /// The file a mutation edits.

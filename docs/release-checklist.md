@@ -148,6 +148,14 @@ local model, one of each shape:
       log) and the answer still makes sense. A prefix-cache bug looks like a
       *quality* regression, not an error.
 
+## 6. Documents
+
+- [ ] Every model change since the last release is in the README (tables **and**
+      the family's paragraph) and in the release notes —
+      `docs/maintainer-workflow.md` §7. The test checks the tables only.
+- [ ] `git log <last tag>..HEAD -- crates/lumen-server/src/catalog.rs` read
+      line by line against both.
+
 ---
 
 ## Regression policy

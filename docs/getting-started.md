@@ -1,7 +1,7 @@
 # Getting started
 
 Step-by-step walkthrough for setting up `lumen-rs` from a clean clone
-and exercising every validated path. Companion to the top-level
+and exercising it. Companion to the top-level
 [README](../README.md) — the README is the reference; this doc is the
 copy-paste recipe.
 
@@ -9,199 +9,112 @@ copy-paste recipe.
 
 | | |
 |---|---|
-| Hardware | Apple Silicon (M1/M2/M3/M4) |
+| Hardware | Apple Silicon (M1 or later) |
 | OS | macOS 14+ |
-| Rust | `rustup` with stable 1.85+ (edition 2024) |
-| Python | 3.10+ (only needed for fixture download or mlx-lm parity) |
-| Disk | ~50 GB for full Gemma 4 + Qwen3.6 checkpoints + `target/` |
-| Memory | Embedding ≈ 1 GB · Gemma 4 26B-A4B 4-bit ≈ 22 GB |
+| Rust | `rustup` with stable 1.87+ (edition 2024) |
+| Build tools | Xcode (for the Metal shader compiler) and CMake |
+| Python | 3.10+ with `mlx-lm`, only for parity comparisons |
+| Disk | the model download plus several GB for `target/` |
+| Memory | see **Min RAM** in the [README's model tables](../README.md#models) |
 
-## 1. Clone the repo + candle fork
-
-`Cargo.toml` references a sibling `candle/` directory carrying our
-single-line `clear_kv_cache` patch (see [DEPENDENCIES.md](../DEPENDENCIES.md)).
+## 1. Clone
 
 ```bash
-mkdir -p ~/your-projects && cd ~/your-projects/
-
-# This repo
 git clone https://github.com/rabbitson87/lumen-rs.git
-
-# Sibling candle checkout — must be at ../candle/ relative to lumen-rs/
-git clone https://github.com/huggingface/candle.git
-# Apply the `pub fn clear_kv_cache` patch (see DEPENDENCIES.md for the diff)
+cd lumen-rs
 ```
 
-Final layout:
-
-```
-your-projects/
-  ├── candle/         (patched fork)
-  └── lumen-rs/       (this repo)
-```
+No sibling checkouts are needed: the forks are pinned by git URL and SHA in
+`Cargo.toml` ([DEPENDENCIES.md](../DEPENDENCIES.md)).
 
 ## 2. Build
 
-The default build covers the embedding endpoint + `lumen-server`.
-
 ```bash
-cd ~/your-projects/lumen-rs
-
-cargo build --release                              # embedding only
-cargo build --release --features mlx-native        # + Gemma 4 chat
+cargo build --release -p lumen-server    # mlx-native is on by default
 ```
 
-Add Qwen3.6 (opt-in) when you also want the Candle-based MoE backend:
+The first build downloads the dependencies and compiles MLX from source —
+allow about 10 minutes on a clean machine. Later builds are incremental.
+
+Verify:
 
 ```bash
-cargo build --release -p lumen-server
-```
-
-The first build downloads dependencies and compiles ~250 crates — allow
-5–10 minutes on a clean machine. Subsequent builds are incremental.
-
-### Verify
-
-```bash
-cargo test -p lumen-mlx
-# expected: 7 passed; 0 failed
+cargo test -p lumen-mlx    # the tests that need neither a GPU nor weights
 ```
 
 ## 3. Download models
 
-`lumen-rs` does not bundle any weights. Set env vars to local
-checkpoint directories.
-
-### Qwen3-Embedding-0.6B (MLX 8-bit)
+`lumen-rs` does not bundle any weights. The
+[README's model tables](../README.md#models) list what it recommends. Three to
+start with:
 
 ```bash
-huggingface-cli download \
-  mlx-community/Qwen3-Embedding-0.6B-8bit-mlx \
+# Embeddings
+hf download mlx-community/Qwen3-Embedding-0.6B-8bit \
   --local-dir ~/models/qwen3-embedding-0.6b-8bit
 
-export EMBEDDING_MODEL_ID=~/models/qwen3-embedding-0.6b-8bit
+# Chat: Inkling 2 Mini (text and images, 24 GB of RAM or more)
+hf download mlx-community/Inkling-2-Mini-oQ4e-mtp \
+  --local-dir ~/models/Inkling-2-Mini-oQ4e-mtp
+
+# Chat: Gemma 4 26B-A4B (NVFP4)
+hf download mlx-community/gemma-4-26b-a4b-it-nvfp4 \
+  --local-dir ~/models/gemma-4-26b-a4b-it-nvfp4
 ```
 
-### Gemma 4 26B-A4B (MLX 4-bit)
-
-```bash
-huggingface-cli download \
-  mlx-community/gemma-4-26b-a4b-mlx-4bit \
-  --local-dir ~/models/gemma-4-26b-a4b-mlx-4bit
-
-export MODEL_ID=~/models/gemma-4-26b-a4b-mlx-4bit
-```
-
-On 24 GB machines, use the 3-bit variant
-(`mlx-community/gemma-4-26b-a4b-mlx-3bit`, ~16 GB resident).
-
-### Qwen3.6 35B-A3B mxfp4 (optional, opt-in)
-
-```bash
-huggingface-cli download \
-  mlx-community/Qwen3.6-35B-A3B-mxfp4 \
-  --local-dir ~/models/qwen3.6-35b-a3b-mxfp4
-
-# Serve it by passing the directory as MODEL_ID (§3).
-```
+(`huggingface-cli download` does the same on older `huggingface_hub`.) Qwen
+chat models can also be given as a repo id in `MODEL_ID`; the server downloads
+them on first start.
 
 ## 4. Run the bundled examples
 
-### Embedding smoke
-
-Loads model, embeds 3 KR/EN phrases, prints timings + cosines.
-
-```bash
-cargo run --release --features mlx-native -p lumen-mlx --example embedding_parity
-```
-
-Expected (M3 Max):
-
-```
-[smoke] embed b=3 over 5 iters: median=19.35ms min=18.72ms max=22.35ms
-[smoke] OK: semantic ordering preserved
-```
-
-### Embedding quality (25-item KR/EN corpus)
-
-```bash
-cargo run --release --features mlx-native -p lumen-mlx --example embedding_parity
-```
-
-Expected:
-
-```
-[quality] P@1 = 0.960   P@3 = 0.880   MRR = 0.980
-```
-
-### Compare qmv_fast vs naive 8-bit kernel
-
-```bash
-# Cooperative simdgroup (default):
-cargo run --release --features mlx-native -p lumen-mlx --example embedding_parity
-
-# Naive 1-thread/output (forced):
-LUMEN_EMBEDDING_BATCH_ROWS=1 \
-  cargo run --release --features mlx-native -p lumen-mlx --example embedding_parity
-```
-
-You should see ~19 ms vs ~35 ms — proof the kernel optimization
-preserves quality (identical cosine ordering) while halving latency.
-
-### Gemma 4 native E2E bench
-
-```bash
-cargo run --release --features mlx-native \
-  -p lumen-mlx --example bench_gemma4_native_e2e -- \
-  PROMPT_LEN=4096 STEPS=32 WARMUP=8
-```
-
-Expected (M3 Max): ~18.8 ms/step decode with the custom flash-attn
-primitive (vs ~19.9 ms with mlx default sdpa).
-
-### Qwen3.6 MLX bench
-
-```bash
-MODEL_ID=mlx-community/Qwen3.6-35B-A3B-mxfp4 \
-PROMPT_LEN=2048 STEPS=32 WARMUP=8 \
-  cargo run --release --features mlx-native \
-    -p lumen-mlx --example bench_mlx_e2e
-```
-
-Expected (M3 Max): ~14.85 ms/step p50, 67.3 tok/s.
-
-## 5. Run the HTTP server
-
-### Embedding + Gemma 4 (recommended)
+### Embedding parity and quality
 
 ```bash
 EMBEDDING_MODEL_ID=~/models/qwen3-embedding-0.6b-8bit \
-MODEL_ID=~/models/gemma-4-26b-a4b-mlx-4bit \
-  cargo run --release --features mlx-native --bin lumen-server
+  cargo run --release --features mlx-native -p lumen-mlx --example embedding_parity
 ```
+
+It ends with `[parity] PASS` and prints the retrieval scores (P@1 0.96 on the
+bundled 25-item KR/EN corpus). Add `LUMEN_EMBEDDING_BATCH_ROWS=1` to embed one
+sequence at a time and compare the speed.
+
+### Decode benches
+
+```bash
+# Gemma 4
+MODEL_ID=~/models/gemma-4-26b-a4b-it-nvfp4 \
+PROMPT_LEN=4096 STEPS=32 WARMUP=8 \
+  cargo run --release --features mlx-native -p lumen-mlx --example bench_gemma4_native_e2e
+
+# Qwen
+MODEL_ID=mlx-community/Qwen3.6-35B-A3B-mxfp4 \
+PROMPT_LEN=2048 STEPS=32 WARMUP=8 \
+  cargo run --release --features mlx-native -p lumen-mlx --example bench_mlx_e2e
+```
+
+Compare against your own earlier runs;
+[`maintainer-workflow.md`](maintainer-workflow.md) §8 has reference numbers.
+
+## 5. Run the HTTP server
+
+```bash
+EMBEDDING_MODEL_ID=~/models/qwen3-embedding-0.6b-8bit \
+MODEL_ID=~/models/Inkling-2-Mini-oQ4e-mtp \
+  cargo run --release -p lumen-server
+```
+
+Set `MODEL_ID`: the built-in default is a model the loader cannot read.
+`EMBEDDING_MODEL_ID` is optional.
+
+Prompts over 16,384 tokens are refused unless `LUMEN_MAX_PROMPT_TOKENS` is
+raised.
 
 Default listen address: `127.0.0.1:41110`. Override with `LUMEN_HOST` /
 `PORT` (`HOST` is accepted too, as an IP address). Before binding anything but
 loopback, set `LUMEN_API_KEY`: every route but `/health` then needs
 `Authorization: Bearer <key>` or `x-api-key: <key>`. `LUMEN_CORS`
 (`off` | `localhost` | `all`) controls which browser origins may read responses.
-
-### Embedding only
-
-```bash
-EMBEDDING_MODEL_ID=~/models/qwen3-embedding-0.6b-8bit \
-  cargo run --release --bin lumen-server
-```
-
-`/v1/chat/completions` returns 503 when no chat model is configured.
-
-### + Qwen3.6 chat (opt-in)
-
-```bash
-EMBEDDING_MODEL_ID=~/models/qwen3-embedding-0.6b-8bit \
-MODEL_ID=~/models/gemma-4-26b-a4b-mlx-4bit \
-  cargo run --release --bin lumen-server
-```
 
 ### Smoke-test the endpoints
 
@@ -216,37 +129,41 @@ curl -s localhost:41110/v1/embeddings \
 curl -s localhost:41110/v1/chat/completions \
   -H 'content-type: application/json' \
   -d '{
-    "model": "gemma-4-26b-a4b",
+    "model": "local",
     "messages": [{"role":"user","content":"Capital of South Korea?"}],
-    "max_tokens": 32
-  }' | jq -r '.choices[0].message.content'
+    "max_tokens": 256
+  }' | jq '.choices[0].message'
 ```
 
-### Image input (optional)
+A reasoning model returns its reasoning apart from the answer, in
+`message.reasoning`.
 
-Gemma 4 and Qwen 3.6 both ship an image tower, but neither is loaded
-unless you ask for it — it costs ~1.1 GB (Gemma 4) or ~0.9 GB (Qwen 3.6)
-on top of the text weights. Restart the server with:
+### Image input
+
+Inkling 2 reads images as it is (the server started above is enough). Gemma 4 and
+Qwen ship an image tower that is loaded only if you ask for it — it costs about
+1.1 GB (Gemma 4) or 0.9 GB (Qwen) on top of the text weights. Point `MODEL_ID`
+at a checkpoint that kept its `vision_tower.*` weights:
 
 ```bash
 LUMEN_VISION=1 \
 LUMEN_VISION_MAX_SOFT_TOKENS=140 \
-MODEL_ID=~/models/mlx-community--gemma-4-26b-a4b-it-4bit \
-  cargo run --release --features mlx-native --bin lumen-server
+MODEL_ID=/path/to/gemma-4-checkpoint-with-vision \
+  cargo run --release -p lumen-server
 ```
 
 `LUMEN_VISION_MAX_SOFT_TOKENS=140` halves the patch grid versus the
 checkpoint default of 280, which keeps peak memory near the text-only
 footprint on a 36 GB machine.
 
-Qwen 3.6 **and 3.8** are the same flag, with a token budget instead of a
-soft-token one (`LUMEN_VISION_MAX_IMAGE_TOKENS`, default 1024):
+Qwen takes the same flag, with a token budget instead of a soft-token one
+(`LUMEN_VISION_MAX_IMAGE_TOKENS`, default 1024):
 
 ```bash
 LUMEN_VISION=1 \
 LUMEN_VISION_MAX_IMAGE_TOKENS=512 \
-MODEL_ID=~/models/Qwen3.6-27B-MTPLX-Speed \
-  cargo run --release --features mlx-native --bin lumen-server
+MODEL_ID=/path/to/qwen-checkpoint-with-vision \
+  cargo run --release -p lumen-server
 ```
 
 Either way, the request looks the same:
@@ -256,8 +173,8 @@ B64=$(base64 -i some-image.png)
 curl -s localhost:41110/v1/chat/completions \
   -H 'content-type: application/json' \
   -d "{
-    \"model\": \"gemma-4-26b-a4b\",
-    \"max_tokens\": 128,
+    \"model\": \"local\",
+    \"max_tokens\": 256,
     \"messages\": [{\"role\": \"user\", \"content\": [
       {\"type\": \"text\", \"text\": \"Describe this image in one sentence.\"},
       {\"type\": \"image_url\", \"image_url\": {\"url\": \"data:image/png;base64,$B64\"}}
@@ -272,103 +189,77 @@ and leave image input disabled. There is also a CLI path that skips HTTP
 entirely:
 
 ```bash
-LUMEN_VISION=1 MODEL_ID=~/models/mlx-community--gemma-4-26b-a4b-it-4bit \
+LUMEN_VISION=1 MODEL_ID=/path/to/gemma-4-checkpoint-with-vision \
   cargo run --release --features mlx-native -p lumen-mlx \
   --example gemma4_vision_describe -- some-image.png "What is this?"
 ```
 
-### Reasoning effort (Qwen 3.8 only)
-
-Qwen 3.8's chat template prepends an instruction sentence to the system prompt
-when thinking is on, and the model was tuned with it there. lumen injects it
-automatically — the capability is read from the checkpoint's own
-`chat_template.jinja`, so 3.5 / 3.6 render exactly as before and no flag is
-needed to get 3.8 right:
+### Reasoning effort
 
 ```bash
 curl -s localhost:41110/v1/chat/completions \
   -H 'content-type: application/json' \
-  -d '{"model":"q","messages":[{"role":"user","content":"..."}],
+  -d '{"model":"local","messages":[{"role":"user","content":"..."}],
        "reasoning_effort":"low"}'
 ```
 
-OpenAI's scale (`minimal|low|medium|high`) is mapped onto Qwen's
-(`low|medium|xhigh`): `high` becomes `xhigh`, `minimal` turns thinking off
-entirely, and an unrecognized value falls back to the default rather than
-failing the request. `medium` deliberately injects nothing — that is upstream's
-own behaviour. Thinking on with no level named gets `xhigh`, matching the
-template's `default('xhigh')`.
+- **Inkling 2** takes `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+  `max` or a number up to 0.99.
+- **Qwen 3.8** (give it as a local directory: with a repo id the levels are
+  off). Its chat template prepends an instruction sentence to the system
+  prompt when thinking is on, and the model was tuned with it there. lumen
+  injects it automatically — the capability is read from the checkpoint's own
+  `chat_template.jinja`, so 3.5 / 3.6 render exactly as before. OpenAI's scale
+  (`minimal|low|medium|high`) is mapped onto Qwen's (`low|medium|xhigh`):
+  `high` becomes `xhigh`, `minimal` turns thinking off entirely, and an
+  unrecognized value falls back to the default rather than failing the request.
+  `medium` deliberately injects nothing — that is upstream's own behaviour.
+  Thinking on with no level named gets `xhigh`, matching the template's
+  `default('xhigh')`. `LUMEN_QWEN35_REASONING_EFFORT=0` suppresses the block on
+  a checkpoint that declares it (an A/B hatch); there is no force-on.
 
-Set `LUMEN_QWEN35_REASONING_EFFORT=0` to suppress the block on a checkpoint that
-declares it (an A/B hatch). There is no force-ON: a 3.6 checkpoint was never
-trained on that sentence.
-
-## 7. Common A/B switches
+## 6. Common A/B switches
 
 | Env | Default | Effect |
 |---|---|---|
-| `LUMEN_EMBEDDING_BATCH_ROWS=1` | off | Force naive 8-bit GEMM (embedding path) |
-| `LUMEN_GEMMA4_CUSTOM_FLASH_ATTN=0` | on | Disable custom flash-attn primitive |
-| `LUMEN_GEMMA4_PREFILL_SYNC=0` | on | Skip explicit eval-sync after prefill |
-| `LUMEN_MLX_BACKEND=native` | **native** | The mlx-rs runner, the only one. `mlx-native` is accepted too; the removed `pyo3` / `subprocess` runners are refused |
+| `LUMEN_EMBEDDING_BATCH_ROWS=1` | 32 | Embed one sequence at a time |
+| `LUMEN_INKLING2_DRAFT=0` | on | Inkling 2 without its draft head |
+| `LUMEN_QWEN35_MTP=0` | auto | Qwen without a checkpoint's MTP head |
+| `LUMEN_GEMMA4_CUSTOM_FLASH_ATTN=0` | on | Gemma 4 without the custom flash-attention kernel |
 
-**The Qwen 3.6 fusion opt-outs that used to be listed here are gone**, and were
-gone from the code long before they were removed from this table: seven
-`LUMEN_DISABLE_*_FUSION` variables that went with the Candle backend in
-`7eacd3a`. Anyone who followed this table set them and got silence.
+The registered flags and their defaults are in
+**[`env-flags.md`](env-flags.md)**, which is generated from the source and
+verified by `cargo xtask flags --check`. Prefer that file; it cannot drift.
+`cargo xtask flags --check` also fails when a committed doc names an env var the
+source does not define.
 
-Their MLX-era replacements are registered flags, so they are in
-**[`env-flags.md`](env-flags.md)** — which is generated from the source and
-verified by `cargo xtask flags --check`, rather than maintained by hand like
-this table. Prefer that file; it cannot drift.
+## 7. Troubleshooting
 
-`cargo xtask flags --check` now also fails when *any* committed doc names an
-env var the source does not define, which is what surfaced these.
-
-## 8. Troubleshooting
-
-See the [README's Troubleshooting section](../README.md#troubleshooting)
-for the standard pitfalls (missing candle fork, missing model env vars,
-slow embedding latency, OOM on Gemma 4). The rest of this section
-documents issues specific to the validation workflow.
+See the [README's Troubleshooting section](../README.md#troubleshooting) for the
+standard pitfalls. Two that concern measuring:
 
 ### Thermal throttling skews A/B numbers
 
-The mean step-latency reported by the bench is sensitive to thermal
-state. After a hot run, the mean can drift +50 % even though the
-algorithmic comparison is unchanged. Use `p50` (printed alongside
-`mean`) as the apples-to-apples metric; let the machine cool for 60 s
-between A/B runs.
+The mean step latency reported by a bench is sensitive to thermal state. After a
+hot run, the mean can drift +50 % even though the algorithmic comparison is
+unchanged. Use `p50` (printed alongside `mean`) as the apples-to-apples metric;
+let the machine cool for 60 s between A/B runs.
 
-### `hf upload` 403 Forbidden
+### Slow `cargo build` the first time
 
-The fixtures dataset is under the `hsng95` namespace by default. If you
-clone this repo and want to publish your own fixture builds, replace
-(`DEFAULT_REPO`) and use a token with **Write + Create repos** scope.
-Fine-grained tokens need both checks; classic "Write" tokens cover
-both implicitly.
+The default build compiles MLX from source (CMake and the Metal shader
+compiler), which dominates the first build. Set `CARGO_BUILD_JOBS` to your
+performance-core count to avoid scheduler thrash on small M-series machines.
 
-### Slow `cargo build` first time
+## 8. What next?
 
-The default build compiles MLX from source (cmake + the Metal shader
-compiler), which dominates the first build. Use `cargo build --release`
-with `CARGO_BUILD_JOBS`
-matched to your performance cores to avoid scheduler thrash on small
-M-series machines.
+- The TurboQuant codec (`lumen-core`) is hardware-agnostic — a CUDA backend
+  would only need a new dispatcher.
+- PagedAttention is **not** on the roadmap. It was measured before being built
+  and would reclaim under 1% of process memory on this workload; the
+  scaffolding crate was deleted. `docs/maintainer-workflow.md` §9 has the
+  numbers.
 
-## 9. What next?
-
-- The TurboQuant codec (`lumen-core`) is hardware-agnostic — a CUDA
-  backend would only need a new dispatcher.
-- PagedAttention is **not** on the roadmap. It was measured before being
-  built and would reclaim under 1% of process memory on this workload;
-  the scaffolding crate was deleted. `docs/maintainer-workflow.md` §9 has
-  the numbers. The remaining memory lever is bf16 KV storage; prefill
-  chunking already ships (`LUMEN_QWEN35_PREFILL_CHUNK`, default 2048) and
-  §9 gives its memory-versus-latency exchange rate.
-- Spec-decode + MTP draft heads are partially implemented for the
-  Qwen3.6 path; see `LUMEN_SPEC=mtp` and `LUMEN_QWEN35_HF_ORIGINAL`.
-
-For day-to-day questions, the source-level docstrings under
-`crates/*/src/` are the authoritative answer — most non-obvious
-behavior is annotated where it lives.
+For day-to-day questions, the source-level docstrings under `crates/*/src/` are
+the authoritative answer — most non-obvious behavior is annotated where it
+lives.

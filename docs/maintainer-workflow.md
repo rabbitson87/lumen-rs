@@ -277,6 +277,39 @@ When adding new features:
 
 ---
 
+## 7. Model changes update the docs
+
+A change that adds, removes or alters a model the server serves updates the
+documents **in the same pull request**. That covers a family or a recommended
+model, a capability (images, tool calls, reasoning, a draft head, a limit), a
+default, and a published speed or size.
+
+1. `crates/lumen-server/src/catalog.rs` — the entry and its notes. The app
+   shows the notes as they are, so a stale speed or setting there is a stale
+   document.
+2. `README.md`, the model tables — regenerate them, never edit them by hand:
+
+   ```bash
+   LUMEN_UPDATE_README=1 cargo test -p lumen-server --test readme_models
+   ```
+
+3. `README.md`, the family's paragraph under "What each family does" — what it
+   does, what it does **not**, and how each part is switched. Check the claims
+   against the code, not against an older document.
+4. `docs/getting-started.md` and `crates/lumen-app/README.md` — when the change
+   touches a step or a statement they carry.
+5. Speed figures: only measured ones, with the machine and when. Remove a
+   figure a change made false rather than leave it.
+6. At a release, the notes name every model change since the last one.
+
+`crates/lumen-server/tests/readme_models.rs` runs with the suite and fails when
+the tables differ from the catalog, when a catalog family is not described
+outside the tables, and when a download command names a model the catalog does
+not list. It cannot judge prose: steps 3 to 5 are for the author and the
+reviewer.
+
+---
+
 ## 8. Performance reference numbers (M3 Max, sanity gates)
 
 Use these as the "did I break something?" thresholds. If a perf bench

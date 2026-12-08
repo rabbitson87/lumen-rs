@@ -24,11 +24,8 @@ cd ..
 # 2. Build the inference server (the desktop app spawns this as a subprocess)
 cargo build -p lumen-server --release
 
-# 3. Generate placeholder icons (Tauri ships a CLI helper). Replace the source
-#    PNG when you have a real brand mark.
-mkdir -p icons
-# Provide your own 1024x1024 PNG at /tmp/lumen-icon-source.png, then:
-# cargo tauri icon /tmp/lumen-icon-source.png
+# 3. Icons are committed under icons/. To replace the brand mark, run
+#    `cargo tauri icon <a 1024x1024 PNG>`.
 ```
 
 ## Dev loop
@@ -66,8 +63,8 @@ not notarized. Releases ship that way; users clear the download's quarantine onc
                        ▲  invoke() / event listen
                        ▼
 ┌─ Webview (Svelte 5) ────────────────────────────────────────────┐
-│  • single-window dashboard, 6 cards always visible              │
-│  • no routing, no tabs — everything editable in place           │
+│  • tabs: Models & Server, Tuning, API, Debug, Language          │
+│  • no routing — everything editable in place                    │
 └────────────────────────────────────────────────────────────────┘
 ```
 
@@ -85,12 +82,14 @@ The supervisor looks for `lumen-server` in this order:
 
 Lives at `~/Library/Application Support/ai.lumen.app/config.toml`. Edit manually or via
 the UI; the file is rewritten on every UI mutation. The MODELS card's "Download" action
-writes weights under `~/Library/Application Support/ai.lumen.app/models/<repo-id>/`.
+writes weights under `~/models/<owner>--<name>/` by default.
+
+The models the app offers come from the server's catalog
+(`lumen-server --catalog`, `crates/lumen-server/src/catalog.rs`); the top-level README
+lists them.
 
 ## What's not in v1
 
 - Chat UI — deferred. Third-party clients use `/v1/chat/completions` directly.
-- Streaming metrics from the server — `server_metrics` returns `None` until `lumen-server`
-  exposes a `/v1/metrics` endpoint.
+- KV-cache size in the server metrics (`kv_cache_mb` is not reported).
 - Windows / Linux builds.
-- Auto-update — `tauri-plugin-updater` is wired up but disabled in v1.
