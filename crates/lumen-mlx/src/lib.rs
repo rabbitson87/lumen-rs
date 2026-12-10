@@ -77,6 +77,7 @@ mod vision_splice;
 /// load. Ungated: plain libc, no MLX.
 pub mod host_memory;
 pub mod kv_disk;
+pub mod kv_quant;
 
 /// Metal memory configuration re-exports. Used by `lumen-server` to
 /// raise the wired-memory cap (mirrors mlx-lm's `wired_limit()` context).

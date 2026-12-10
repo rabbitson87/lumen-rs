@@ -5522,12 +5522,12 @@ static DEFECTS: &[Defect] = &[
         name: "kv-quant-threshold-default-moves",
         symptom: "the Gemma auto threshold for quantizing the KV moved from 16,384 tokens, so requests between the old and new value changed cache kind with no setting changed",
         revert: &[Mutation {
-            path: "crates/lumen-mlx/src/gemma4_moe.rs",
-            find: "raw.and_then(|s| s.parse().ok()).unwrap_or(16384usize).max(1)",
-            replace: "raw.and_then(|s| s.parse().ok()).unwrap_or(8192usize).max(1) // defect: moved default",
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "const DEFAULT_AUTO_THRESHOLD_TOKENS: usize = 16384;",
+            replace: "const DEFAULT_AUTO_THRESHOLD_TOKENS: usize = 8192; // defect: moved default",
         }],
         guards: &[mlx(
-            "gemma4_moe::imp::tests::the_auto_threshold_is_16384_unless_a_number_is_given_and_never_below_one",
+            "kv_quant::config::tests::the_auto_threshold_is_16384_unless_a_number_is_given_and_never_below_one",
         )],
         ..PLAIN
     },
@@ -5535,12 +5535,12 @@ static DEFECTS: &[Defect] = &[
         name: "kv-quant-bits-accept-5",
         symptom: "a Gemma KV bit width the quantized cache is not validated for (5) was taken as given instead of falling back to 4",
         revert: &[Mutation {
-            path: "crates/lumen-mlx/src/gemma4_moe.rs",
-            find: "Some(b) if b == 3 || b == 4 || b == 6 || b == 8 => b,",
-            replace: "Some(b) if b == 3 || b == 4 || b == 5 || b == 6 || b == 8 => b, // defect: 5 accepted",
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "bits: &[4, 3, 6, 8],",
+            replace: "bits: &[4, 3, 5, 6, 8], // defect: 5 accepted",
         }],
         guards: &[mlx(
-            "gemma4_moe::imp::tests::the_quant_kv_bits_are_3_4_6_or_8_and_anything_else_is_4",
+            "kv_quant::config::tests::gemma_bits_are_3_4_6_or_8_and_anything_else_is_4",
         )],
         ..PLAIN
     },
@@ -5561,12 +5561,12 @@ static DEFECTS: &[Defect] = &[
         name: "kv-quant-auto-starts-one-token-late",
         symptom: "auto mode quantized a request only above the threshold, not at it, so a prompt of exactly the threshold stayed bf16",
         revert: &[Mutation {
-            path: "crates/lumen-mlx/src/gemma4_moe.rs",
-            find: "Gemma4QuantKvMode::Auto => prompt_tokens >= threshold,",
-            replace: "Gemma4QuantKvMode::Auto => prompt_tokens > threshold, // defect: starts one token late",
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "KvQuantMode::Auto => prompt_tokens >= self.auto_threshold_tokens,",
+            replace: "KvQuantMode::Auto => prompt_tokens > self.auto_threshold_tokens, // defect: starts one token late",
         }],
         guards: &[mlx(
-            "gemma4_moe::imp::tests::a_request_is_quantized_by_the_mode_and_auto_starts_at_the_threshold_itself",
+            "kv_quant::config::tests::a_request_is_quantized_by_the_mode_and_auto_starts_at_the_threshold_itself",
         )],
         ..PLAIN
     },
@@ -5632,6 +5632,69 @@ static DEFECTS: &[Defect] = &[
         }],
         guards: &[mlx(
             "kv_disk::tests::the_identity_of_a_fixed_model_and_settings_is_pinned",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-gate-reads-zero-as-on",
+        symptom: "the shared old on/off KV gate (LUMEN_GEMMA4_QUANT_KV) turned the cache on for `0`, so a deployment that switched it off got it on",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "env.get(name).is_some_and(|v| v == \"1\")",
+            replace: "env.get(name).is_some_and(|v| v == \"0\") // defect: 0 is on",
+        }],
+        guards: &[mlx("kv_quant::config::tests::a_gate_is_on_for_exactly_one")],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-old-bits-name-beats-the-neutral-one",
+        symptom: "LUMEN_GEMMA4_QUANT_KV_BITS won over LUMEN_KV_QUANT_BITS, so the setting every model reads was silently ignored where the old name was also set",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "let bits = if neutral.is_some() { neutral_bits } else { own_bits };",
+            replace: "let bits = if own.is_some() { own_bits } else { neutral_bits }; // defect: old name wins",
+        }],
+        guards: &[mlx(
+            "kv_quant::config::tests::the_neutral_bits_win_and_qwen_takes_eight_only",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-qwen-gets-auto",
+        symptom: "Qwen was handed `auto` for its KV quantization although its cache is built before the prompt is known, so `auto` quantized nothing and said nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "                auto: false,\n",
+            replace: "                auto: true, // defect: Qwen takes auto\n",
+        }],
+        guards: &[mlx(
+            "kv_quant::config::tests::qwen_is_on_by_its_flag_and_has_no_auto",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-qwen-takes-four-bits",
+        symptom: "Qwen's KV was quantized at four bits when asked for, where its attention output drifts to cos 0.991 against bf16 instead of 0.99994 at eight",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "bits: &[8],",
+            replace: "bits: &[8, 4], // defect: 4 accepted",
+        }],
+        guards: &[mlx(
+            "kv_quant::config::tests::the_neutral_bits_win_and_qwen_takes_eight_only",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-identity-forgets-the-generic-kv-quant-switches",
+        symptom: "a snapshot saved with LUMEN_KV_QUANT_MODE=on was served to a run with it off, because the generic KV-quant env names were not part of the identity",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_disk.rs",
+            find: "    \"LUMEN_KV_QUANT_\",\n",
+            replace: "    \"LUMEN_KV_QUANT_UNUSED\", // defect: prefix not covered\n",
+        }],
+        guards: &[mlx(
+            "kv_disk::tests::the_identity_covers_the_switches_of_the_quantized_kv_caches",
         )],
         ..PLAIN
     },

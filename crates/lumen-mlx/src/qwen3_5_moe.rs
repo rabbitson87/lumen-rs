@@ -59,6 +59,7 @@ mod imp {
         reset_layer_sub_timings, store_fine_timings,
     };
 
+    use crate::kv_quant::{self, KvFamily, KvQuantConfig, KvQuantMode, ProcessEnv};
     use crate::native_attention::{
         SPARSE_DECODE_MIN_KEYS, quantized_kv_attention, sdpa, sdpa_page_sparse, sdpa_split,
         sparse_decode, sparse_keep_pages,
@@ -267,37 +268,37 @@ mod imp {
         }
     }
 
-    /// Bits and group size of `LUMEN_QWEN35_QUANT_KV`. Eight bits: at four,
-    /// attention output drifts to cos ≈ 0.991 against bf16 on random data,
-    /// against 0.99994 at eight.
-    const QUANT_KV_BITS: i32 = 8;
-    const QUANT_KV_GROUP_SIZE: i32 = 64;
-
     /// How a Qwen 3.5 prompt cache stores the full-attention layers' KV.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum KvPlan {
         /// bf16.
         Dense,
-        /// Affine-quantized at [`QUANT_KV_BITS`] / [`QUANT_KV_GROUP_SIZE`] (`LUMEN_QWEN35_QUANT_KV`).
-        Quant,
+        /// Affine-quantized (`LUMEN_QWEN35_QUANT_KV`, or `LUMEN_KV_QUANT_MODE=on`). The bits are
+        /// eight: at four, attention output drifts to cos ≈ 0.991 against bf16 on random data,
+        /// against 0.99994 at eight; the shared settings hold Qwen to it.
+        Quant { bits: i32, group_size: i32 },
         /// TurboQuant Stage 1 at `bits` (`LUMEN_QWEN35_TQ_KV`).
         Turbo { bits: u32 },
     }
 
-    /// The plan for the env values `tq` (`LUMEN_QWEN35_TQ_KV`), `quant_kv` (the flag, asked only
-    /// when TurboQuant is off) and `tq_bits` (`LUMEN_QWEN35_TQ_KV_BITS`). TurboQuant wins over
-    /// the affine cache; its switch takes exactly `1`, `true`, `on` or `yes`; its bits are 2 to 8
-    /// and 8 when missing or out of range.
+    /// The plan for the env values `tq` (`LUMEN_QWEN35_TQ_KV`), `quant` (the affine settings,
+    /// asked only when TurboQuant is off) and `tq_bits` (`LUMEN_QWEN35_TQ_KV_BITS`). TurboQuant
+    /// wins over the affine cache; its switch takes exactly `1`, `true`, `on` or `yes`; its bits
+    /// are 2 to 8 and 8 when missing or out of range.
     fn kv_plan_from(
         tq: Option<&str>,
-        quant_kv: impl FnOnce() -> bool,
+        quant: impl FnOnce() -> KvQuantConfig,
         tq_bits: Option<&str>,
     ) -> KvPlan {
         if !tq.is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes")) {
-            return if quant_kv() {
-                KvPlan::Quant
-            } else {
+            let quant = quant();
+            return if quant.mode == KvQuantMode::Off {
                 KvPlan::Dense
+            } else {
+                KvPlan::Quant {
+                    bits: quant.bits as i32,
+                    group_size: quant.group_size,
+                }
             };
         }
         let bits = tq_bits
@@ -305,6 +306,17 @@ mod imp {
             .filter(|&b| (2..=8).contains(&b))
             .unwrap_or(8);
         KvPlan::Turbo { bits }
+    }
+
+    /// The affine KV settings of the full-attention layers: the shared resolver over the process
+    /// environment, with the `LUMEN_QWEN35_QUANT_KV` flag as the on/off gate. Whatever it has to
+    /// say about the values is printed once.
+    fn qwen35_quant_kv_config() -> KvQuantConfig {
+        let (config, notes) = KvQuantConfig::resolve(KvFamily::Qwen35, &ProcessEnv, quant_kv::get);
+        for note in notes {
+            kv_quant::warn_once(&format!("[mlx] Qwen35 KV quantization: {note}"));
+        }
+        config
     }
 
     lumen_flags::flag! {
@@ -2592,16 +2604,16 @@ mod imp {
             // Linear-attn layers keep their compact SSM state unchanged.
             let plan = kv_plan_from(
                 std::env::var("LUMEN_QWEN35_TQ_KV").ok().as_deref(),
-                quant_kv::get,
+                qwen35_quant_kv_config,
                 std::env::var("LUMEN_QWEN35_TQ_KV_BITS").ok().as_deref(),
             );
             let bits = match plan {
-                KvPlan::Quant => {
+                KvPlan::Quant { bits, group_size } => {
                     return NativePromptCache::new_with_quant(
                         &self.is_linear_per_layer,
                         /* ssm_slots */ 2,
-                        QUANT_KV_GROUP_SIZE,
-                        QUANT_KV_BITS,
+                        group_size,
+                        bits,
                     );
                 }
                 KvPlan::Dense => {
@@ -5845,26 +5857,54 @@ mod imp {
     #[cfg(test)]
     mod kv_plan_tests {
         use super::{KvPlan, kv_plan_from};
+        use crate::kv_quant::{KvQuantConfig, KvQuantMode};
 
-        const fn off() -> bool {
-            false
+        fn cfg(mode: KvQuantMode) -> KvQuantConfig {
+            KvQuantConfig {
+                mode,
+                bits: 8,
+                group_size: 64,
+                auto_threshold_tokens: 16384,
+            }
         }
-        const fn on() -> bool {
-            true
+        fn off() -> KvQuantConfig {
+            cfg(KvQuantMode::Off)
         }
-        fn never() -> bool {
+        fn on() -> KvQuantConfig {
+            cfg(KvQuantMode::On)
+        }
+        fn never() -> KvQuantConfig {
             panic!("the affine switch was asked while TurboQuant is on")
         }
+        const QUANT: KvPlan = KvPlan::Quant {
+            bits: 8,
+            group_size: 64,
+        };
 
         #[test]
         fn without_a_switch_the_cache_is_dense_and_the_affine_flag_makes_it_quantized() {
             assert_eq!(kv_plan_from(None, off, None), KvPlan::Dense);
-            assert_eq!(kv_plan_from(None, on, None), KvPlan::Quant);
+            assert_eq!(kv_plan_from(None, on, None), QUANT);
             // A TurboQuant value that is not one of the four spellings is off, whatever its case.
             for v in ["0", "false", "off", "no", "", "TRUE", "On", "2"] {
                 assert_eq!(kv_plan_from(Some(v), off, None), KvPlan::Dense, "{v:?}");
-                assert_eq!(kv_plan_from(Some(v), on, None), KvPlan::Quant, "{v:?}");
+                assert_eq!(kv_plan_from(Some(v), on, None), QUANT, "{v:?}");
             }
+        }
+
+        #[test]
+        fn the_affine_cache_is_built_with_the_bits_and_group_it_was_resolved_to() {
+            let wide = || KvQuantConfig {
+                group_size: 128,
+                ..on()
+            };
+            assert_eq!(
+                kv_plan_from(None, wide, None),
+                KvPlan::Quant {
+                    bits: 8,
+                    group_size: 128
+                }
+            );
         }
 
         #[test]
