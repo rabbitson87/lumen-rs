@@ -5392,6 +5392,133 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "inkling2-window-kv-ignores-the-flag",
+        symptom: "`LUMEN_INKLING2_WINDOW_KV=0` did not keep every token of the sliding-window visits, so the flag that restores the full cache (and the A/B against it) did nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "let windowed = window_kv::get();",
+            replace: "let windowed = true; // defect: ignores the flag",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::the_window_cache_gives_the_full_cache_logits_to_the_bit_in_a_fraction_of_the_rows",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-window-kv-keeps-a-row-too-few",
+        symptom: "a sliding-window visit kept the window less two rows, not less one, so the first query after a trim lost the oldest key it can still read and the logits moved",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "NativeKvCache::windowed(window - 1)",
+            replace: "NativeKvCache::windowed(window - 2) // defect: one row too few",
+        }],
+        guards: &[
+            mlx(
+                "inkling2::tests::the_window_cache_gives_the_full_cache_logits_to_the_bit_in_a_fraction_of_the_rows",
+            ),
+            mlx(
+                "inkling2::tests::a_rollback_across_the_trim_of_the_window_gives_the_full_cache_logits",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "native-cache-window-never-trims",
+        symptom: "a window cache grew with the sequence: it let go of no row when its buffer grew, so a sliding-window visit held every token again",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_cache.rs",
+            find: "let drop = self.keep.map_or(0, |keep| prev.saturating_sub(keep));",
+            replace: "let drop = 0usize; // defect: never lets go",
+        }],
+        guards: &[
+            mlx(
+                "inkling2::tests::the_window_cache_gives_the_full_cache_logits_to_the_bit_in_a_fraction_of_the_rows",
+            ),
+            mlx(
+                "native_cache::window_tests::a_window_cache_lets_go_of_rows_when_it_grows_and_counts_in_absolute_positions",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "native-cache-window-forgets-where-it-starts",
+        symptom: "a window cache that let go of rows did not move its first position up, so its length was the rows it held and a sequence went on counting from the wrong place",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_cache.rs",
+            find: "self.base_offset += drop;",
+            replace: "self.base_offset += 0; // defect: positions restart",
+        }],
+        guards: &[
+            mlx(
+                "native_cache::window_tests::a_window_cache_lets_go_of_rows_when_it_grows_and_counts_in_absolute_positions",
+            ),
+            mlx(
+                "inkling2::tests::a_rollback_across_the_trim_of_the_window_gives_the_full_cache_logits",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "native-cache-truncate-abs-counts-from-the-buffer",
+        symptom: "a cut to an absolute position was counted from the first row the cache holds, so a rollback on a window cache that had let go of rows cut the wrong rows or was refused",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_cache.rs",
+            find: "self.truncate_to(target - self.base_offset)",
+            replace: "self.truncate_to(target) // defect: counts from the buffer",
+        }],
+        guards: &[
+            mlx(
+                "native_cache::window_tests::truncating_to_an_absolute_position_needs_the_row_to_be_held",
+            ),
+            mlx(
+                "inkling2::tests::a_rollback_across_the_trim_of_the_window_gives_the_full_cache_logits",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-rewind-does-not-restore-the-window",
+        symptom: "a rewind cut a sliding-window visit's cache back to the point's length instead of putting the point's window rows back, so a reply that outran the window left it without the rows the point needs",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "visit.kv.restore_window(window.as_ref());",
+            replace: "visit.kv.truncate_abs(len)?; // defect: cuts back what is no longer there",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_rewind_point_brings_back_the_window_a_long_reply_trimmed",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "native-cache-window-view-is-a-row-short",
+        symptom: "a rewind point took the newest rows of a window cache less one, so the first query after the rewind lost the oldest key it can still read",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_cache.rs",
+            find: "let take = rows.min(self.offset);",
+            replace: "let take = rows.min(self.offset).saturating_sub(1); // defect: one row short",
+        }],
+        guards: &[
+            mlx(
+                "native_cache::window_tests::a_window_taken_earlier_is_put_back_after_the_cache_let_go_of_its_rows",
+            ),
+            mlx("inkling2::tests::a_rewind_point_brings_back_the_window_a_long_reply_trimmed"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-rewind-takes-a-point-of-another-length",
+        symptom: "a rewind took any point, so a window cache could be given rows that end at another length than the sequence it was cut back to",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/model.rs",
+            find: "point.len == len,",
+            replace: "point.len == point.len, // defect: any point",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_rewind_point_is_taken_back_to_its_own_length_and_no_further",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "readme-model-table-falls-behind-the-catalog",
         symptom: "a model's entry changed and the README's tables did not, so the README went on listing the old download size, memory or repository",
         revert: &[Mutation {

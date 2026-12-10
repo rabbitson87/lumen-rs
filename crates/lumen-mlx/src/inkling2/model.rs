@@ -30,7 +30,7 @@ use super::quant::{QuantMode, QuantTable};
 use super::regions::{self, ProjCfg};
 use super::route_kernel;
 use super::text_config::{AttnDims, TextArgs};
-use crate::native_cache::NativeKvCache;
+use crate::native_cache::{KvWindow, NativeKvCache};
 use crate::native_embedding::quantized_embedding_lookup_with_mode;
 use crate::native_quant::{
     MODE_AFFINE, MODE_NVFP4, gather_qmm_with_mode, quantized_matmul_with_mode,
@@ -1431,6 +1431,20 @@ impl Layer {
 
 // ---- cache -----------------------------------------------------------------------------------
 
+lumen_flags::flag! {
+    /// Keep on a sliding-window layer visit only the keys and values a later query can still
+    /// read (the window less one, and room to grow), where the cache would otherwise keep every
+    /// token of the sequence. Forty of the 48 visits of a token are sliding-window ones: they hold
+    /// 160 of the 192 KiB a token costs and read the last 1,024 keys of them. The global layers'
+    /// caches, the logits and the retained conversation are the same either way, to the bit; a
+    /// rewind point carries the window rows it needs. `=0` keeps every token of every visit.
+    pub(crate) window_kv {
+        env: "LUMEN_INKLING2_WINDOW_KV",
+        default: true,
+        kind: Optimization,
+    }
+}
+
 /// What one layer visit keeps between calls.
 struct VisitCache {
     kv: NativeKvCache,
@@ -1450,10 +1464,18 @@ struct ConvWindows {
     keep: usize,
 }
 
-/// The convolution states of every layer visit at one point of a sequence ([`Inkling2Cache::conv_snapshot`]).
-/// The KV caches only append, so they can be cut back to any length; these cannot, which is why
-/// a point to go back to has to be recorded when the sequence is there.
-pub struct ConvSnapshot(Vec<[Option<Array>; 4]>);
+/// What a sequence's caches cannot be cut back to ([`Inkling2Cache::rewind_point`]) at one point of
+/// it: the convolution states of every layer visit, which are overwritten as the sequence goes
+/// on, and the rows of the sliding-window visits' KV caches that a later query can still read,
+/// which a window cache lets go of as it goes on. A global layer's KV cache only appends and is
+/// cut back to any length, so a point to go back to has to be recorded when the sequence is
+/// there.
+pub struct RewindPoint {
+    len: usize,
+    conv: Vec<[Option<Array>; 4]>,
+    /// Per visit; `None` for a visit that keeps every token (or holds none).
+    windows: Vec<Option<KvWindow>>,
+}
 
 /// Image features to put in place of some of a prompt's token embeddings (`embed_inputs` of the
 /// reference: `embeds[mask] = features[cumsum(mask) - 1]`, the features cast to the embedding's
@@ -1529,6 +1551,16 @@ impl Inkling2Cache {
         self.len() == 0
     }
 
+    /// The tokens each layer visit's KV cache holds right now: the sequence's length on a visit
+    /// that keeps all of it, fewer on a sliding-window one.
+    #[cfg(test)]
+    pub(super) fn rows_held(&self) -> Result<Vec<usize>> {
+        self.visits
+            .iter()
+            .map(|v| Ok(v.kv.keys_view()?.map_or(0, |k| k.shape()[2] as usize)))
+            .collect()
+    }
+
     /// Bytes the KV caches of all layer visits hold for the tokens seen so far (keys and values,
     /// not the padding the cache keeps for growth; the convolution states are a constant few KB
     /// per visit and not counted).
@@ -1545,27 +1577,67 @@ impl Inkling2Cache {
         Ok(total)
     }
 
-    /// The convolution states of every layer visit, to put back with [`Self::rewind`]. Evaluated
-    /// here, so what is kept is the small state and not the graph that made it.
-    pub fn conv_snapshot(&self) -> Result<ConvSnapshot> {
-        let snapshot: Vec<[Option<Array>; 4]> =
-            self.visits.iter().map(|v| v.conv.clone()).collect();
-        mlx_rs::transforms::eval(snapshot.iter().flatten().flatten())?;
-        Ok(ConvSnapshot(snapshot))
+    /// The state to go back to this length with [`Self::rewind`]: the convolution states of
+    /// every layer visit and the window rows of the sliding-window ones, which are views of the
+    /// buffers the cache holds now (nothing is copied; the buffers stay alive as long as the
+    /// point does). Evaluated here, so what is kept is the small state and not the graph that
+    /// made it.
+    pub fn rewind_point(&self) -> Result<RewindPoint> {
+        let conv: Vec<[Option<Array>; 4]> = self.visits.iter().map(|v| v.conv.clone()).collect();
+        let windows = self
+            .visits
+            .iter()
+            .map(|v| {
+                v.kv.window_keep()
+                    .map_or(Ok(None), |keep| v.kv.window_view(keep))
+            })
+            .collect::<Result<Vec<Option<KvWindow>>>>()?;
+        mlx_rs::transforms::eval(
+            conv.iter()
+                .flatten()
+                .flatten()
+                .chain(windows.iter().flatten().flat_map(KvWindow::arrays)),
+        )?;
+        Ok(RewindPoint {
+            len: self.len(),
+            conv,
+            windows,
+        })
     }
 
-    /// Goes back to `len` tokens: the KV caches drop what is past it (they only ever append) and
-    /// the convolution states are the ones `conv` was taken with, which must have been taken at
-    /// exactly `len` tokens.
-    pub fn rewind(&mut self, len: usize, conv: &ConvSnapshot) -> Result<()> {
+    /// Goes back to the length `point` was taken at, `len`: a visit that keeps every token drops
+    /// what is past it (it only ever appends), a sliding-window one takes the rows `point` kept
+    /// (the cache has let go of the older ones by now), and the convolution states are the
+    /// ones `point` was taken with. The cache cannot be longer than `len` already: it goes back,
+    /// not forward.
+    pub fn rewind(&mut self, len: usize, point: &RewindPoint) -> Result<()> {
         ensure!(
-            conv.0.len() == self.visits.len(),
-            "the snapshot has {} entries, the cache {}",
-            conv.0.len(),
+            point.conv.len() == self.visits.len() && point.windows.len() == self.visits.len(),
+            "the rewind point has {} entries, the cache {}",
+            point.conv.len(),
             self.visits.len()
         );
-        for (visit, states) in self.visits.iter_mut().zip(&conv.0) {
-            visit.kv.truncate_to(len)?;
+        ensure!(
+            point.len == len,
+            "the rewind point was taken at {} tokens, not {len}",
+            point.len
+        );
+        ensure!(
+            len <= self.len(),
+            "the cache holds {} tokens, fewer than the {len} to go back to",
+            self.len()
+        );
+        for ((visit, states), window) in self.visits.iter_mut().zip(&point.conv).zip(&point.windows)
+        {
+            if visit.kv.window_keep().is_some() {
+                ensure!(
+                    window.as_ref().map_or(len == 0, |w| w.end() == len),
+                    "the rewind point's window does not end at {len} tokens"
+                );
+                visit.kv.restore_window(window.as_ref());
+            } else {
+                visit.kv.truncate_abs(len)?;
+            }
             visit.conv = states.clone();
             visit.windows = None;
         }
@@ -1591,9 +1663,10 @@ impl Inkling2Cache {
                 windows.rows
             );
             ensure!(
-                visit.kv.offset() >= rejected,
-                "the cache holds {} tokens, fewer than the {rejected} to take back",
-                visit.kv.offset()
+                visit.kv.offset() >= rejected + visit.kv.base_offset(),
+                "the cache holds {} tokens from {}, fewer than the {rejected} to take back",
+                visit.kv.offset() - visit.kv.base_offset(),
+                visit.kv.base_offset()
             );
         }
         for visit in &mut self.visits {
@@ -1609,7 +1682,7 @@ impl Inkling2Cache {
                 states[slot] = Some(owned(&window.try_index((.., from..to, ..))?)?);
             }
             let len = visit.kv.offset();
-            visit.kv.truncate_to(len - rejected)?;
+            visit.kv.truncate_abs(len - rejected)?;
             visit.conv = states;
         }
         Ok(())
@@ -1736,14 +1809,24 @@ impl Inkling2Model {
     }
 
     pub fn make_cache(&self) -> Inkling2Cache {
+        let windowed = window_kv::get();
         Inkling2Cache {
             visits: self
                 .schedule
                 .iter()
-                .map(|_| VisitCache {
-                    kv: NativeKvCache::new(),
-                    conv: [None, None, None, None],
-                    windows: None,
+                .map(|&(idx, _)| {
+                    // A query of a sliding-window layer reads the window less one rows before
+                    // it, then its own pass's.
+                    let window = self.layers[idx].attn.dims.window;
+                    VisitCache {
+                        kv: if windowed && window > 0 {
+                            NativeKvCache::windowed(window - 1)
+                        } else {
+                            NativeKvCache::new()
+                        },
+                        conv: [None, None, None, None],
+                        windows: None,
+                    }
                 })
                 .collect(),
         }

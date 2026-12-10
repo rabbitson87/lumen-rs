@@ -42,6 +42,8 @@ mod mix_kernel;
 mod model;
 #[cfg(feature = "mlx-native")]
 mod ops;
+#[cfg(feature = "mlx-native")]
+mod peak;
 mod pixels;
 #[cfg(feature = "mlx-native")]
 mod profile;
@@ -73,7 +75,7 @@ pub use config::{Inkling2Config, LayerKind, LoopConfig, MtpConfig, TextConfig, V
 pub use draft::{DRAFT_FILE, DraftArgs, DraftContext, DraftModel, DraftOut, TapRing};
 pub use manifest::{Entry, Manifest, Part, Placement, Role};
 #[cfg(feature = "mlx-native")]
-pub use model::{ConvSnapshot, ImageRows, Inkling2Cache, Inkling2Model, LoadOptions};
+pub use model::{ImageRows, Inkling2Cache, Inkling2Model, LoadOptions, RewindPoint};
 pub use pixels::{
     BLOCK, MAX_IMAGE_TOKENS, PreparedImage, prepare as prepare_image,
     token_count as image_token_count,

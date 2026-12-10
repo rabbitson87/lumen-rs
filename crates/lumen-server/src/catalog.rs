@@ -280,15 +280,16 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         // arrives and stays, the 0.6 GiB draft head is read with the first greedy request and stays (`LUMEN_INKLING2_DRAFT=0` leaves it out).
         // Measured on an M3 Max: a 5,167-token prompt
         // peaks at 17.2 GiB (allocator); prefill about 600 tok/s, plain decode about 42 tok/s
-        // (2026-12); each cached token
-        // costs 192 KiB, so the context is capped at 64K tokens (12 GiB).
+        // (2026-12); only the 8 layer visits of the global layers keep every token (32 KiB a
+        // token), the 40 sliding-window ones keep their window, and a 65,000-token prompt peaks
+        // 5.0 GB over the weights (20.6 GB in all); the context is capped at 64K tokens.
         id: "mlx-community/Inkling-2-Mini-oQ4e-mtp",
         revision: None,
         family: ModelFamily::Inkling2,
         label: "Inkling 2 Mini — 26.4B-A3.4B looped MoE (oQ4e)",
         approx_size_gb: 17,
         min_ram_gb: 24,
-        notes: "**A looped reasoning MoE: 26.4B parameters, 3.4B active, its middle 12 layers run three times per token.** 4.9 bits per weight, ~16 GB of RAM for the weights plus 192 KB per token of context (64K tokens at most). Chat with reasoning (`reasoning_effort`: none, minimal, low, medium, high, xhigh, max, or a number up to 0.99), tool calls and image input (a picture costs one token per 40-pixel block, no resizing; the 0.6 GB vision tower loads with the first image); reuses the previous turn's state, so a follow-up feeds only the new tokens, pictures included. Requests decode with the bundled draft head, which measured 1.1 to 2.1 times the plain speed for greedy ones and the plain speed up to about 1.9 times for sampled ones on an M3 Max (it adds 0.7 GB; `LUMEN_INKLING2_DRAFT=0` turns it off). Not yet: `response_format` and a forced `tool_choice`. On an M3 Max it reads a prompt at about 600 tok/s and decodes about 42 tok/s without the draft head, up to about 79 with it on very predictable text.",
+        notes: "**A looped reasoning MoE: 26.4B parameters, 3.4B active, its middle 12 layers run three times per token.** 4.9 bits per weight, ~16 GB of RAM for the weights plus about 32 KB per token of context (64K tokens at most; a 64K-token prompt peaks about 5 GB above the weights). Chat with reasoning (`reasoning_effort`: none, minimal, low, medium, high, xhigh, max, or a number up to 0.99), tool calls and image input (a picture costs one token per 40-pixel block, no resizing; the 0.6 GB vision tower loads with the first image); reuses the previous turn's state, so a follow-up feeds only the new tokens, pictures included. Requests decode with the bundled draft head, which measured 1.1 to 2.1 times the plain speed for greedy ones and the plain speed up to about 1.9 times for sampled ones on an M3 Max (it adds 0.7 GB; `LUMEN_INKLING2_DRAFT=0` turns it off). Not yet: `response_format` and a forced `tool_choice`. On an M3 Max it reads a prompt at about 600 tok/s and decodes about 42 tok/s without the draft head, up to about 79 with it on very predictable text.",
     },
 ];
 

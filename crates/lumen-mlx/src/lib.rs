@@ -2624,12 +2624,13 @@ impl MlxBackend {
     /// process), so the engine rejects such prompts up front. Gemma 4 reports
     /// its `LUMEN_MAX_CTX`-capped value; Qwen3.5 returns `None` (its context is
     /// not env-capped here, so only the operator prompt cap applies).
-    /// See [`MlxQwen35Backend::prefill_peak`]; `None` for Gemma 4, which has no prediction.
+    /// See [`MlxQwen35Backend::prefill_peak`] and `Inkling2Backend::prefill_peak`; `None` for
+    /// Gemma 4, which has no prediction.
     pub fn prefill_peak(&self, prompt_tokens: usize) -> Option<PrefillPeak> {
         match self {
             Self::Qwen35Family(m) => m.prefill_peak(prompt_tokens),
             #[cfg(feature = "mlx-native")]
-            Self::Inkling2(_) => None,
+            Self::Inkling2(b) => b.prefill_peak(prompt_tokens),
             #[cfg(feature = "mlx-native")]
             Self::Gemma4(_) => None,
         }
