@@ -5519,6 +5519,123 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "kv-quant-threshold-default-moves",
+        symptom: "the Gemma auto threshold for quantizing the KV moved from 16,384 tokens, so requests between the old and new value changed cache kind with no setting changed",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "raw.and_then(|s| s.parse().ok()).unwrap_or(16384usize).max(1)",
+            replace: "raw.and_then(|s| s.parse().ok()).unwrap_or(8192usize).max(1) // defect: moved default",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::the_auto_threshold_is_16384_unless_a_number_is_given_and_never_below_one",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-bits-accept-5",
+        symptom: "a Gemma KV bit width the quantized cache is not validated for (5) was taken as given instead of falling back to 4",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "Some(b) if b == 3 || b == 4 || b == 6 || b == 8 => b,",
+            replace: "Some(b) if b == 3 || b == 4 || b == 5 || b == 6 || b == 8 => b, // defect: 5 accepted",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::the_quant_kv_bits_are_3_4_6_or_8_and_anything_else_is_4",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-legacy-gate-reads-zero-as-on",
+        symptom: "the legacy KV-quantization gate (LUMEN_GEMMA4_QUANT_KV) turned the cache on for `0`, so a deployment that switched it off got it on",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "if legacy().map(|v| v == \"1\").unwrap_or(false) {",
+            replace: "if legacy().map(|v| v == \"0\").unwrap_or(false) { // defect: 0 is on",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::a_kv_quant_mode_value_is_read_and_the_legacy_gate_is_asked_only_when_it_is_unset",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-auto-starts-one-token-late",
+        symptom: "auto mode quantized a request only above the threshold, not at it, so a prompt of exactly the threshold stayed bf16",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "Gemma4QuantKvMode::Auto => prompt_tokens >= threshold,",
+            replace: "Gemma4QuantKvMode::Auto => prompt_tokens > threshold, // defect: starts one token late",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::a_request_is_quantized_by_the_mode_and_auto_starts_at_the_threshold_itself",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-sliding-group-default-moves",
+        symptom: "the Gemma sliding cache's default group size moved from 32 to 64, the setting whose 4-bit noise made 25 layers degenerate",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "group_size.and_then(|s| s.parse().ok()).unwrap_or(32),",
+            replace: "group_size.and_then(|s| s.parse().ok()).unwrap_or(64), // defect: group 64",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::the_sliding_cache_is_4_bit_group_32_and_takes_any_number_it_is_given",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen-kv-turboquant-drops-a-spelling",
+        symptom: "Qwen's TurboQuant switch stopped taking `yes`, so a deployment that spelled it so served bf16 KV with no message",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen3_5_moe.rs",
+            find: "matches!(v, \"1\" | \"true\" | \"on\" | \"yes\")",
+            replace: "matches!(v, \"1\" | \"true\" | \"on\" /* defect: yes dropped */)",
+        }],
+        guards: &[mlx(
+            "qwen3_5_moe::imp::kv_plan_tests::turboquant_takes_four_spellings_and_wins_over_the_affine_cache",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen-kv-turboquant-bits-take-one",
+        symptom: "Qwen's TurboQuant accepted 1 bit, which degenerates, instead of falling back to 8",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen3_5_moe.rs",
+            find: ".filter(|&b| (2..=8).contains(&b))",
+            replace: ".filter(|&b| (1..=8).contains(&b)) // defect: 1 bit",
+        }],
+        guards: &[mlx(
+            "qwen3_5_moe::imp::kv_plan_tests::the_turboquant_bits_are_two_to_eight_and_eight_when_missing_or_outside",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-identity-forgets-the-gemma-quant-kv-switches",
+        symptom: "a snapshot saved with Gemma's KV quantized was served to a run with it off, because the quant-KV env names were not part of the identity",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_disk.rs",
+            find: "    \"LUMEN_GEMMA4_QUANT_KV_\",\n",
+            replace: "    \"LUMEN_GEMMA4_QUANT_KV_UNUSED\", // defect: prefix not covered\n",
+        }],
+        guards: &[mlx(
+            "kv_disk::tests::the_identity_covers_the_switches_of_the_quantized_kv_caches",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-identity-hash-layout-changes",
+        symptom: "the snapshot identity's hashed fields changed, so every saved state of every user became a miss at once",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_disk.rs",
+            find: "field(\"model_id\", model_id.as_bytes());",
+            replace: "field(\"model-id\", model_id.as_bytes()); // defect: field renamed",
+        }],
+        guards: &[mlx(
+            "kv_disk::tests::the_identity_of_a_fixed_model_and_settings_is_pinned",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "readme-model-table-falls-behind-the-catalog",
         symptom: "a model's entry changed and the README's tables did not, so the README went on listing the old download size, memory or repository",
         revert: &[Mutation {

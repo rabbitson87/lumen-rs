@@ -1454,7 +1454,17 @@ const IDENTITY_ENV_IGNORED_SUFFIXES: &[&str] = &["_LOG", "_TIMING"];
 /// every env var under [`IDENTITY_ENV_PREFIXES`], plus every flag registered as
 /// `Behavior` (it changes output by definition) at its effective value.
 pub fn identity_settings_from_env() -> Vec<(String, String)> {
-    let mut out: std::collections::BTreeMap<String, String> = std::env::vars()
+    identity_settings_from(std::env::vars(), |name| std::env::var(name).ok())
+}
+
+/// [`identity_settings_from_env`] over the given environment: `vars` is every variable the
+/// process has, `var` looks one up (what a flag reads).
+fn identity_settings_from(
+    vars: impl IntoIterator<Item = (String, String)>,
+    var: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let mut out: std::collections::BTreeMap<String, String> = vars
+        .into_iter()
         .filter(|(k, _)| {
             IDENTITY_ENV_PREFIXES.iter().any(|p| k.starts_with(p))
                 && !IDENTITY_ENV_IGNORED_SUFFIXES.iter().any(|s| k.ends_with(s))
@@ -1462,7 +1472,7 @@ pub fn identity_settings_from_env() -> Vec<(String, String)> {
         .collect();
     for f in lumen_flags::registry_sorted() {
         if f.kind == lumen_flags::FlagKind::Behavior {
-            let v = std::env::var(f.env).unwrap_or_else(|_| format!("default={}", f.default));
+            let v = var(f.env).unwrap_or_else(|| format!("default={}", f.default));
             out.insert(f.env.to_string(), v);
         }
     }
@@ -2220,6 +2230,83 @@ mod tests {
         fs::write(tmp.path().join("config.json"), config).unwrap();
         fs::write(tmp.path().join("tokenizer.json"), "{}").unwrap();
         tmp
+    }
+
+    fn identity_of(vars: &[(&str, &str)]) -> Vec<(String, String)> {
+        let vars: std::collections::HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        identity_settings_from(vars.clone(), |name| vars.get(name).cloned())
+    }
+
+    /// The switches of the quantized KV caches are part of a snapshot's identity: a state built
+    /// with the cache quantized is bytes a bf16 run must not be served, and the other way round.
+    #[test]
+    fn the_identity_covers_the_switches_of_the_quantized_kv_caches() {
+        let got = identity_of(&[
+            ("LUMEN_GEMMA4_QUANT_KV_MODE", "auto"),
+            ("LUMEN_GEMMA4_QUANT_KV_BITS", "8"),
+            ("LUMEN_GEMMA4_QUANT_KV_AUTO_THRESHOLD_TOKENS", "4096"),
+            ("LUMEN_GEMMA4_QUANT_KV_SLIDING_GROUP_SIZE", "64"),
+            ("LUMEN_GEMMA4_QUANT_KV_MODE_LOG", "1"),
+            ("LUMEN_QWEN35_QUANT_KV", "1"),
+            ("LUMEN_QWEN35_TQ_KV", "1"),
+            ("LUMEN_QWEN35_TQ_KV_BITS", "4"),
+            ("LUMEN_INKLING2_WINDOW_KV", "0"),
+            ("HOME", "/somewhere"),
+        ]);
+        let value = |name: &str| got.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        for (name, want) in [
+            ("LUMEN_GEMMA4_QUANT_KV_MODE", "auto"),
+            ("LUMEN_GEMMA4_QUANT_KV_BITS", "8"),
+            ("LUMEN_GEMMA4_QUANT_KV_AUTO_THRESHOLD_TOKENS", "4096"),
+            ("LUMEN_GEMMA4_QUANT_KV_SLIDING_GROUP_SIZE", "64"),
+            ("LUMEN_QWEN35_QUANT_KV", "1"),
+            ("LUMEN_QWEN35_TQ_KV", "1"),
+            ("LUMEN_QWEN35_TQ_KV_BITS", "4"),
+        ] {
+            assert_eq!(value(name), Some(want), "{name}");
+        }
+        // A logging switch, a bit-identical optimization and an unrelated variable are not.
+        for name in [
+            "LUMEN_GEMMA4_QUANT_KV_MODE_LOG",
+            "LUMEN_INKLING2_WINDOW_KV",
+            "HOME",
+        ] {
+            assert_eq!(value(name), None, "{name}");
+        }
+    }
+
+    /// `LUMEN_QWEN35_QUANT_KV` is a registered `Behavior` flag, so it enters every snapshot's
+    /// identity at its default when unset: renaming it, or changing its default, moves every
+    /// identity there is, and every state saved so far is a miss. (The flag is declared in the
+    /// `mlx-native` build, so the test is too.)
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    fn the_qwen_quant_kv_flag_is_in_every_identity_at_its_default() {
+        let got = identity_of(&[]);
+        let value = |name: &str| got.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        assert_eq!(value("LUMEN_QWEN35_QUANT_KV"), Some("default=false"));
+    }
+
+    /// The identity of one fixed model and settings, as a literal. It moves with the file format
+    /// version (`LKV_VERSION`), the hashed fields and their order — and then every saved state of
+    /// every user is a miss. Update the literal on purpose, in a change that says so.
+    #[test]
+    fn the_identity_of_a_fixed_model_and_settings_is_pinned() {
+        let dir = fake_model_dir([10, 20], r#"{"hidden_size": 8}"#);
+        let settings = vec![
+            ("LUMEN_GEMMA4_QUANT_KV_BITS".to_string(), "8".to_string()),
+            (
+                "LUMEN_QWEN35_QUANT_KV".to_string(),
+                "default=false".to_string(),
+            ),
+        ];
+        assert_eq!(
+            kv_identity("org/Model-4bit", dir.path(), &settings),
+            "org_Model-4bit-47af33bff3eb95af"
+        );
     }
 
     /// The identity must be a pure function of the weights and the settings,

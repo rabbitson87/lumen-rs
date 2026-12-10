@@ -273,6 +273,40 @@ mod imp {
     const QUANT_KV_BITS: i32 = 8;
     const QUANT_KV_GROUP_SIZE: i32 = 64;
 
+    /// How a Qwen 3.5 prompt cache stores the full-attention layers' KV.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum KvPlan {
+        /// bf16.
+        Dense,
+        /// Affine-quantized at [`QUANT_KV_BITS`] / [`QUANT_KV_GROUP_SIZE`] (`LUMEN_QWEN35_QUANT_KV`).
+        Quant,
+        /// TurboQuant Stage 1 at `bits` (`LUMEN_QWEN35_TQ_KV`).
+        Turbo { bits: u32 },
+    }
+
+    /// The plan for the env values `tq` (`LUMEN_QWEN35_TQ_KV`), `quant_kv` (the flag, asked only
+    /// when TurboQuant is off) and `tq_bits` (`LUMEN_QWEN35_TQ_KV_BITS`). TurboQuant wins over
+    /// the affine cache; its switch takes exactly `1`, `true`, `on` or `yes`; its bits are 2 to 8
+    /// and 8 when missing or out of range.
+    fn kv_plan_from(
+        tq: Option<&str>,
+        quant_kv: impl FnOnce() -> bool,
+        tq_bits: Option<&str>,
+    ) -> KvPlan {
+        if !tq.is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes")) {
+            return if quant_kv() {
+                KvPlan::Quant
+            } else {
+                KvPlan::Dense
+            };
+        }
+        let bits = tq_bits
+            .and_then(|v| v.parse().ok())
+            .filter(|&b| (2..=8).contains(&b))
+            .unwrap_or(8);
+        KvPlan::Turbo { bits }
+    }
+
     lumen_flags::flag! {
         /// Fuse `gate_proj` + `up_proj` into one QMV when their quant params
         /// match. Default OFF and **tested negative**: an A/B on 27B / M3 Max
@@ -2556,25 +2590,28 @@ mod imp {
             // (`LUMEN_QWEN35_TQ_KV=1`). Bits via `LUMEN_QWEN35_TQ_KV_BITS`
             // (default 8 = near-lossless; 6 = lowest-clean; 4 = aggressive).
             // Linear-attn layers keep their compact SSM state unchanged.
-            let tq_enabled = std::env::var("LUMEN_QWEN35_TQ_KV")
-                .map(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"))
-                .unwrap_or(false);
-            if !tq_enabled && quant_kv::get() {
-                return NativePromptCache::new_with_quant(
-                    &self.is_linear_per_layer,
-                    /* ssm_slots */ 2,
-                    QUANT_KV_GROUP_SIZE,
-                    QUANT_KV_BITS,
-                );
-            }
-            if !tq_enabled {
-                return NativePromptCache::new(&self.is_linear_per_layer, /* ssm_slots */ 2);
-            }
-            let bits: u32 = std::env::var("LUMEN_QWEN35_TQ_KV_BITS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|&b| (2..=8).contains(&b))
-                .unwrap_or(8);
+            let plan = kv_plan_from(
+                std::env::var("LUMEN_QWEN35_TQ_KV").ok().as_deref(),
+                quant_kv::get,
+                std::env::var("LUMEN_QWEN35_TQ_KV_BITS").ok().as_deref(),
+            );
+            let bits = match plan {
+                KvPlan::Quant => {
+                    return NativePromptCache::new_with_quant(
+                        &self.is_linear_per_layer,
+                        /* ssm_slots */ 2,
+                        QUANT_KV_GROUP_SIZE,
+                        QUANT_KV_BITS,
+                    );
+                }
+                KvPlan::Dense => {
+                    return NativePromptCache::new(
+                        &self.is_linear_per_layer,
+                        /* ssm_slots */ 2,
+                    );
+                }
+                KvPlan::Turbo { bits } => bits,
+            };
             let max_pos = self.text_config().max_position_embeddings;
             eprintln!(
                 "[mlx] Qwen35 TurboQuant KV ENABLED (bits={bits}, max_ctx={max_pos}) — \
@@ -5800,6 +5837,56 @@ mod imp {
                 .first()
                 .copied()
                 .ok_or_else(|| anyhow!("argmax_last_token: argmax produced empty slice"))
+        }
+    }
+
+    /// How a prompt cache stores the full-attention KV, from the env values (the switches,
+    /// their precedence, the bits' range): what the app and `LUMEN_QWEN35_*` users rely on.
+    #[cfg(test)]
+    mod kv_plan_tests {
+        use super::{KvPlan, kv_plan_from};
+
+        const fn off() -> bool {
+            false
+        }
+        const fn on() -> bool {
+            true
+        }
+        fn never() -> bool {
+            panic!("the affine switch was asked while TurboQuant is on")
+        }
+
+        #[test]
+        fn without_a_switch_the_cache_is_dense_and_the_affine_flag_makes_it_quantized() {
+            assert_eq!(kv_plan_from(None, off, None), KvPlan::Dense);
+            assert_eq!(kv_plan_from(None, on, None), KvPlan::Quant);
+            // A TurboQuant value that is not one of the four spellings is off, whatever its case.
+            for v in ["0", "false", "off", "no", "", "TRUE", "On", "2"] {
+                assert_eq!(kv_plan_from(Some(v), off, None), KvPlan::Dense, "{v:?}");
+                assert_eq!(kv_plan_from(Some(v), on, None), KvPlan::Quant, "{v:?}");
+            }
+        }
+
+        #[test]
+        fn turboquant_takes_four_spellings_and_wins_over_the_affine_cache() {
+            for v in ["1", "true", "on", "yes"] {
+                assert_eq!(
+                    kv_plan_from(Some(v), never, None),
+                    KvPlan::Turbo { bits: 8 },
+                    "{v:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_turboquant_bits_are_two_to_eight_and_eight_when_missing_or_outside() {
+            let plan = |bits: Option<&str>| kv_plan_from(Some("1"), never, bits);
+            for b in 2..=8u32 {
+                assert_eq!(plan(Some(&b.to_string())), KvPlan::Turbo { bits: b }, "{b}");
+            }
+            for v in [None, Some("1"), Some("9"), Some("0"), Some("x"), Some("")] {
+                assert_eq!(plan(v), KvPlan::Turbo { bits: 8 }, "{v:?}");
+            }
         }
     }
 
