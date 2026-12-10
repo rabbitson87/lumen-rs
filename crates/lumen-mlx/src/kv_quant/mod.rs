@@ -8,8 +8,10 @@
 //! tooling without a GPU.
 
 pub mod config;
+pub mod estimate;
 
 pub use config::{
     EnvSource, KvFamily, KvQuantConfig, KvQuantMode, ProcessEnv, gate_is_one,
     resolve_auto_threshold, resolve_bits, resolve_group_size, resolve_mode, warn_once,
 };
+pub use estimate::{KvRepr, fused_decode_fits, row_bytes};

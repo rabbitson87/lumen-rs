@@ -14,9 +14,10 @@
 
 use super::backend::PREFILL_CHUNK;
 use super::text_config::TextArgs;
+use crate::kv_quant::{KvRepr, row_bytes};
 
-/// Bytes per stored K or V element: the cache keeps bfloat16.
-const KV_ELEM_BYTES: u64 = 2;
+/// How the cache stores a K or V element: bfloat16.
+const KV_REPR: KvRepr = KvRepr::Dense { elem_bytes: 2 };
 
 /// Bytes per mask element: the mask is in the query's dtype, bfloat16 in serving.
 const MASK_ELEM_BYTES: u64 = 2;
@@ -49,7 +50,8 @@ impl PrefillPeakModel {
         let (mut global_kv_per_token, mut window_buffers) = (0, 0);
         for &(layer, _) in &schedule {
             let dims = args.dims(args.is_sliding(layer));
-            let per_row = 2 * (dims.kv_heads * dims.head_dim) as u64 * KV_ELEM_BYTES;
+            // Keys and values of every KV head of one position, as the cache stores them.
+            let per_row = 2 * row_bytes(KV_REPR, (dims.kv_heads * dims.head_dim) as u64);
             if dims.window == 0 {
                 global_kv_per_token += per_row;
             } else {

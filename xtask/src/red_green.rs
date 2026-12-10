@@ -5699,6 +5699,45 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "kv-estimate-forgets-the-scales",
+        symptom: "the KV byte estimate counted a quantized row as its packed values alone, leaving out the scales and biases, so a memory guard on a quantized cache read low",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/estimate.rs",
+            find: "groups.saturating_mul(2 * 2)",
+            replace: "groups.saturating_mul(0) /* defect: scales and biases forgotten */",
+        }],
+        guards: &[mlx(
+            "kv_quant::estimate::tests::an_affine_row_is_its_packed_values_and_the_scales_and_biases_of_its_groups",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-fused-fit-takes-four-bit-at-128",
+        symptom: "the fused quantized decode kernel was offered a 128-wide head at 4 bits, where its packed words do not fill and it reads the wrong lanes",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/estimate.rs",
+            find: "&& (per_lane * bits) % 32 == 0",
+            replace: "&& (per_lane * bits) % 16 == 0 // defect: 4-bit at 128 accepted",
+        }],
+        guards: &[mlx(
+            "kv_quant::estimate::tests::the_fused_kernel_takes_the_shapes_it_was_written_for",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling-peak-counts-a-kv-element-at-four-bytes",
+        symptom: "the Inkling prefill peak model counted a cached K or V element at four bytes instead of two, doubling the KV term and refusing prompts the machine could hold",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/peak.rs",
+            find: "const KV_REPR: KvRepr = KvRepr::Dense { elem_bytes: 2 };",
+            replace: "const KV_REPR: KvRepr = KvRepr::Dense { elem_bytes: 4 }; // defect: four bytes",
+        }],
+        guards: &[mlx(
+            "inkling2::peak::tests::the_model_follows_the_dimensions_of_the_replica_config",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "readme-model-table-falls-behind-the-catalog",
         symptom: "a model's entry changed and the README's tables did not, so the README went on listing the old download size, memory or repository",
         revert: &[Mutation {
