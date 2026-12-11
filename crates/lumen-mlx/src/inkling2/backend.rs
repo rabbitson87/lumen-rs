@@ -30,7 +30,8 @@ use mlx_rs::ops::indexing::TryIndexOp;
 
 use super::chat::{Effort, IMAGE_TOKEN, render_prompt_with_images};
 use super::draft::{DraftModel, TapRing};
-use super::model::{ConvSnapshot, ImageRows, Inkling2Cache, Inkling2Model, LoadOptions};
+use super::model::{ImageRows, Inkling2Cache, Inkling2Model, LoadOptions, RewindPoint};
+use super::peak::PrefillPeakModel;
 use super::pixels::{prepare, token_count};
 use super::response::{Markers, ResponseParser};
 use super::vision::VisionTower;
@@ -78,10 +79,23 @@ lumen_flags::flag! {
 /// Drafts a block proposes and the model checks, when the flag turns speculation on.
 const DEFAULT_DRAFT_DEPTH: usize = 7;
 
-/// The longest prompt plus reply served. Every one of the 48 layer visits keeps a KV cache, so a
-/// token costs 192 KiB (the 8 visits of the global layers 5, 11, 17, 23 hold all tokens, the 40
-/// local ones only the window, but this backend keeps them all): 64K tokens are 12 GiB.
+/// The longest prompt plus reply served. It was set when every token cost 192 KiB in every one of
+/// the 48 layer visits (64K tokens were 12 GiB). The 40 sliding-window visits now keep the window
+/// and a growth step, so what grows with the sequence is the 8 visits of the global layers 5, 11,
+/// 17 and 23, 32 KiB a token (64K tokens are 2 GiB; `peak.rs` has the rest of a prefill's memory),
+/// and the cap is left where it was: the length the model has been checked at, not the memory's.
 const MAX_CONTEXT_CAP: usize = 65_536;
+
+/// The context this backend serves: the model's declared length, capped by the memory guard, and
+/// lowered — never raised — by the operator's `LUMEN_MAX_CTX`. Pure: the env read stays in the
+/// constructor, so this can be unit-tested without touching process env.
+fn capped_max_context(model_max: usize, env_override: Option<usize>) -> usize {
+    let capped = model_max.min(MAX_CONTEXT_CAP);
+    match env_override {
+        Some(n) if n > 0 && n < capped => n,
+        _ => capped,
+    }
+}
 
 /// What the last request cost, for the log and for measuring what the retained caches save.
 #[derive(Debug, Clone, Copy, Default)]
@@ -178,7 +192,7 @@ struct Retained {
     keys: Vec<Key>,
     cache: Inkling2Cache,
     /// Lengths the caches can go back to, ascending, with their convolution states.
-    points: Vec<(usize, ConvSnapshot)>,
+    points: Vec<(usize, RewindPoint)>,
     /// The draft head's context taps of the newest positions, when the request that left these
     /// caches speculated; it ends where the caches do.
     taps: Option<TapRing>,
@@ -188,7 +202,7 @@ struct Retained {
 /// many prompt tokens they hold, and the taps that go with them.
 struct Resume {
     cache: Inkling2Cache,
-    points: Vec<(usize, ConvSnapshot)>,
+    points: Vec<(usize, RewindPoint)>,
     start: usize,
     taps: Option<TapRing>,
 }
@@ -261,13 +275,27 @@ impl Inkling2Backend {
         let model_max = config["text_config"]["model_max_length"]
             .as_u64()
             .map_or(MAX_CONTEXT_CAP, |v| v as usize);
+        // `LUMEN_MAX_CTX` (emitted by the app from the GUI's context card)
+        // caps the context this backend serves, lowering the ceiling only —
+        // the hard cap stays the absolute ceiling.
+        let env_override = std::env::var("LUMEN_MAX_CTX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok());
+        let capped = model_max.min(MAX_CONTEXT_CAP);
+        let max_context = capped_max_context(model_max, env_override);
+        if let Some(n) = env_override
+            && n > 0
+            && n < capped
+        {
+            eprintln!("[inkling2] max_context capped via LUMEN_MAX_CTX: {capped} → {n}");
+        }
         Ok(Self {
             model,
             tokenizer,
             markers,
             eos: vec![markers.end_sampling],
             model_id: model_id.to_string(),
-            max_context: model_max.min(MAX_CONTEXT_CAP),
+            max_context,
             retained: None,
             last_run: RunStats::default(),
             dir: dir.to_path_buf(),
@@ -282,9 +310,25 @@ impl Inkling2Backend {
         &self.model_id
     }
 
-    /// The longest prompt (plus reply) this backend serves: the KV cache of every token is kept.
+    /// The longest prompt (plus reply) this backend serves.
     pub fn max_context(&self) -> usize {
         self.max_context
+    }
+
+    /// A prefill of `prompt_tokens` against what the GPU keeps resident (`peak.rs` predicts what
+    /// it adds), for the server to refuse a prompt the machine cannot hold before feeding it;
+    /// `None` when the guard is off or the device's working set is unknown. The prompt may be
+    /// served partly from the retained caches, which this does not count on: it is the cold
+    /// prefill's peak, the most it can be.
+    pub fn prefill_peak(&self, prompt_tokens: usize) -> Option<crate::PrefillPeak> {
+        if !crate::prefill_memory_guard::get() {
+            return None;
+        }
+        Some(crate::PrefillPeak {
+            resident: crate::metal_memory::get_active_memory().ok()? as u64,
+            transient: PrefillPeakModel::new(self.model.args()).transient_bytes(prompt_tokens),
+            working_set: crate::metal_memory::working_set_limit()? as u64,
+        })
     }
 
     pub fn eos_tokens(&self) -> &[u32] {
@@ -693,7 +737,7 @@ impl Inkling2Backend {
                 on_token,
             )?;
         }
-        points.push((cache.len(), cache.conv_snapshot()?));
+        points.push((cache.len(), cache.rewind_point()?));
         self.last_run = RunStats {
             prompt_tokens: prompt.ids.len(),
             reused_tokens: start,
@@ -836,7 +880,7 @@ impl Inkling2Backend {
         prompt: &[u32],
         start: usize,
         cache: &mut Inkling2Cache,
-        points: &mut Vec<(usize, ConvSnapshot)>,
+        points: &mut Vec<(usize, RewindPoint)>,
         images: Option<&ImageRows>,
     ) -> Result<Array> {
         let last = prompt.len() - 1;
@@ -844,14 +888,14 @@ impl Inkling2Backend {
             for chunk in prompt[start..last].chunks(PREFILL_CHUNK) {
                 self.model.advance_with(chunk, cache, images)?;
             }
-            points.push((last, cache.conv_snapshot()?));
+            points.push((last, cache.rewind_point()?));
         }
         let logits = self
             .model
             .forward_with(&prompt[last..], cache, true, images)?;
         logits.eval()?;
         cache.eval_state()?;
-        points.push((prompt.len(), cache.conv_snapshot()?));
+        points.push((prompt.len(), cache.rewind_point()?));
         Ok(logits)
     }
 }
@@ -863,7 +907,7 @@ impl Inkling2Backend {
         prompt: &[u32],
         start: usize,
         cache: &mut Inkling2Cache,
-        points: &mut Vec<(usize, ConvSnapshot)>,
+        points: &mut Vec<(usize, RewindPoint)>,
         images: Option<&ImageRows>,
         ring: &mut TapRing,
     ) -> Result<Array> {
@@ -879,7 +923,7 @@ impl Inkling2Backend {
                 let taps = self.model.advance_taps(chunk, cache, tap_ids, images)?;
                 ring.push(&taps, keep)?;
             }
-            points.push((last, cache.conv_snapshot()?));
+            points.push((last, cache.rewind_point()?));
         }
         let (logits, taps) =
             self.model
@@ -888,7 +932,7 @@ impl Inkling2Backend {
         taps.eval()?;
         cache.eval_state()?;
         ring.push(&taps, keep)?;
-        points.push((prompt.len(), cache.conv_snapshot()?));
+        points.push((prompt.len(), cache.rewind_point()?));
         Ok(logits)
     }
 }
@@ -1316,6 +1360,27 @@ mod tests {
         assert_eq!(reply_budget(1000, 100, 200_000), 900);
         assert_eq!(reply_budget(1000, 999, 0), 1);
         assert_eq!(reply_budget(1000, 1000, 0), 0);
+    }
+
+    /// RED before: `LUMEN_MAX_CTX` (the app's GUI context card) was silently ignored by this
+    /// backend, so the limit never moved even when the operator lowered it — and nothing in the
+    /// GUI or the env could show why generation stopped at 65,536.
+    #[test]
+    fn the_env_cap_lowers_the_ceiling_and_never_raises_it() {
+        // The model declares 1M tokens; the hard memory cap is the absolute ceiling.
+        assert_eq!(capped_max_context(1_048_576, None), MAX_CONTEXT_CAP);
+        assert_eq!(capped_max_context(1_048_576, Some(33_000)), 33_000);
+        // Above the cap, the operator value is ignored — the hard cap still wins.
+        assert_eq!(
+            capped_max_context(1_048_576, Some(200_000)),
+            MAX_CONTEXT_CAP
+        );
+        // Zero and garbage are ignored, not treated as a valid context.
+        assert_eq!(capped_max_context(1_048_576, Some(0)), MAX_CONTEXT_CAP);
+        // A declared length under the cap: the env may still lower it, but never raise it.
+        assert_eq!(capped_max_context(40_000, Some(30_000)), 30_000);
+        assert_eq!(capped_max_context(40_000, Some(50_000)), 40_000);
+        assert_eq!(capped_max_context(40_000, Some(0)), 40_000);
     }
 
     /// RED before: tool results sent in the order they finished were read as the answers to other
@@ -2295,6 +2360,66 @@ mod real_checkpoint_tests {
         assert_eq!(b.last_run().reused_tokens, 0);
         // The two runs feed the same tokens in different chunkings, so MLX may pick other kernels
         // for them: the text has to agree, which it does unless a near-tie flips.
+        assert_eq!(warm.visible, cold.visible, "warm {warm_stats:?}");
+    }
+
+    /// The sliding-window layers keep the window and a growth step, not the conversation, so a
+    /// follow-up to a conversation several windows long goes back to a point whose window rows the
+    /// cache let go of while it generated the reply: the rewind point carries them. The follow-up
+    /// reads what a cold prefill of the same prompt reads.
+    #[test]
+    #[ignore = "needs the real checkpoint; set LUMEN_INKLING2_MODEL_DIR"]
+    fn a_follow_up_to_a_long_conversation_reads_what_a_cold_prefill_reads() {
+        let mut b = backend();
+        let log: String = (0..160)
+            .map(|i| {
+                format!(
+                    "Entry {i}: the quick brown fox number {i} jumps over lazy dog {}.\n",
+                    i * 7919 % 1000
+                )
+            })
+            .collect();
+        let question = format!("{log}\nHow many entries are there? One short sentence.");
+        let first = [ChatTurn::User(&question)];
+        let reply = greedy(&mut b, &first, 96);
+        let cold_stats = b.last_run();
+        assert!(
+            cold_stats.prompt_tokens > 3_000,
+            "the conversation is several windows long: {cold_stats:?}"
+        );
+        let held = b
+            .retained
+            .as_ref()
+            .expect("the conversation is retained")
+            .cache
+            .rows_held()
+            .unwrap();
+        assert!(
+            held.iter()
+                .filter(|&&r| r < cold_stats.prompt_tokens)
+                .count()
+                == 40
+                && held.iter().all(|&r| r <= cold_stats.prompt_tokens + 96),
+            "the sliding-window visits hold the window, not the conversation: {held:?}"
+        );
+        let said = join_envelope(&reply);
+        let second = [
+            ChatTurn::User(&question),
+            ChatTurn::Assistant {
+                text: &said,
+                tool_calls: &[],
+            },
+            ChatTurn::User("And what is the number in the last entry? One short sentence."),
+        ];
+        let warm = greedy(&mut b, &second, 96);
+        let warm_stats = b.last_run();
+        assert!(
+            warm_stats.reused_tokens >= warm_stats.prompt_tokens - 64,
+            "the follow-up starts from where the conversation stopped: {warm_stats:?}"
+        );
+        b.clear_retained();
+        let cold = greedy(&mut b, &second, 96);
+        assert_eq!(b.last_run().reused_tokens, 0);
         assert_eq!(warm.visible, cold.visible, "warm {warm_stats:?}");
     }
 

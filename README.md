@@ -261,8 +261,10 @@ active; its middle 12 layers run three times per token).
 - Decodes with the draft head bundled in the checkpoint
   (`LUMEN_INKLING2_DRAFT=0` turns it off).
 - Keeps the previous turn's state, so a follow-up reads only the new tokens.
-- Context is at most 64K tokens (about 192 KB of memory per token); the server's
-  [prompt limit](#run-the-server) applies below that.
+- Context is at most 64K tokens. Only the four global layers keep every token (about 32 KB
+  of memory per token); the sliding-window layers keep their window, so a 64K-token prompt
+  peaks about 5 GB above the weights. The server's [prompt limit](#run-the-server) applies
+  below that.
 - Not yet: `response_format` and `parallel_tool_calls`; a forced `tool_choice`
   is treated as `auto`; requests are not batched.
 

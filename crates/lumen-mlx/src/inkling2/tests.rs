@@ -1598,3 +1598,236 @@ fn a_blocks_mask_geometry_is_shared_only_by_layers_that_would_build_the_same() {
     assert_eq!(interleaved[3], alone.1, "global, again");
     assert_ne!(alone.0, alone.1, "the two kinds are told apart by the data");
 }
+
+// ---- the window KV cache -----------------------------------------------------------------------
+
+/// A sequence that does not repeat within the lengths these tests feed (the 48-token prompt of the
+/// replica would, and a repeating input could hide a window that reads the wrong rows).
+fn long_ids(n: usize) -> Vec<u32> {
+    (0..n)
+        .map(|i| ((i * 31 + i / 5 * 17 + 3) % 250) as u32)
+        .collect()
+}
+
+fn bits_of(logits: &Array) -> Vec<u32> {
+    host_f32(logits).iter().map(|x| x.to_bits()).collect()
+}
+
+/// The rows a sliding-window visit's cache holds at most between two growths: what it keeps (the
+/// replica's window of 16 less one) and one growth step of the cache, which a pass of up to 256
+/// rows asks for.
+const WINDOW_BUFFER_ROWS: usize = 15 + crate::native_cache::KV_CACHE_STEP;
+
+/// The rows the first sliding-window visit holds: the visits of the loop core are the same kind,
+/// and the first one is on layer 0.
+fn local_rows(cache: &super::model::Inkling2Cache) -> usize {
+    cache.rows_held().unwrap()[0]
+}
+
+/// RED before the window cache: every sliding-window visit held every token of the sequence, 836
+/// rows here against the 271 of the window and a growth step, so forty of the 48 visits grew with
+/// the sequence. The logits are the full cache's to the bit: a pass of exactly the first buffer's
+/// size and single tokens after it (the first of them outgrows the buffer, so a decode step is the
+/// pass that trims), a longer pass, passes that do not meet the growth steps, single tokens again.
+#[test]
+fn the_window_cache_gives_the_full_cache_logits_to_the_bit_in_a_fraction_of_the_rows() {
+    let model = load_replica();
+    let ids = long_ids(900);
+    let run = |on: bool| {
+        super::model::window_kv::with(on, || {
+            let mut cache = model.make_cache();
+            let mut out = Vec::new();
+            let mut at = 0;
+            let mut feed = |cache: &mut super::model::Inkling2Cache, n: usize| {
+                let logits = model.forward(&ids[at..at + n], cache, true).unwrap();
+                at += n;
+                out.push(bits_of(&logits));
+            };
+            feed(&mut cache, 256);
+            for _ in 0..20 {
+                feed(&mut cache, 1);
+            }
+            feed(&mut cache, 240);
+            for _ in 0..3 {
+                feed(&mut cache, 100);
+            }
+            for _ in 0..20 {
+                feed(&mut cache, 1);
+            }
+            (out, cache.rows_held().unwrap(), cache.len())
+        })
+    };
+    let (full, full_rows, full_len) = run(false);
+    let (windowed, rows, len) = run(true);
+    assert_eq!((len, full_len), (836, 836));
+    assert!(
+        full_rows.iter().all(|&r| r == 836),
+        "with the flag off every visit holds the sequence: {full_rows:?}"
+    );
+    assert_eq!(
+        rows.iter().filter(|&&r| r == 836).count(),
+        8,
+        "the eight global visits keep everything: {rows:?}"
+    );
+    assert!(
+        rows.iter().filter(|&&r| r != 836).count() == 40
+            && rows
+                .iter()
+                .filter(|&&r| r != 836)
+                .all(|&r| r <= WINDOW_BUFFER_ROWS),
+        "the forty sliding-window visits hold at most {WINDOW_BUFFER_ROWS} rows: {rows:?}"
+    );
+    for (step, (a, b)) in full.iter().zip(&windowed).enumerate() {
+        assert_eq!(a, b, "step {step}'s logits differ from the full cache's");
+    }
+}
+
+/// A rewind point carries the rows a sliding-window visit needs to go back to it: the reply that
+/// followed pushed them out of the live cache (400 tokens against a window of 16), so a rewind
+/// that only cut the cache back would find them gone. Two points a token apart (the backend
+/// records `prompt - 1` and `prompt`), the later one first and then the earlier, each followed by
+/// a pass and single tokens: the full cache's logits to the bit.
+#[test]
+fn a_rewind_point_brings_back_the_window_a_long_reply_trimmed() {
+    let model = load_replica();
+    let ids = long_ids(1000);
+    let run = |on: bool| {
+        super::model::window_kv::with(on, || {
+            let mut cache = model.make_cache();
+            for chunk in ids[..499].chunks(100) {
+                model.advance(chunk, &mut cache).unwrap();
+            }
+            let early = cache.rewind_point().unwrap();
+            model.advance(&ids[499..500], &mut cache).unwrap();
+            let late = cache.rewind_point().unwrap();
+            // The reply: passes enough to outgrow the buffer and let go of the window the points
+            // were taken at.
+            for chunk in ids[500..900].chunks(40) {
+                model.advance(chunk, &mut cache).unwrap();
+            }
+            assert!(
+                !on || local_rows(&cache) < 400,
+                "the reply trimmed the window cache"
+            );
+            let mut out = Vec::new();
+            for (len, point) in [(500, &late), (499, &early)] {
+                cache.rewind(len, point).unwrap();
+                assert_eq!(cache.len(), len);
+                out.push(bits_of(
+                    &model.forward(&ids[900..940], &mut cache, true).unwrap(),
+                ));
+                for &t in &ids[940..950] {
+                    out.push(bits_of(&model.forward(&[t], &mut cache, true).unwrap()));
+                }
+            }
+            out
+        })
+    };
+    // The point's window is the cache's, so the flag off has no window to bring back and the
+    // full cache is the oracle.
+    let full = run(false);
+    let windowed = run(true);
+    assert_eq!(full.len(), windowed.len());
+    for (step, (a, b)) in full.iter().zip(&windowed).enumerate() {
+        assert_eq!(a, b, "step {step}'s logits differ from the full cache's");
+    }
+}
+
+/// A rewind goes back, not forward, and to the length its point was taken at: a cache that took
+/// any point would put the convolution states of another length under the sequence. Run with the
+/// window on and off: with it on the window's own end is a second check that refuses the same
+/// point, so only the full cache, where nothing else knows the point's length, sees the first.
+#[test]
+fn a_rewind_point_is_taken_back_to_its_own_length_and_no_further() {
+    let model = load_replica();
+    let ids = long_ids(400);
+    for on in [true, false] {
+        super::model::window_kv::with(on, || {
+            let mut cache = model.make_cache();
+            model.advance(&ids[..300], &mut cache).unwrap();
+            let at_300 = cache.rewind_point().unwrap();
+            model.advance(&ids[300..320], &mut cache).unwrap();
+            let at_320 = cache.rewind_point().unwrap();
+            assert!(
+                cache.rewind(300, &at_320).is_err(),
+                "window {on}: a point of another length"
+            );
+            assert!(
+                cache.rewind(320, &at_300).is_err(),
+                "window {on}: a point of another length"
+            );
+            assert_eq!(
+                cache.len(),
+                320,
+                "window {on}: the refusals changed nothing"
+            );
+            cache.rewind(300, &at_300).unwrap();
+            assert!(
+                cache.rewind(320, &at_320).is_err(),
+                "window {on}: the cache is at 300 and cannot go back to 320"
+            );
+            assert_eq!(cache.len(), 300);
+        });
+    }
+}
+
+/// A verify block of 8 rolled back by 1 to 7 tokens, where the block is the pass that outgrows the
+/// window cache's buffer: the pass trims the window while it appends the block, and the rollback
+/// takes some of the block back and none of the kept rows. Each epoch brings a sliding-window
+/// visit to 3 rows short of its buffer's size, so the verify that follows is that pass, then
+/// rolls back a different number of tokens. Each block's logits, and the length, are the full
+/// cache's.
+#[test]
+fn a_rollback_across_the_trim_of_the_window_gives_the_full_cache_logits() {
+    let model = load_replica();
+    let ids = long_ids(1800);
+    let run = |on: bool| {
+        super::model::window_kv::with(on, || {
+            let mut cache = model.make_cache();
+            // A first pass of 255 rows makes a buffer of 256; `held` follows what a sliding-window
+            // visit holds, and `cap` the buffer it holds it in (a trim builds the window and a
+            // growth step).
+            model.advance(&ids[..255], &mut cache).unwrap();
+            let (mut pos, mut held, mut cap) = (255usize, 255usize, 256usize);
+            let mut out = Vec::new();
+            let mut trims = 0;
+            for epoch in 0..5usize {
+                if epoch > 0 {
+                    let room = cap - 3 - held;
+                    model.advance(&ids[pos..pos + room], &mut cache).unwrap();
+                    pos += room;
+                    held += room;
+                }
+                for round in 0..4usize {
+                    let (logits, _) = model.verify(&ids[pos..pos + 8], &mut cache, &[5]).unwrap();
+                    out.push(bits_of(&logits));
+                    if held + 8 > cap {
+                        (held, cap) = (15 + 8, WINDOW_BUFFER_ROWS);
+                        trims += 1;
+                    } else {
+                        held += 8;
+                    }
+                    let rejected = 1 + (epoch * 4 + round) % 7;
+                    cache.rollback(rejected).unwrap();
+                    held -= rejected;
+                    pos += 8 - rejected;
+                    assert_eq!(cache.len(), pos);
+                    if on {
+                        assert_eq!(local_rows(&cache), held, "epoch {epoch}, round {round}");
+                    }
+                }
+            }
+            out.push(bits_of(
+                &model.forward(&ids[pos..pos + 6], &mut cache, true).unwrap(),
+            ));
+            (out, cache.len(), trims)
+        })
+    };
+    let (full, full_len, _) = run(false);
+    let (windowed, len, trims) = run(true);
+    assert_eq!(len, full_len);
+    assert_eq!(trims, 5, "a verify block trimmed the window once an epoch");
+    for (step, (a, b)) in full.iter().zip(&windowed).enumerate() {
+        assert_eq!(a, b, "block {step}'s logits differ from the full cache's");
+    }
+}

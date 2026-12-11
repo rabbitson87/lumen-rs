@@ -44,6 +44,7 @@ value → on.
 | `LUMEN_INKLING2_ROUTE_KERNEL` | on | Behavior | `lumen_mlx::inkling2::route_kernel::kernel` |
 | `LUMEN_INKLING2_SLICE_LOOP_PROJECTION` | on | Optimization | `lumen_mlx::inkling2::model::slice_loop_projection` |
 | `LUMEN_INKLING2_STAGE_SYNC` | off | Diagnostic | `lumen_mlx::inkling2::profile::stage_sync` |
+| `LUMEN_INKLING2_WINDOW_KV` | on | Optimization | `lumen_mlx::inkling2::model::window_kv` |
 | `LUMEN_JOINT_PREFILL` | on | Optimization | `lumen_mlx::joint_prefill` |
 | `LUMEN_KV_DISK` | on | Optimization | `lumen_mlx::kv_disk::kv_disk_tier` |
 | `LUMEN_MEMORY_PLAN_RECLAIMABLE` | on | Behavior | `lumen_mlx::qwen4_exp::runner::plan_reclaimable` |
@@ -524,6 +525,17 @@ Project the three inputs of a loop revisit on a local layer with the columns eac
 Evaluate every Inkling 2 decode step stage by stage (input mixing, projections, attention,
  router, experts, ...) and record each stage's build time, evaluation time and MLX's
  primitive and dispatch counts. Costs a sync per stage; for diagnosis only.
+
+### `LUMEN_INKLING2_WINDOW_KV`
+
+*Optimization, default on.*
+
+Keep on a sliding-window layer visit only the keys and values a later query can still
+ read (the window less one, and room to grow), where the cache would otherwise keep every
+ token of the sequence. Forty of the 48 visits of a token are sliding-window ones: they hold
+ 160 of the 192 KiB a token costs and read the last 1,024 keys of them. The global layers'
+ caches, the logits and the retained conversation are the same either way, to the bit; a
+ rewind point carries the window rows it needs. `=0` keeps every token of every visit.
 
 ### `LUMEN_JOINT_PREFILL`
 

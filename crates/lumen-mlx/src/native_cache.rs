@@ -386,6 +386,36 @@ mod imp {
         /// Appends leave it valid; anything that rewrites or rewinds the
         /// buffer trims or drops it.
         digest: Option<PageDigest>,
+        /// A sliding-window layer's cache ([`Self::windowed`]): the rows of the
+        /// newest tokens a growth of the buffer keeps. `None` keeps every token.
+        keep: Option<usize>,
+    }
+
+    /// The newest rows of a window cache, as they were at one point of the sequence: what
+    /// [`NativeKvCache::restore_window`] puts back after the cache has moved on and
+    /// dropped them.
+    #[derive(Clone)]
+    pub struct KvWindow {
+        keys: Array,
+        values: Array,
+        /// Absolute position of the first row.
+        base: usize,
+    }
+
+    impl KvWindow {
+        /// The arrays to evaluate so that the window does not hold the graph that made them.
+        pub fn arrays(&self) -> [&Array; 2] {
+            [&self.keys, &self.values]
+        }
+
+        pub fn rows(&self) -> usize {
+            self.keys.shape()[2] as usize
+        }
+
+        /// Absolute position just past the last row.
+        pub fn end(&self) -> usize {
+            self.base + self.rows()
+        }
     }
 
     impl NativeKvCache {
@@ -396,7 +426,26 @@ mod imp {
                 offset: 0,
                 base_offset: 0,
                 digest: None,
+                keep: None,
             }
+        }
+
+        /// The cache of a sliding-window layer: a query reads the `keep` rows before it and
+        /// those of its own pass, so when the buffer has to grow anyway it is rebuilt from
+        /// the newest `keep` rows and the older ones are let go (`base_offset` moves up by
+        /// that many, which [`Self::offset`] reports through). What it holds is the window
+        /// and a growth step, not the sequence. Only the block-allocating path trims: the
+        /// per-step concatenation of `LUMEN_NATIVE_KV_STEP_PREALLOC=0` keeps every token.
+        pub fn windowed(keep: usize) -> Self {
+            Self {
+                keep: Some(keep),
+                ..Self::new()
+            }
+        }
+
+        /// The rows [`Self::windowed`] keeps, or `None` for a cache that keeps every token.
+        pub fn window_keep(&self) -> Option<usize> {
+            self.keep
         }
 
         /// The page digest, brought up to date with every page that is full
@@ -629,8 +678,8 @@ mod imp {
                 ));
             }
 
-            let prev = self.offset;
-            let new_total = prev + s;
+            let mut prev = self.offset;
+            let mut new_total = prev + s;
 
             // Legacy path — concat per step. Default while
             // `LUMEN_NATIVE_KV_STEP_PREALLOC` is unset.
@@ -665,6 +714,9 @@ mod imp {
                 .is_none_or(|k| new_total > k.shape()[2] as usize);
 
             if need_grow {
+                // A window cache is rebuilding its buffer anyway: it lets go of the rows no later
+                // query reads, so what it copies and holds is the window, not the sequence.
+                let drop = self.keep.map_or(0, |keep| prev.saturating_sub(keep));
                 let b = keys.shape()[0];
                 let h_k = keys.shape()[1];
                 let d_k = keys.shape()[3];
@@ -684,8 +736,8 @@ mod imp {
                     None => new_k,
                     Some(old) => {
                         // mlx_lm: trim partial last block before concat
-                        let trimmed = if !prev.is_multiple_of(KV_CACHE_STEP) {
-                            slice_axis2(&old, 0, prev as i32)?
+                        let trimmed = if drop > 0 || !prev.is_multiple_of(KV_CACHE_STEP) {
+                            slice_axis2(&old, drop as i32, prev as i32)?
                         } else {
                             old
                         };
@@ -696,8 +748,8 @@ mod imp {
                 self.values = Some(match self.values.take() {
                     None => new_v,
                     Some(old) => {
-                        let trimmed = if !prev.is_multiple_of(KV_CACHE_STEP) {
-                            slice_axis2(&old, 0, prev as i32)?
+                        let trimmed = if drop > 0 || !prev.is_multiple_of(KV_CACHE_STEP) {
+                            slice_axis2(&old, drop as i32, prev as i32)?
                         } else {
                             old
                         };
@@ -705,6 +757,13 @@ mod imp {
                             .context("NativeKvCache: concat v grow block")?
                     }
                 });
+                if drop > 0 {
+                    self.base_offset += drop;
+                    self.offset -= drop;
+                    self.digest = None;
+                    prev -= drop;
+                    new_total -= drop;
+                }
             }
 
             // In-place slice update: self.keys[..., prev:new_total, :] = keys
@@ -825,6 +884,56 @@ mod imp {
                 });
             }
             Ok(())
+        }
+
+        /// [`Self::truncate_to`] with `target` an absolute position (what [`Self::offset`]
+        /// counts in). A window cache no longer holds the rows before `base_offset`, so a
+        /// target before them is refused; a cache that keeps every token has `base_offset == 0`
+        /// and takes any target `truncate_to` does.
+        pub fn truncate_abs(&mut self, target: usize) -> Result<()> {
+            if target < self.base_offset {
+                return Err(anyhow!(
+                    "NativeKvCache::truncate_abs: target {target} is before the {} rows this \
+                     cache let go of",
+                    self.base_offset
+                ));
+            }
+            self.truncate_to(target - self.base_offset)
+        }
+
+        /// The newest `rows` rows held (all of them when there are fewer), as views of the
+        /// buffer: nothing is copied, and the buffer stays alive for as long as the window
+        /// does. `None` for a cache holding nothing.
+        pub fn window_view(&self, rows: usize) -> Result<Option<KvWindow>> {
+            let (Some(k), Some(v)) = (self.keys.as_ref(), self.values.as_ref()) else {
+                return Ok(None);
+            };
+            let take = rows.min(self.offset);
+            if take == 0 {
+                return Ok(None);
+            }
+            let (from, to) = ((self.offset - take) as i32, self.offset as i32);
+            Ok(Some(KvWindow {
+                keys: slice_axis2(k, from, to)?,
+                values: slice_axis2(v, from, to)?,
+                base: self.base_offset + self.offset - take,
+            }))
+        }
+
+        /// Puts a window back as the cache's whole content: the cache ends where the window
+        /// does and holds exactly its rows (`None` is the empty cache). The next append grows
+        /// the buffer, which is where it is rebuilt with room to append.
+        pub fn restore_window(&mut self, window: Option<&KvWindow>) {
+            match window {
+                None => self.clear(),
+                Some(w) => {
+                    self.keys = Some(w.keys.clone());
+                    self.values = Some(w.values.clone());
+                    self.offset = w.rows();
+                    self.base_offset = w.base;
+                    self.digest = None;
+                }
+            }
         }
     }
 
@@ -2290,8 +2399,8 @@ pub use imp::KV_CACHE_STEP;
 #[cfg(feature = "mlx-native")]
 #[allow(unused_imports)] // Consumed by Phase 3d decode loop in runner_native.rs.
 pub(crate) use imp::{
-    DIGEST_PAGE, NativeArraysCache, NativeKvCache, NativeKvCacheQuantized, NativeLayerCache,
-    NativePromptCache, NativeRotatingKvCache, NativeRotatingKvCacheQuantized,
+    DIGEST_PAGE, KvWindow, NativeArraysCache, NativeKvCache, NativeKvCacheQuantized,
+    NativeLayerCache, NativePromptCache, NativeRotatingKvCache, NativeRotatingKvCacheQuantized,
     NativeRotatingKvCacheTurboQuant, PageDigest, SharedPrefixKv,
 };
 
@@ -2943,6 +3052,144 @@ mod digest_tests {
             .update_and_fetch(&k, &k)
             .unwrap();
         assert_eq!(pc.full_attn_offset(), 70);
+    }
+}
+
+// The window cache of a sliding-window layer: it lets go of the rows no query reads only when its
+// buffer grows, counts positions as if it had kept them, and gives back a window it took earlier.
+#[cfg(all(test, feature = "mlx-native"))]
+mod window_tests {
+    use super::imp::{KV_CACHE_STEP, NativeKvCache};
+    use mlx_rs::ops::indexing::{Ellipsis, IndexOp};
+    use mlx_rs::{Array, random};
+
+    const KEEP: usize = 10;
+
+    fn normal(rows: i32, seed: u64) -> Array {
+        let key = random::key(seed).unwrap();
+        random::normal::<f32>(&[1, 2, rows, 8], None, None, &key).unwrap()
+    }
+
+    fn feed(cache: &mut NativeKvCache, keys: &Array, from: usize, to: usize) -> (Array, Array) {
+        let k = keys.index((Ellipsis, from as i32..to as i32, ..));
+        cache.update_and_fetch(&k, &k).unwrap()
+    }
+
+    fn rows(a: &Array) -> usize {
+        a.shape()[2] as usize
+    }
+
+    /// The cache's held rows are exactly `keys[from..to]`.
+    fn assert_holds(cache: &NativeKvCache, keys: &Array, from: usize, to: usize) {
+        let held = cache.keys_view().unwrap().expect("keys");
+        let want = keys.index((Ellipsis, from as i32..to as i32, ..));
+        assert_eq!(held.shape(), want.shape(), "rows held");
+        let diff = mlx_rs::ops::abs(mlx_rs::ops::subtract(&held, &want).unwrap())
+            .unwrap()
+            .max(None)
+            .unwrap();
+        assert_eq!(diff.item::<f32>(), 0.0, "the rows {from}..{to}");
+    }
+
+    #[test]
+    fn a_window_cache_lets_go_of_rows_when_it_grows_and_counts_in_absolute_positions() {
+        let keys = normal(2000, 1);
+        let mut cache = NativeKvCache::windowed(KEEP);
+        // One block fits in the first buffer: nothing is let go of yet.
+        let (k, _) = feed(&mut cache, &keys, 0, 300);
+        assert_eq!(
+            (rows(&k), cache.offset(), cache.base_offset()),
+            (300, 300, 0)
+        );
+        feed(&mut cache, &keys, 300, 400);
+        assert_holds(&cache, &keys, 0, 400);
+        // The buffer holds 512 rows: this block outgrows it. The rebuilt buffer starts at the
+        // newest `KEEP` rows of what was held, and the fetch is those and the new block.
+        let (k, _) = feed(&mut cache, &keys, 400, 600);
+        assert_eq!(
+            rows(&k),
+            KEEP + 200,
+            "the fetch is the kept rows and the block"
+        );
+        assert_eq!((cache.offset(), cache.base_offset()), (600, 390));
+        assert_holds(&cache, &keys, 390, 600);
+        // Single tokens up to the next growth: positions keep counting.
+        for t in 600..1000 {
+            feed(&mut cache, &keys, t, t + 1);
+        }
+        assert_eq!(cache.offset(), 1000);
+        let held = rows(&cache.keys_view().unwrap().unwrap());
+        assert!(
+            held <= KEEP + KV_CACHE_STEP,
+            "held {held} rows: the window and one growth step at most"
+        );
+        assert_holds(&cache, &keys, 1000 - held, 1000);
+    }
+
+    #[test]
+    fn a_cache_that_keeps_every_token_is_what_it_was() {
+        let keys = normal(1000, 2);
+        let mut cache = NativeKvCache::new();
+        feed(&mut cache, &keys, 0, 400);
+        for t in 400..1000 {
+            feed(&mut cache, &keys, t, t + 1);
+        }
+        assert_eq!((cache.offset(), cache.base_offset()), (1000, 0));
+        assert_holds(&cache, &keys, 0, 1000);
+        assert_eq!(cache.window_keep(), None);
+    }
+
+    #[test]
+    fn truncating_to_an_absolute_position_needs_the_row_to_be_held() {
+        let keys = normal(1000, 3);
+        let mut cache = NativeKvCache::windowed(KEEP);
+        feed(&mut cache, &keys, 0, 400);
+        feed(&mut cache, &keys, 400, 600); // base_offset is 390 now
+        assert!(
+            cache.truncate_abs(389).is_err(),
+            "before the first row held"
+        );
+        assert_eq!(cache.offset(), 600, "a refused truncate changes nothing");
+        cache.truncate_abs(500).unwrap();
+        assert_eq!(cache.offset(), 500);
+        assert_holds(&cache, &keys, 390, 500);
+        // Appending after the cut goes where the cut was.
+        feed(&mut cache, &keys, 500, 520);
+        assert_holds(&cache, &keys, 390, 520);
+        // A cache that kept everything takes the same targets `truncate_to` does.
+        let mut whole = NativeKvCache::new();
+        feed(&mut whole, &keys, 0, 600);
+        whole.truncate_abs(100).unwrap();
+        assert_eq!(whole.offset(), 100);
+        assert!(whole.truncate_abs(101).is_err());
+    }
+
+    #[test]
+    fn a_window_taken_earlier_is_put_back_after_the_cache_let_go_of_its_rows() {
+        let keys = normal(2000, 4);
+        let mut cache = NativeKvCache::windowed(KEEP);
+        feed(&mut cache, &keys, 0, 600);
+        let window = cache.window_view(KEEP).unwrap().expect("a window");
+        assert_eq!((window.rows(), window.end()), (KEEP, 600));
+        window.arrays().iter().for_each(|a| a.eval().unwrap());
+        // The cache moves on and lets go of those rows.
+        for t in 600..1400 {
+            feed(&mut cache, &keys, t, t + 1);
+        }
+        assert!(cache.base_offset() > 600);
+        assert!(cache.truncate_abs(600).is_err(), "the rows are gone");
+        cache.restore_window(Some(&window));
+        assert_eq!((cache.offset(), cache.base_offset()), (600, 590));
+        assert_holds(&cache, &keys, 590, 600);
+        // A pass after the restore sees the rows of the window before its own.
+        let (k, _) = feed(&mut cache, &keys, 600, 650);
+        assert_eq!(rows(&k), KEEP + 50);
+        assert_holds(&cache, &keys, 590, 650);
+        // An empty window is an empty cache.
+        cache.restore_window(None);
+        assert_eq!((cache.offset(), cache.base_offset()), (0, 0));
+        assert!(cache.keys_view().unwrap().is_none());
+        assert!(cache.window_view(KEEP).unwrap().is_none());
     }
 }
 
