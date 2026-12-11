@@ -122,6 +122,12 @@ const fn srv(filter: &'static str) -> Guard {
     guard("lumen-server", "mlx-native", true, "", filter)
 }
 
+/// `lumen-app` lib guard: the desktop app's settings and the environment it launches the server
+/// with. No feature and no GPU, so it builds in seconds once the app's dependencies are built.
+const fn app(filter: &'static str) -> Guard {
+    guard("lumen-app", "", true, "", filter)
+}
+
 /// `lumen-server` lib guard that loads a real checkpoint. Release, because
 /// loading ~16 GB of weights in a debug build spends minutes before the test
 /// starts; pair it with `needs_checkpoint` so the run skips without one.
@@ -5683,6 +5689,103 @@ static DEFECTS: &[Defect] = &[
         guards: &[mlx(
             "kv_quant::config::tests::the_neutral_bits_win_and_qwen_takes_eight_only",
         )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-kv-card-sends-inkling-the-gemma-names",
+        symptom: "the app's KV card did nothing for Inkling 2: it was launched with `LUMEN_GEMMA4_QUANT_KV_*`, which only Gemma 4 reads, so a card set to on left the cache in bf16 with no word about it",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/config.rs",
+            find: "        if INKLING2_ID_MARKERS.iter().any(|m| lower.contains(m)) {\n            Self::Neutral\n",
+            replace: "        if INKLING2_ID_MARKERS.iter().any(|m| lower.contains(m)) {\n            Self::Gemma4 // defect: Inkling gets Gemma's names\n",
+        }],
+        guards: &[
+            app(
+                "server::launch_env_tests::inkling_gets_the_card_under_the_neutral_names_only_when_it_asks",
+            ),
+            app("config::tests::every_recommended_model_gets_the_names_of_its_family"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-kv-card-sends-qwen-the-gemma-names",
+        symptom: "Qwen and Flash-Next were launched with `LUMEN_GEMMA4_QUANT_KV_*`, which they ignore but which sit in the key of their saved caches: every change of the KV card (made for another model) made those caches unfindable",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/config.rs",
+            find: "        } else if lower.contains(\"qwen\") {\n            Self::Unread\n",
+            replace: "        } else if lower.contains(\"qwen\") {\n            Self::Gemma4 // defect: Qwen gets Gemma's names\n",
+        }],
+        guards: &[
+            app("server::launch_env_tests::qwen_and_flash_next_are_sent_no_kv_quant_name"),
+            app("config::tests::every_recommended_model_gets_the_names_of_its_family"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-kv-card-drops-an-unplaced-gemma",
+        symptom: "a Gemma 4 fine-tune loaded from a folder with any other name was sent nothing: the card the user had set silently stopped working for it. An id the app cannot place keeps Gemma 4's names, as every launch used to send",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/config.rs",
+            find: "        } else {\n            Self::Gemma4\n        }\n",
+            replace: "        } else {\n            Self::Unread // defect: an unplaced id loses the card\n        }\n",
+        }],
+        guards: &[
+            app("server::launch_env_tests::an_id_the_app_cannot_place_keeps_gemmas_names"),
+            app("config::tests::the_names_are_found_from_a_folder_name_too"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-kv-card-off-switches-inkling-off-explicitly",
+        symptom: "the card at off sent `LUMEN_KV_QUANT_MODE=off` to Inkling 2, whose own default is already off: a mode exported before the app was opened was overridden by a card that had never been touched, and the saved caches of every default launch changed key",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/config.rs",
+            find: "            KvQuantNames::Neutral if self.kv_mode == QuantKvMode::Off => return Vec::new(),\n",
+            replace: "            KvQuantNames::Neutral if false => return Vec::new(), // defect: off is sent\n",
+        }],
+        guards: &[app(
+            "server::launch_env_tests::inkling_gets_the_card_under_the_neutral_names_only_when_it_asks",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-kv-card-sends-a-bit-width-it-was-not-given",
+        symptom: "the bit width the card showed was not the one the server got: the width was replaced by a constant, so an 8-bit card quantized at 4",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/config.rs",
+            find: "            (bits_key, self.bits.to_string()),\n",
+            replace: "            (bits_key, \"4\".to_string()), // defect: a constant width\n",
+        }],
+        guards: &[
+            app("server::launch_env_tests::gemma_gets_the_card_under_its_own_names"),
+            app(
+                "server::launch_env_tests::inkling_gets_the_card_under_the_neutral_names_only_when_it_asks",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-kv-card-auto-threshold-not-a-typed-key",
+        symptom: "the auto threshold the card sends was not declared as a typed key, so an Env Overrides entry of the same name replaced it with no shadowing warning, while the card kept showing the value the user chose",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/server.rs",
+            find: "    \"LUMEN_GEMMA4_QUANT_KV_AUTO_THRESHOLD_TOKENS\",\n    // The same card",
+            replace: "    // The same card",
+        }],
+        guards: &[app(
+            "server::launch_env_tests::every_kv_quant_name_a_launch_sends_is_declared",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-inkling-spelling-drifts-from-the-server",
+        symptom: "the app told an Inkling 2 id from another by a spelling the server's catalog does not use, so a copy the server serves as Inkling 2 was sent the names of Gemma 4",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/config.rs",
+            find: "[\"inkling-2\", \"inkling2\", \"inkling_2\"]",
+            replace: "[\"inkling-2\", \"inkling2\", \"inkling.2\"]",
+        }],
+        guards: &[app("config::tests::the_inkling_spellings_are_the_servers")],
         ..PLAIN
     },
     Defect {

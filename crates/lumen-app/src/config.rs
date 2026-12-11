@@ -155,8 +155,9 @@ pub enum CorsMode {
     All,
 }
 
-/// KV-cache quantization controls. The card drives the simple 4/8-bit
-/// affine quantization path (`LUMEN_GEMMA4_QUANT_KV*` env vars). The
+/// KV-cache quantization controls. The card drives the simple affine
+/// quantization path of the models that follow it, each under the names it
+/// reads ([`KvQuantNames`], [`QuantConfig::env`]). The
 /// TurboQuant Stage-1/2 lever has been retired from the user-facing
 /// surface — empirical sweeps on Apple Silicon (2026-05-26) showed it is
 /// net-negative across all tested context sizes (4K → 32K, gap widens
@@ -167,7 +168,9 @@ pub enum CorsMode {
 pub struct QuantConfig {
     /// KV-cache quantization bits (3 / 4 / 6 / 8). Default 4 (gives 4×
     /// compression). 8-bit gives 2× compression with closer-to-bf16
-    /// quality. Emitted as `LUMEN_GEMMA4_QUANT_KV_BITS`.
+    /// quality. Sent as the bit width (`LUMEN_GEMMA4_QUANT_KV_BITS`, or
+    /// `LUMEN_KV_QUANT_BITS`); a width the model's cache is not built for is
+    /// the server's to replace, and it says so in its log.
     pub bits: u8,
 
     /// Three-way KV quantization mode.
@@ -178,7 +181,7 @@ pub struct QuantConfig {
     ///     full bf16 speed and only pays the per-step quant
     ///     dispatch cost when the memory matters.
     ///
-    /// Emits `LUMEN_GEMMA4_QUANT_KV_MODE`.
+    /// Sent as the mode (`LUMEN_GEMMA4_QUANT_KV_MODE`, or `LUMEN_KV_QUANT_MODE`).
     #[serde(default = "default_kv_mode")]
     pub kv_mode: QuantKvMode,
 
@@ -188,9 +191,83 @@ pub struct QuantConfig {
     /// quantized-KV sliding-window wins are verified from ~16K up. A 128K
     /// threshold made Auto a near no-op (most prompts never crossed it).
     /// Big-memory machines (64 GB+) can raise this or use `Off`. Ignored
-    /// unless `kv_mode = Auto`. Emits `LUMEN_GEMMA4_QUANT_KV_AUTO_THRESHOLD_TOKENS`.
+    /// unless `kv_mode = Auto`. Sent as `LUMEN_GEMMA4_QUANT_KV_AUTO_THRESHOLD_TOKENS`, or
+    /// `LUMEN_KV_QUANT_AUTO_THRESHOLD_TOKENS`.
     #[serde(default = "default_kv_auto_threshold_tokens")]
     pub kv_auto_threshold_tokens: u32,
+}
+
+/// The names a model reads the KV card under. The server settles what each family allows (the
+/// bit widths, whether `auto` exists, the group size: `kv_quant` in `lumen-mlx`); the app only
+/// has to send the card's values under names the launched model reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvQuantNames {
+    /// `LUMEN_GEMMA4_QUANT_KV_*`: Gemma 4's, which it has read since the card was made. Also what
+    /// an id the app cannot place gets (a Gemma 4 fine-tune loaded from a folder with any name),
+    /// so only a model known not to follow the card loses it.
+    Gemma4,
+    /// `LUMEN_KV_QUANT_*`: the family-neutral names (Inkling 2). Its own default is off, so the
+    /// card's `off` sends nothing, and a `LUMEN_KV_QUANT_MODE` in the env overrides still decides.
+    Neutral,
+    /// The card does not drive this model (Qwen, Flash-Next): nothing is sent. A name it ignores
+    /// would still be in the key of its saved caches, so each change of the card would drop them.
+    /// The families can be quantized by hand (`LUMEN_KV_QUANT_MODE` in the env overrides).
+    Unread,
+}
+
+/// Spellings of an Inkling 2 id. The same rule as `is_inkling2` in `lumen-server/src/catalog.rs`
+/// (a test reads that file).
+const INKLING2_ID_MARKERS: [&str; 3] = ["inkling-2", "inkling2", "inkling_2"];
+
+impl KvQuantNames {
+    /// The names for the model `model_id` (an HF id, or the folder it was resolved to), by the
+    /// server's own rule of reading the whole string, case aside.
+    pub fn of_model(model_id: &str) -> Self {
+        let lower = model_id.to_lowercase();
+        if INKLING2_ID_MARKERS.iter().any(|m| lower.contains(m)) {
+            Self::Neutral
+        } else if lower.contains("qwen") {
+            Self::Unread
+        } else {
+            Self::Gemma4
+        }
+    }
+}
+
+impl QuantConfig {
+    /// The environment variables the card stands for, under the names `names` says the launched
+    /// model reads, with the values the card holds. The server's resolver decides what a value
+    /// means for its family (`kv_quant::config` in `lumen-mlx`), so a width or mode a family
+    /// cannot take is not rejected here: the server uses its own and says so in its log.
+    pub fn env(&self, names: KvQuantNames) -> Vec<(&'static str, String)> {
+        let (mode_key, bits_key, threshold_key) = match names {
+            KvQuantNames::Unread => return Vec::new(),
+            KvQuantNames::Gemma4 => (
+                "LUMEN_GEMMA4_QUANT_KV_MODE",
+                "LUMEN_GEMMA4_QUANT_KV_BITS",
+                "LUMEN_GEMMA4_QUANT_KV_AUTO_THRESHOLD_TOKENS",
+            ),
+            KvQuantNames::Neutral if self.kv_mode == QuantKvMode::Off => return Vec::new(),
+            KvQuantNames::Neutral => (
+                "LUMEN_KV_QUANT_MODE",
+                "LUMEN_KV_QUANT_BITS",
+                "LUMEN_KV_QUANT_AUTO_THRESHOLD_TOKENS",
+            ),
+        };
+        let mode = match self.kv_mode {
+            QuantKvMode::Off => "off",
+            QuantKvMode::On => "on",
+            QuantKvMode::Auto => "auto",
+        };
+        let mut out = vec![
+            (mode_key, mode.to_string()),
+            (bits_key, self.bits.to_string()),
+        ];
+        if self.kv_mode == QuantKvMode::Auto {
+            out.push((threshold_key, self.kv_auto_threshold_tokens.to_string()));
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -755,6 +832,92 @@ pub fn config_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The recommended models of the server's catalog (`crates/lumen-server/src/catalog.rs`) with
+    /// the family it gives each: the one list the app's id rule has to agree with.
+    fn catalog_rows() -> Vec<(String, String)> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../lumen-server/src/catalog.rs"
+        );
+        let src = std::fs::read_to_string(path).expect("the server's catalog source");
+        let rows = src.split("#[cfg(test)]").next().unwrap();
+        let quoted = |line: &str| line.split('"').nth(1).map(str::to_string);
+        let mut out = Vec::new();
+        let mut id = None;
+        for line in rows.lines().map(str::trim) {
+            if line.starts_with("id: \"") {
+                id = quoted(line);
+            } else if let Some(family) = line.strip_prefix("family: ModelFamily::")
+                && let Some(id) = id.take()
+            {
+                out.push((id, family.trim_end_matches(',').to_string()));
+            }
+        }
+        out
+    }
+
+    /// Each model of the catalog is sent the names of its family: Gemma 4 its own, Inkling 2 the
+    /// neutral ones, and the Qwen families (Flash-Next among them) none. A model added to the
+    /// catalog that this rule gets wrong shows up here, not as a card that does nothing.
+    #[test]
+    fn every_recommended_model_gets_the_names_of_its_family() {
+        let rows = catalog_rows();
+        let mut seen = std::collections::BTreeSet::new();
+        for (id, family) in &rows {
+            let expected = match family.as_str() {
+                "Gemma4" => KvQuantNames::Gemma4,
+                "Inkling2" => KvQuantNames::Neutral,
+                "Qwen25" | "Qwen35Dense" | "Qwen35Moe" | "Qwen4Exp" => KvQuantNames::Unread,
+                other => panic!("{id}: a family ({other}) this rule has no answer for"),
+            };
+            assert_eq!(KvQuantNames::of_model(id), expected, "{id} ({family})");
+            seen.insert(family.clone());
+        }
+        for family in ["Gemma4", "Inkling2", "Qwen35Moe", "Qwen35Dense", "Qwen4Exp"] {
+            assert!(
+                seen.contains(family),
+                "no {family} row read from the catalog"
+            );
+        }
+    }
+
+    /// The folders the app launches are named by the user, so the rule also reads what the
+    /// catalog does not list, by the same whole-string, any-case reading as the server's.
+    #[test]
+    fn the_names_are_found_from_a_folder_name_too() {
+        for (id, names) in [
+            ("/models/INKLING_2-Mini", KvQuantNames::Neutral),
+            ("my-inkling2-copy", KvQuantNames::Neutral),
+            ("/models/qwen4_exp-local", KvQuantNames::Unread),
+            ("/models/Qwen3.8-27B-MTPLX-Speed", KvQuantNames::Unread),
+            ("/models/gemma-4-26b-a4b-4bit", KvQuantNames::Gemma4),
+            // Not placed as anything else: Gemma 4's names, as every launch used to send.
+            ("/models/my-finetune", KvQuantNames::Gemma4),
+            ("", KvQuantNames::Gemma4),
+        ] {
+            assert_eq!(KvQuantNames::of_model(id), names, "{id:?}");
+        }
+    }
+
+    /// The Inkling 2 spellings are the server's: a spelling the server learns and the app does
+    /// not would send an Inkling 2 the names of Gemma 4.
+    #[test]
+    fn the_inkling_spellings_are_the_servers() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../lumen-server/src/catalog.rs"
+        );
+        let src = std::fs::read_to_string(path).expect("the server's catalog source");
+        let body = src
+            .split("fn is_inkling2(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("fn is_inkling2 in the server's catalog");
+        let theirs: std::collections::BTreeSet<&str> = body.split('"').skip(1).step_by(2).collect();
+        let ours: std::collections::BTreeSet<&str> = INKLING2_ID_MARKERS.into_iter().collect();
+        assert_eq!(theirs, ours);
+    }
 
     /// A v8 config, as the app wrote them before PagedAttention was removed.
     /// `max_batch` is the only field here that anything ever read.

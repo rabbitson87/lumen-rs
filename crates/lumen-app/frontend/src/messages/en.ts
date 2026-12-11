@@ -194,11 +194,11 @@ export const en: Record<string, string> = {
 
   // ── CACHE / KV-quant tooltips ───────────────────────────────────
   "quant.tooltip.mode":
-    "Off: never compress KV (fastest decode at any context, largest memory). On: always compress (4–5× KV memory savings, decode ≈ same ±5%). Auto: compress only when this request's prompt is at or above the threshold below — short chats stay at full speed, only long-context requests pay the quant trade-off. Per-request decision logged as `[gemma4-backend] quant_kv_auto: ...`.",
+    "Off: never compress KV (fastest decode at any context, largest memory). On: always compress (4–5× KV memory savings, decode ≈ same ±5%). Auto: compress only when this request's prompt is at or above the threshold below — short chats stay at full speed, only long-context requests pay the quant trade-off. Per-request decision logged as `[gemma4-backend] quant_kv_auto: ...`. The models that follow this card are Gemma 4 and Inkling 2. Inkling 2 compresses only the KV of its global-attention layers and has no Auto (it is read as Off); Qwen models do not follow this card.",
   "quant.tooltip.autoThreshold":
     "Prompt-token count at which Auto mode flips KV quantization ON for the request. Default 16384 (16K) — tuned for the 24 GB Mac mini, where bf16 KV pressure starts to bind and quantized sliding-window wins are verified from ~16K up; below it full-speed bf16 decode wins. Big-memory machines (64 GB+) can raise this or use Off. (A 128K default made Auto a near no-op.)",
   "quant.tooltip.bits":
-    "Quantization bits per KV channel. 8: highest quality, 2× smaller than bf16. 6: balanced ≈ 2.7× smaller. 4: recommended default, 4× smaller. 3: max compression ≈ 5.3×, small quality drop. Uses mlx affine quantization (group_size=64) — no rotation or residual correction stage.",
+    "Quantization bits per KV channel. 8: highest quality, 2× smaller than bf16. 6: balanced ≈ 2.7× smaller. 4: recommended default, 4× smaller. 3: max compression ≈ 5.3×, small quality drop. Uses mlx affine quantization (group_size=64) — no rotation or residual correction stage. Inkling 2 takes 4 or 8 (anything else is read as 4) and quantizes in groups of 32.",
 
   // ── CONTEXT card hints ──────────────────────────────────────────
   "context.hint.max.prefix":
