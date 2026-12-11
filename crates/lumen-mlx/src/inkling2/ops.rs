@@ -553,7 +553,7 @@ pub(super) fn composed_band_mask(
 ///
 /// `q` is `[B, Hq, L, D]`, `k` and `v` `[B, Hkv, S, D]` (the queries are the last `L` keys), `rel`
 /// `[B, L, Hq, R]`, `sink` `[B, L, Hq]`.
-fn masked_attention(
+pub(super) fn masked_attention(
     q: &Array,
     k: &Array,
     v: &Array,

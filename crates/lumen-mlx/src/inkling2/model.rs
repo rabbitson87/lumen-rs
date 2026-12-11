@@ -27,10 +27,12 @@ use super::ops::{
 use super::profile;
 use super::project_kernel;
 use super::quant::{QuantMode, QuantTable};
+use super::quant_attention::quantized_sink_attention;
 use super::regions::{self, ProjCfg};
 use super::route_kernel;
 use super::text_config::{AttnDims, TextArgs};
-use crate::native_cache::{KvWindow, NativeKvCache};
+use super::visit_kv::{QuantSpec, VisitKv};
+use crate::native_cache::KvWindow;
 use crate::native_embedding::quantized_embedding_lookup_with_mode;
 use crate::native_quant::{
     MODE_AFFINE, MODE_NVFP4, gather_qmm_with_mode, quantized_matmul_with_mode,
@@ -875,9 +877,25 @@ impl Attention {
         run(&cfg, &args)
     }
 
-    fn attend(&self, p: &Projected, kv: &mut NativeKvCache) -> Result<Array> {
-        let (k, v) = kv.update_and_fetch(&p.k, &p.v)?;
-        banded_sink_attention(&p.q, &k, &v, &p.rel, &p.sink, self.scale, self.dims.window)
+    fn attend(&self, p: &Projected, kv: &mut VisitKv) -> Result<Array> {
+        match kv {
+            VisitKv::Dense(kv) => {
+                let (k, v) = kv.update_and_fetch(&p.k, &p.v)?;
+                banded_sink_attention(&p.q, &k, &v, &p.rel, &p.sink, self.scale, self.dims.window)
+            }
+            VisitKv::Quant(kv) => {
+                ensure!(
+                    self.dims.window == 0,
+                    "a quantized cache on a sliding-window layer"
+                );
+                let spec = QuantSpec {
+                    bits: kv.bits(),
+                    group_size: kv.group_size(),
+                };
+                let (k, v) = kv.update_and_fetch(&p.k, &p.v)?;
+                quantized_sink_attention(&p.q, &k, &v, spec, &p.rel, &p.sink, self.scale)
+            }
+        }
     }
 
     /// The output projection of the attention output `out`, gated by `gate`: the gate is one
@@ -1447,7 +1465,7 @@ lumen_flags::flag! {
 
 /// What one layer visit keeps between calls.
 struct VisitCache {
-    kv: NativeKvCache,
+    kv: VisitKv,
     /// The `taps - 1` rows before the next chunk: k, v, the attention output and the MLP output.
     /// `None` is zeros.
     conv: [Option<Array>; 4],
@@ -1555,10 +1573,7 @@ impl Inkling2Cache {
     /// that keeps all of it, fewer on a sliding-window one.
     #[cfg(test)]
     pub(super) fn rows_held(&self) -> Result<Vec<usize>> {
-        self.visits
-            .iter()
-            .map(|v| Ok(v.kv.keys_view()?.map_or(0, |k| k.shape()[2] as usize)))
-            .collect()
+        self.visits.iter().map(|v| v.kv.rows()).collect()
     }
 
     /// Bytes the KV caches of all layer visits hold for the tokens seen so far (keys and values,
@@ -1567,12 +1582,7 @@ impl Inkling2Cache {
     pub fn kv_bytes(&self) -> Result<usize> {
         let mut total = 0;
         for visit in &self.visits {
-            for view in [visit.kv.keys_view()?, visit.kv.values_view()?]
-                .into_iter()
-                .flatten()
-            {
-                total += view.nbytes();
-            }
+            total += visit.kv.bytes()?;
         }
         Ok(total)
     }
@@ -1587,10 +1597,7 @@ impl Inkling2Cache {
         let windows = self
             .visits
             .iter()
-            .map(|v| {
-                v.kv.window_keep()
-                    .map_or(Ok(None), |keep| v.kv.window_view(keep))
-            })
+            .map(|v| v.kv.window())
             .collect::<Result<Vec<Option<KvWindow>>>>()?;
         mlx_rs::transforms::eval(
             conv.iter()
@@ -1629,15 +1636,7 @@ impl Inkling2Cache {
         );
         for ((visit, states), window) in self.visits.iter_mut().zip(&point.conv).zip(&point.windows)
         {
-            if visit.kv.window_keep().is_some() {
-                ensure!(
-                    window.as_ref().map_or(len == 0, |w| w.end() == len),
-                    "the rewind point's window does not end at {len} tokens"
-                );
-                visit.kv.restore_window(window.as_ref());
-            } else {
-                visit.kv.truncate_abs(len)?;
-            }
+            visit.kv.rewind_to(len, window.as_ref())?;
             visit.conv = states.clone();
             visit.windows = None;
         }
@@ -1693,8 +1692,7 @@ impl Inkling2Cache {
     pub fn eval_state(&self) -> Result<()> {
         let mut pending: Vec<&Array> = Vec::new();
         for visit in &self.visits {
-            pending.extend(visit.kv.keys());
-            pending.extend(visit.kv.values());
+            pending.extend(visit.kv.arrays());
             pending.extend(visit.conv.iter().flatten());
         }
         mlx_rs::transforms::eval(pending)?;
@@ -1808,7 +1806,21 @@ impl Inkling2Model {
         self.schedule.len()
     }
 
+    /// The cache of one sequence. The global layers' keys and values are quantized when the
+    /// shared KV-quantization settings say so (`LUMEN_KV_QUANT_MODE=on`, family Inkling 2);
+    /// bfloat16 otherwise.
     pub fn make_cache(&self) -> Inkling2Cache {
+        self.make_cache_with(self.kv_quant())
+    }
+
+    /// What the global layers' caches are quantized with under the process environment, or
+    /// `None` for bfloat16.
+    pub(super) fn kv_quant(&self) -> Option<QuantSpec> {
+        QuantSpec::from_env(self.args.dims(false).head_dim)
+    }
+
+    /// [`Self::make_cache`] with the global layers' quantization given.
+    pub(super) fn make_cache_with(&self, quant: Option<QuantSpec>) -> Inkling2Cache {
         let windowed = window_kv::get();
         Inkling2Cache {
             visits: self
@@ -1819,11 +1831,7 @@ impl Inkling2Model {
                     // it, then its own pass's.
                     let window = self.layers[idx].attn.dims.window;
                     VisitCache {
-                        kv: if windowed && window > 0 {
-                            NativeKvCache::windowed(window - 1)
-                        } else {
-                            NativeKvCache::new()
-                        },
+                        kv: VisitKv::new(window, windowed, quant),
                         conv: [None, None, None, None],
                         windows: None,
                     }

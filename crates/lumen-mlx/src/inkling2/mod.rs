@@ -51,6 +51,8 @@ mod profile;
 mod project_kernel;
 mod quant;
 #[cfg(feature = "mlx-native")]
+mod quant_attention;
+#[cfg(feature = "mlx-native")]
 mod regions;
 mod response;
 #[cfg(feature = "mlx-native")]
@@ -63,6 +65,8 @@ mod text_config;
 mod vision;
 #[cfg(all(test, feature = "mlx-native"))]
 mod vision_tests;
+#[cfg(feature = "mlx-native")]
+mod visit_kv;
 
 #[cfg(feature = "mlx-native")]
 pub use backend::{Inkling2Backend, RunStats, named_effort, turns_from_pairs};

@@ -5408,9 +5408,9 @@ static DEFECTS: &[Defect] = &[
         name: "inkling2-window-kv-keeps-a-row-too-few",
         symptom: "a sliding-window visit kept the window less two rows, not less one, so the first query after a trim lost the oldest key it can still read and the logits moved",
         revert: &[Mutation {
-            path: "crates/lumen-mlx/src/inkling2/model.rs",
-            find: "NativeKvCache::windowed(window - 1)",
-            replace: "NativeKvCache::windowed(window - 2) // defect: one row too few",
+            path: "crates/lumen-mlx/src/inkling2/visit_kv.rs",
+            find: "NativeKvCache::windowed(window - 1)),\n",
+            replace: "NativeKvCache::windowed(window - 2)), // defect: one row too few\n",
         }],
         guards: &[
             mlx(
@@ -5480,9 +5480,9 @@ static DEFECTS: &[Defect] = &[
         name: "inkling2-rewind-does-not-restore-the-window",
         symptom: "a rewind cut a sliding-window visit's cache back to the point's length instead of putting the point's window rows back, so a reply that outran the window left it without the rows the point needs",
         revert: &[Mutation {
-            path: "crates/lumen-mlx/src/inkling2/model.rs",
-            find: "visit.kv.restore_window(window.as_ref());",
-            replace: "visit.kv.truncate_abs(len)?; // defect: cuts back what is no longer there",
+            path: "crates/lumen-mlx/src/inkling2/visit_kv.rs",
+            find: "                kv.restore_window(window);\n",
+            replace: "                kv.truncate_abs(len)?; // defect: cuts back what is no longer there\n",
         }],
         guards: &[mlx(
             "inkling2::tests::a_rewind_point_brings_back_the_window_a_long_reply_trimmed",
@@ -5651,8 +5651,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "LUMEN_GEMMA4_QUANT_KV_BITS won over LUMEN_KV_QUANT_BITS, so the setting every model reads was silently ignored where the old name was also set",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/kv_quant/config.rs",
-            find: "let bits = if neutral.is_some() { neutral_bits } else { own_bits };",
-            replace: "let bits = if own.is_some() { own_bits } else { neutral_bits }; // defect: old name wins",
+            find: "    let bits = if neutral.is_some() {\n        neutral_bits\n    } else {\n        own_bits\n    };\n",
+            replace: "    let bits = if own.is_some() { own_bits } else { neutral_bits }; // defect: old name wins\n",
         }],
         guards: &[mlx(
             "kv_quant::config::tests::the_neutral_bits_win_and_qwen_takes_eight_only",
@@ -5664,8 +5664,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "Qwen was handed `auto` for its KV quantization although its cache is built before the prompt is known, so `auto` quantized nothing and said nothing",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/kv_quant/config.rs",
-            find: "                auto: false,\n",
-            replace: "                auto: true, // defect: Qwen takes auto\n",
+            find: "                bits: &[8],\n                group_size: DEFAULT_GROUP_SIZE,\n                auto: false,\n",
+            replace: "                bits: &[8],\n                group_size: DEFAULT_GROUP_SIZE,\n                auto: true, // defect: Qwen takes auto\n",
         }],
         guards: &[mlx(
             "kv_quant::config::tests::qwen_is_on_by_its_flag_and_has_no_auto",
@@ -5708,6 +5708,120 @@ static DEFECTS: &[Defect] = &[
         }],
         guards: &[mlx(
             "kv_quant::estimate::tests::an_affine_row_is_its_packed_values_and_the_scales_and_biases_of_its_groups",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-inkling-group-of-64",
+        symptom: "Inkling 2's quantized global KV took groups of 64 unless told otherwise, where only the groups of 32 measured clear of the speed and quality bars (4-bit groups of 64 cost +1.3% perplexity pooled, +3.8% on Korean-heavy text)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "                group_size: 32,\n                auto: false,\n",
+            replace: "                group_size: 64, // defect: groups of 64\n                auto: false,\n",
+        }],
+        guards: &[mlx(
+            "kv_quant::config::tests::inkling_is_off_by_default_and_takes_4_bits_in_groups_of_32",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-quantizes-a-sliding-window-visit",
+        symptom: "a sliding-window visit was handed the quantized cache, which has no window to cut or restore, so its rows grew with the sequence and a rewind could not give back the window",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/visit_kv.rs",
+            find: "Some(spec) if window == 0 => {",
+            replace: "Some(spec) => { // defect: every visit quantized",
+        }],
+        guards: &[mlx(
+            "inkling2::visit_kv::tests::a_global_visit_is_quantized_and_a_sliding_one_never_is",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-quantized-attention-scale-too-large",
+        symptom: "the softmax scale of the explicit-scores attention over a quantized global cache was 1.3 times too large, so every decode step and verify block read sharper attention than the dense path",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/quant_attention.rs",
+            find: "scalar(scale).as_dtype(q.dtype())?",
+            replace: "scalar(scale * 1.3).as_dtype(q.dtype())? /* defect: scale too large */",
+        }],
+        guards: &[
+            mlx(
+                "inkling2::quant_attention::tests::the_explicit_scores_match_the_dense_attention_over_the_same_rows",
+            ),
+            mlx(
+                "inkling2::tests::a_quantized_global_cache_moves_the_stream_after_its_first_layer_by_no_more_than_its_width",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-quantized-attention-loses-the-sink-logit",
+        symptom: "the sink column of the explicit-scores attention was a zero logit instead of the layer's own, so the sink took the wrong share of every softmax over a quantized global cache",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/quant_attention.rs",
+            find: "concatenate_axis(&[sink_logit, &scores], -1)?;",
+            replace: "concatenate_axis(&[&mlx_rs::ops::zeros_like(sink_logit)?, &scores], -1)?; // defect: sink logit lost",
+        }],
+        guards: &[mlx(
+            "inkling2::quant_attention::tests::the_sink_takes_its_share_of_the_softmax",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-quantized-attention-pass-reuses-the-first-rows-mask",
+        symptom: "a verify block longer than one pass of the explicit-scores attention gave every later pass the mask of the block's first rows, so its rows saw keys they come before (or missed ones they follow) and the speculative step's logits moved",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/quant_attention.rs",
+            find: "            &rows(&key_mask)?,\n",
+            replace: "            &key_mask.try_index((.., .., .., ..(i1 - i0), ..))?, // defect: first rows' mask\n",
+        }],
+        guards: &[
+            mlx(
+                "inkling2::quant_attention::tests::in_float32_the_explicit_scores_are_the_dense_attention_to_rounding",
+            ),
+            mlx(
+                "inkling2::quant_attention::tests::the_explicit_scores_match_the_dense_attention_over_the_same_rows",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-rewind-leaves-quantized-rows",
+        symptom: "a rewind to a recorded point left the rows past it in the quantized global caches, so the next pass attended to tokens the conversation had gone back over",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/visit_kv.rs",
+            find: "            Self::Dense(kv) => kv.truncate_abs(len),\n            Self::Quant(kv) => kv.truncate_to(len),\n        }\n    }\n\n    /// Drops everything past",
+            replace: "            Self::Dense(kv) => kv.truncate_abs(len),\n            Self::Quant(_) => Ok(()), // defect: rows left behind\n        }\n    }\n\n    /// Drops everything past",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_rewound_quantized_cache_gives_the_logits_of_one_that_never_went_past",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-rollback-leaves-quantized-rows",
+        symptom: "a rejected draft block rolled back left its rows in the quantized global caches, so the next token attended to tokens that were never accepted",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/visit_kv.rs",
+            find: "            Self::Dense(kv) => kv.truncate_abs(len),\n            Self::Quant(kv) => kv.truncate_to(len),\n        }\n    }\n\n    /// The arrays holding",
+            replace: "            Self::Dense(kv) => kv.truncate_abs(len),\n            Self::Quant(_) => Ok(()), // defect: rows left behind\n        }\n    }\n\n    /// The arrays holding",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_rolled_back_verify_pass_leaves_a_quantized_cache_where_a_shorter_prefill_does",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-peak-forgets-the-dequantized-rows",
+        symptom: "the prefill memory guard counted a quantized global cache's packed rows but not the bfloat16 copy a chunk's attention builds of one visit's keys and values, so the guard read about 0.27 GB low at 64K tokens",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/peak.rs",
+            find: "            + self.dequantized_per_token.saturating_mul(n)\n",
+            replace: "            + 0 // defect: the dequantized rows are forgotten\n",
+        }],
+        guards: &[mlx(
+            "inkling2::peak::tests::at_64k_tokens_the_quantized_peak_is_a_gigabyte_under_the_dense_one",
         )],
         ..PLAIN
     },

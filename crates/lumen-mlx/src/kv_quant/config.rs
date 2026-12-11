@@ -60,12 +60,20 @@ pub enum KvFamily {
     /// Qwen 3.5: 8 bits only (at 4 the attention output drifts to cos 0.991 against bf16);
     /// the cache is built before a prompt is known, so no `auto`.
     Qwen35,
+    /// Inkling 2: the eight global-layer visits only (the sliding-window ones keep a short window
+    /// of bf16 rows); 4 or 8 bits, 4 and groups of 32 unless told otherwise (measured: 4-bit
+    /// keys and values in groups of 32 are the one setting that saves over 1 GB at 64K tokens
+    /// and costs no more than 0.2 ms on a verify block); no `auto`, as the cache is built before
+    /// a prompt is known; off unless asked.
+    Inkling2,
 }
 
 /// What a family allows and what its older names are.
 struct Rules {
     /// Bit widths the family's cache is validated for; the first is the default.
     bits: &'static [u32],
+    /// The group the family's cache quantizes with unless told otherwise.
+    group_size: i32,
     /// Whether the cache can be chosen by prompt length.
     auto: bool,
     /// The family's own names for what the neutral names set.
@@ -79,6 +87,7 @@ impl KvFamily {
         match self {
             Self::Gemma4 => Rules {
                 bits: &[4, 3, 6, 8],
+                group_size: DEFAULT_GROUP_SIZE,
                 auto: true,
                 mode_env: Some("LUMEN_GEMMA4_QUANT_KV_MODE"),
                 bits_env: Some("LUMEN_GEMMA4_QUANT_KV_BITS"),
@@ -86,6 +95,15 @@ impl KvFamily {
             },
             Self::Qwen35 => Rules {
                 bits: &[8],
+                group_size: DEFAULT_GROUP_SIZE,
+                auto: false,
+                mode_env: None,
+                bits_env: None,
+                threshold_env: None,
+            },
+            Self::Inkling2 => Rules {
+                bits: &[4, 8],
+                group_size: 32,
                 auto: false,
                 mode_env: None,
                 bits_env: None,
@@ -228,19 +246,21 @@ pub fn resolve_bits(family: KvFamily, env: &dyn EnvSource) -> Resolved<u32> {
     (bits.unwrap_or(default), notes)
 }
 
-/// The group size, from `GROUP_SIZE_ENV`, else 64. A group the cache is not validated for
-/// (anything but 32, 64 or 128) is 64, with a line.
-pub fn resolve_group_size(env: &dyn EnvSource) -> Resolved<i32> {
+/// The group size of a family, from `GROUP_SIZE_ENV`, else the family's own (64, or 32 for
+/// Inkling 2). A group the cache is not validated for (anything but 32, 64 or 128) is the
+/// family's own, with a line.
+pub fn resolve_group_size(family: KvFamily, env: &dyn EnvSource) -> Resolved<i32> {
+    let default = family.rules().group_size;
     let mut notes = Vec::new();
     let size = match env.get(GROUP_SIZE_ENV).and_then(|v| v.parse::<i32>().ok()) {
         Some(g) if GROUP_SIZES.contains(&g) => g,
         Some(g) => {
             notes.push(format!(
-                "{GROUP_SIZE_ENV}={g} is not one of {GROUP_SIZES:?}, defaulting to {DEFAULT_GROUP_SIZE}"
+                "{GROUP_SIZE_ENV}={g} is not one of {GROUP_SIZES:?}, defaulting to {default}"
             ));
-            DEFAULT_GROUP_SIZE
+            default
         }
-        None => DEFAULT_GROUP_SIZE,
+        None => default,
     };
     (size, notes)
 }
@@ -302,7 +322,7 @@ impl KvQuantConfig {
         let (mode, mut notes) = resolve_mode(family, env, legacy_gate);
         let (bits, n) = resolve_bits(family, env);
         notes.extend(n);
-        let (group_size, n) = resolve_group_size(env);
+        let (group_size, n) = resolve_group_size(family, env);
         notes.extend(n);
         let (auto_threshold_tokens, n) = resolve_auto_threshold(family, env);
         notes.extend(n);
@@ -342,7 +362,7 @@ impl KvQuantConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use KvFamily::{Gemma4, Qwen35};
+    use KvFamily::{Gemma4, Inkling2, Qwen35};
     use KvQuantMode::{Auto, Off, On};
 
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -477,19 +497,60 @@ mod tests {
 
     #[test]
     fn the_group_is_64_unless_32_or_128_is_asked_for() {
-        assert_eq!(resolve_group_size(&env(&[])), (64, vec![]));
+        assert_eq!(resolve_group_size(Gemma4, &env(&[])), (64, vec![]));
+        assert_eq!(resolve_group_size(Qwen35, &env(&[])), (64, vec![]));
         for g in [32, 64, 128] {
             let e = env(&[(GROUP_SIZE_ENV, &g.to_string())]);
-            assert_eq!(resolve_group_size(&e), (g, vec![]));
+            assert_eq!(resolve_group_size(Gemma4, &e), (g, vec![]));
         }
         for v in ["48", "0", "-32"] {
-            let (g, notes) = resolve_group_size(&env(&[(GROUP_SIZE_ENV, v)]));
+            let (g, notes) = resolve_group_size(Gemma4, &env(&[(GROUP_SIZE_ENV, v)]));
             assert_eq!((g, notes.len()), (64, 1), "{v:?}");
         }
         assert_eq!(
-            resolve_group_size(&env(&[(GROUP_SIZE_ENV, "x")])),
+            resolve_group_size(Gemma4, &env(&[(GROUP_SIZE_ENV, "x")])),
             (64, vec![])
         );
+    }
+
+    /// Inkling 2 is off unless asked, quantizes in 4 bits and groups of 32, takes 4 or 8 bits,
+    /// reads only the neutral names, and has no `auto`.
+    #[test]
+    fn inkling_is_off_by_default_and_takes_4_bits_in_groups_of_32() {
+        let (cfg, notes) = KvQuantConfig::resolve(Inkling2, &env(&[]), || false);
+        assert_eq!(
+            cfg,
+            KvQuantConfig {
+                mode: Off,
+                bits: 4,
+                group_size: 32,
+                auto_threshold_tokens: 16384,
+            }
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        let e = env(&[(MODE_ENV, "on"), (BITS_ENV, "8"), (GROUP_SIZE_ENV, "64")]);
+        let (cfg, notes) = KvQuantConfig::resolve(Inkling2, &e, never);
+        assert_eq!((cfg.mode, cfg.bits, cfg.group_size), (On, 8, 64));
+        assert!(notes.is_empty(), "{notes:?}");
+        // Widths Inkling's cache was not measured at fall back to its own default, with a line;
+        // so does a group it is not built for.
+        for v in ["3", "6", "16"] {
+            let (bits, notes) = resolve_bits(Inkling2, &env(&[(BITS_ENV, v)]));
+            assert_eq!((bits, notes.len()), (4, 1), "{v:?}");
+        }
+        let (g, notes) = resolve_group_size(Inkling2, &env(&[(GROUP_SIZE_ENV, "48")]));
+        assert_eq!((g, notes.len()), (32, 1));
+        // The other families' own names mean nothing to it.
+        let e = env(&[
+            ("LUMEN_GEMMA4_QUANT_KV_MODE", "on"),
+            ("LUMEN_GEMMA4_QUANT_KV_BITS", "8"),
+        ]);
+        let (cfg, _) = KvQuantConfig::resolve(Inkling2, &e, || false);
+        assert_eq!((cfg.mode, cfg.bits), (Off, 4));
+        // `auto` is not available: it is off, with a line.
+        let (mode, notes) = resolve_mode(Inkling2, &env(&[(MODE_ENV, "auto")]), never);
+        assert_eq!(mode, Off);
+        assert!(notes[0].contains("auto is not available"), "{notes:?}");
     }
 
     #[test]

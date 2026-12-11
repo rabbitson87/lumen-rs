@@ -13,7 +13,7 @@ use lumen_mlx::kv_quant::{KvFamily, KvQuantConfig, ProcessEnv, gate_is_one};
 
 fn main() {
     // Each family's old on/off switch, as its backend reads it.
-    let gates: [(KvFamily, &str, Box<dyn Fn() -> bool>); 2] = [
+    let gates: [(KvFamily, &str, Box<dyn Fn() -> bool>); 3] = [
         (
             KvFamily::Gemma4,
             "gemma4",
@@ -24,6 +24,8 @@ fn main() {
             "qwen35",
             Box::new(|| gate_is_one(&ProcessEnv, "LUMEN_QWEN35_QUANT_KV")),
         ),
+        // Inkling 2 has no older switch: only the neutral names turn it on.
+        (KvFamily::Inkling2, "inkling2", Box::new(|| false)),
     ];
     for (family, name, gate) in gates {
         let (config, notes) = KvQuantConfig::resolve(family, &ProcessEnv, gate);

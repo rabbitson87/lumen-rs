@@ -1,8 +1,10 @@
 //! Would an affine-quantized KV cache pay for Inkling 2's global layers? One decode step of the
 //! eight global visits' attention over `S` cached keys, as bf16 (what `decode_attention` does:
 //! one fused SDPA with the sink logits and an additive mask) against the same step over a cache
-//! quantized at 8 and 4 bits (what a quantized path has to do: `quantized_matmul` for the scores,
-//! the mask, the sink as one more softmax column, `quantized_matmul` for the values).
+//! quantized at 8/8, 4/4 and 8/4 bits for keys/values (what a quantized path has to do:
+//! `quantized_matmul` for the scores, the mask, the sink as one more softmax column,
+//! `quantized_matmul` for the values). Keys and values are quantized apart because they do not
+//! tolerate the same width: a 4-bit key costs the real model more than a 4-bit value does.
 //!
 //! `--len` is the number of query rows: 1 for a plain decode step, 2 to 4 for the verify block
 //! of a speculative step (Inkling decodes with a draft head, so most steps are the latter).
@@ -15,8 +17,16 @@
 //!
 //! ```text
 //! cargo run --release -p lumen-mlx --features mlx-native --example inkling2_kv_quant_probe \
-//!     -- [--keys 16384,32768,65536] [--steps 30] [--len 1]
+//!     -- [--keys 16384,32768,65536] [--steps 30] [--len 1] [--group 64] [--chunk 0]
 //! ```
+//!
+//! `--group` is the quantization group (32, 64 or 128 values sharing one scale and bias): a
+//! smaller group costs a little more memory (a 128-wide 4-bit row is 72 B at 64, 80 B at 32) and
+//! may cost kernel time, which is what running it at both sizes shows.
+//!
+//! `--chunk C` runs the quantized step in passes of at most `C` query rows (0, the default, is
+//! one pass): the product of a few queries against quantized keys is a gemv kernel, which MLX
+//! leaves for a tiled one above a few rows, so a long verify block can be cheaper split.
 //!
 //! Go/no-go for building the quantized path: at 64K keys it saves at least 1 GB of cache and the
 //! step costs at most 3 % of a plain decode step more than bf16 (22 ms measured, so 0.67 ms).
@@ -35,9 +45,17 @@ const VISITS: usize = 8;
 const HQ: i32 = 24;
 const HKV: i32 = 8;
 const D: i32 = 128;
-const GROUP: i32 = 64;
+const DEFAULT_GROUP: i32 = 64;
+/// The group sizes MLX's affine quantization takes.
+const GROUPS: [i32; 3] = [32, 64, 128];
 /// Positions near the query that carry the learned relative bias.
 const BAND: i32 = 1024;
+/// The widths the probe holds a key and a value cache at: `(key bits, value bits)`.
+const COMBOS: [(i32, i32); 3] = [(8, 8), (4, 4), (8, 4)];
+/// Every width any combination uses, for each of keys and values.
+const WIDTHS: [i32; 2] = [8, 4];
+
+type Quantized = (Array, Array, Array);
 
 fn bf16_normal(shape: &[i32], seed: u64) -> Result<Array> {
     let key = random::key(seed)?;
@@ -57,7 +75,25 @@ fn gb(bytes: usize) -> f64 {
 struct Visit {
     k: Array,
     v: Array,
-    quant: Vec<(i32, (Array, Array, Array), (Array, Array, Array))>,
+    /// The keys and the values quantized at each of [`WIDTHS`], by bits.
+    k_quant: Vec<(i32, Quantized)>,
+    v_quant: Vec<(i32, Quantized)>,
+}
+
+impl Visit {
+    fn keys(&self, bits: i32) -> &Quantized {
+        &self.k_quant.iter().find(|(b, _)| *b == bits).unwrap().1
+    }
+
+    fn values(&self, bits: i32) -> &Quantized {
+        &self.v_quant.iter().find(|(b, _)| *b == bits).unwrap().1
+    }
+
+    /// Bytes this visit holds at `(key bits, value bits)`.
+    fn held(&self, (kb, vb): (i32, i32)) -> usize {
+        let bytes = |q: &Quantized| q.0.nbytes() + q.1.nbytes() + q.2.nbytes();
+        bytes(self.keys(kb)) + bytes(self.values(vb))
+    }
 }
 
 /// The bf16 step: `decode_attention`'s call, minus building the mask (the same mask is given).
@@ -79,11 +115,12 @@ fn dense(q: &Array, visit: &Visit, mask: &Array, sinks: &Array) -> Result<Array>
 /// probe spells the same three operations out.
 fn quantized(
     q: &Array,
-    bits: i32,
-    k: &(Array, Array, Array),
-    v: &(Array, Array, Array),
+    (k_bits, v_bits): (i32, i32),
+    k: &Quantized,
+    v: &Quantized,
     mask: &Array,
     sink: &Array,
+    group: i32,
 ) -> Result<Array> {
     let n_rep = HQ / HKV;
     let len = q.shape()[2];
@@ -91,7 +128,7 @@ fn quantized(
     let expand = |a: &Array| -> Result<Array> { Ok(ops::expand_dims(a, -3)?) };
     let (kp, ks, kb) = (expand(&k.0)?, expand(&k.1)?, expand(&k.2)?);
     let (vp, vs, vb) = (expand(&v.0)?, expand(&v.1)?, expand(&v.2)?);
-    let scores = ops::quantized_matmul(&qf, &kp, &ks, Some(&kb), true, GROUP, bits)?;
+    let scores = ops::quantized_matmul(&qf, &kp, &ks, Some(&kb), true, group, k_bits)?;
     // [1, HKV, n_rep, len, S] + mask [1, HKV, n_rep, len, S]
     let scores = ops::add(&scores, mask)?;
     // The sink logit per query head as one more column, in front of the keys.
@@ -101,8 +138,43 @@ fn quantized(
     let probs = probs
         .try_index((.., .., .., .., 1..=s))?
         .as_dtype(Dtype::Bfloat16)?;
-    let out = ops::quantized_matmul(&probs, &vp, &vs, Some(&vb), false, GROUP, bits)?;
+    let out = ops::quantized_matmul(&probs, &vp, &vs, Some(&vb), false, group, v_bits)?;
     Ok(ops::reshape(&out, &[1, HQ, len, D])?)
+}
+
+/// [`quantized`] over `chunk` rows of the queries at a time (all of them when `chunk` is 0 or at
+/// least the rows there are), the outputs joined along the rows.
+fn quantized_in_passes(
+    q: &Array,
+    bits: (i32, i32),
+    k: &Quantized,
+    v: &Quantized,
+    mask: &Array,
+    sink: &Array,
+    group: i32,
+    chunk: i32,
+) -> Result<Array> {
+    let len = q.shape()[2];
+    if chunk <= 0 || chunk >= len {
+        return quantized(q, bits, k, v, mask, sink, group);
+    }
+    let mut parts = Vec::new();
+    let mut at = 0;
+    while at < len {
+        let end = (at + chunk).min(len);
+        parts.push(quantized(
+            &q.try_index((.., .., at..end, ..))?,
+            bits,
+            k,
+            v,
+            &mask.try_index((.., .., .., at..end, ..))?,
+            &sink.try_index((.., .., .., at..end, ..))?,
+            group,
+        )?);
+        at = end;
+    }
+    let refs: Vec<&Array> = parts.iter().collect();
+    Ok(ops::concatenate_axis(&refs, 2)?)
 }
 
 fn cosine(a: &Array, b: &Array) -> Result<f64> {
@@ -116,26 +188,32 @@ fn cosine(a: &Array, b: &Array) -> Result<f64> {
     Ok(c.item::<f32>() as f64)
 }
 
-fn probe(keys: i32, steps: usize, len: i32) -> Result<()> {
-    // The caches: eight visits' keys and values, each in bf16 and quantized at 8 and 4 bits.
+fn probe(keys: i32, steps: usize, len: i32, group: i32, chunk: i32) -> Result<()> {
+    // The caches: eight visits' keys and values, each in bf16 and quantized at every width.
     let mut visits = Vec::new();
     for i in 0..VISITS {
         let k = bf16_normal(&[1, HKV, keys, D], 100 + i as u64)?;
         let v = bf16_normal(&[1, HKV, keys, D], 200 + i as u64)?;
-        let mut quant = Vec::new();
-        for bits in [8, 4] {
-            let kq = ops::quantize(&k, GROUP, bits)?;
-            let vq = ops::quantize(&v, GROUP, bits)?;
-            quant.push((bits, kq, vq));
-        }
-        visits.push(Visit { k, v, quant });
+        let quantize_at = |x: &Array| -> Result<Vec<(i32, Quantized)>> {
+            WIDTHS
+                .iter()
+                .map(|&bits| Ok((bits, ops::quantize(x, group, bits)?)))
+                .collect()
+        };
+        let (k_quant, v_quant) = (quantize_at(&k)?, quantize_at(&v)?);
+        visits.push(Visit {
+            k,
+            v,
+            k_quant,
+            v_quant,
+        });
     }
     let arrays: Vec<&Array> = visits
         .iter()
         .flat_map(|v| {
             let mut a = vec![&v.k, &v.v];
-            for (_, k, v) in &v.quant {
-                a.extend([&k.0, &k.1, &k.2, &v.0, &v.1, &v.2]);
+            for (_, q) in v.k_quant.iter().chain(&v.v_quant) {
+                a.extend([&q.0, &q.1, &q.2]);
             }
             a
         })
@@ -175,19 +253,27 @@ fn probe(keys: i32, steps: usize, len: i32) -> Result<()> {
         .iter()
         .map(|v| v.k.nbytes() + v.v.nbytes())
         .sum::<usize>();
-    println!("\nS = {keys} keys, {VISITS} visits, {len} query row(s)");
+    println!(
+        "\nS = {keys} keys, {VISITS} visits, {len} query row(s), group {group}, passes of {chunk} row(s) (0 = one)"
+    );
     println!("  bf16        cache {:6.2} GB", gb(dense_bytes));
 
-    let run = |label: &str, bits: Option<i32>| -> Result<(f64, Array)> {
+    let run = |label: &str, bits: Option<(i32, i32)>| -> Result<(f64, Array)> {
         let step = |visits: &[Visit]| -> Result<Vec<Array>> {
             visits
                 .iter()
                 .map(|v| match bits {
                     None => dense(&q, v, &mask, &sinks),
-                    Some(b) => {
-                        let (_, k, vv) = v.quant.iter().find(|(bb, _, _)| *bb == b).unwrap();
-                        quantized(&q_scaled, b, k, vv, &mask5, &sink5)
-                    }
+                    Some((kb, vb)) => quantized_in_passes(
+                        &q_scaled,
+                        (kb, vb),
+                        v.keys(kb),
+                        v.values(vb),
+                        &mask5,
+                        &sink5,
+                        group,
+                        chunk,
+                    ),
                 })
                 .collect()
         };
@@ -215,18 +301,9 @@ fn probe(keys: i32, steps: usize, len: i32) -> Result<()> {
     };
 
     let (t_dense, ref_out) = run("bf16", None)?;
-    for bits in [8, 4] {
-        let held: usize = visits
-            .iter()
-            .map(|v| {
-                let (_, k, vv) = v.quant.iter().find(|(b, _, _)| *b == bits).unwrap();
-                [&k.0, &k.1, &k.2, &vv.0, &vv.1, &vv.2]
-                    .iter()
-                    .map(|a| a.nbytes())
-                    .sum::<usize>()
-            })
-            .sum();
-        let (t, out) = run(&format!("{bits}-bit"), Some(bits))?;
+    for combo in COMBOS {
+        let held: usize = visits.iter().map(|v| v.held(combo)).sum();
+        let (t, out) = run(&format!("K{}/V{}", combo.0, combo.1), Some(combo))?;
         println!(
             "              cache {:6.2} GB (saves {:5.2} GB)   step {:+6.2} % vs bf16, {:+7.3} ms   cos {:.5}",
             gb(held),
@@ -254,8 +331,16 @@ fn main() -> Result<()> {
         .collect();
     let steps: usize = flag("--steps").and_then(|s| s.parse().ok()).unwrap_or(30);
     let len: i32 = flag("--len").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let group: i32 = flag("--group")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_GROUP);
+    anyhow::ensure!(
+        GROUPS.contains(&group),
+        "--group {group}: MLX quantizes in groups of {GROUPS:?}"
+    );
+    let chunk: i32 = flag("--chunk").and_then(|s| s.parse().ok()).unwrap_or(0);
     for k in keys {
-        probe(k, steps, len)?;
+        probe(k, steps, len, group, chunk)?;
     }
     Ok(())
 }
