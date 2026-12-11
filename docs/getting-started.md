@@ -224,6 +224,7 @@ curl -s localhost:41110/v1/chat/completions \
 |---|---|---|
 | `LUMEN_EMBEDDING_BATCH_ROWS=1` | 32 | Embed one sequence at a time |
 | `LUMEN_INKLING2_DRAFT=0` | on | Inkling 2 without its draft head |
+| `LUMEN_KV_QUANT_MODE=on` | off | Inkling 2 stores its global layers' KV in 4 bits (`LUMEN_KV_QUANT_BITS=8` for 8): about 1.2 GB less at a 64K-token prompt |
 | `LUMEN_QWEN35_MTP=0` | auto | Qwen without a checkpoint's MTP head |
 | `LUMEN_GEMMA4_CUSTOM_FLASH_ATTN=0` | on | Gemma 4 without the custom flash-attention kernel |
 

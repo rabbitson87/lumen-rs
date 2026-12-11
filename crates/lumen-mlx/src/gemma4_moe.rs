@@ -25,6 +25,7 @@ pub(crate) mod imp {
         ArrayRecord, LayerKindTag, LayerMeta, RecordArray, array_at, push_record,
         turboquant_from_meta, turboquant_meta,
     };
+    use crate::kv_quant::{self, KvFamily, KvQuantConfig, ProcessEnv};
     use crate::native_attention::{
         QuantizedTriple, SPARSE_DECODE_MIN_KEYS, build_causal_mask, build_causal_mask_abs,
         quantized_kv_attention, sdpa, sdpa_page_sparse, sdpa_with_mask, sparse_decode,
@@ -1466,13 +1467,8 @@ pub(crate) mod imp {
     }
 
     /// Off / on / auto, the shape of both KV-quantization switches
-    /// ([`Gemma4TqMode`] and [`Gemma4QuantKvMode`]).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Gemma4KvQuantMode {
-        Off,
-        On,
-        Auto,
-    }
+    /// ([`Gemma4TqMode`] and [`Gemma4QuantKvMode`]); the same type every model's switch uses.
+    pub use crate::kv_quant::KvQuantMode as Gemma4KvQuantMode;
 
     /// Parse a three-way KV-quantization mode from its env value `raw` (read
     /// as `var`). Unset falls back to the legacy boolean gate, read only then:
@@ -1483,15 +1479,13 @@ pub(crate) mod imp {
         legacy: impl FnOnce() -> Result<String, std::env::VarError>,
     ) -> Gemma4KvQuantMode {
         if let Ok(s) = raw {
-            return match s.trim().to_ascii_lowercase().as_str() {
-                "off" | "0" | "false" | "no" => Gemma4KvQuantMode::Off,
-                "on" | "1" | "true" | "yes" => Gemma4KvQuantMode::On,
-                "auto" => Gemma4KvQuantMode::Auto,
-                other => {
-                    eprintln!("[gemma4] WARN unknown {var}={other:?}, defaulting to off");
-                    Gemma4KvQuantMode::Off
-                }
-            };
+            return Gemma4KvQuantMode::from_spelling(&s).unwrap_or_else(|| {
+                eprintln!(
+                    "[gemma4] WARN unknown {var}={:?}, defaulting to off",
+                    s.trim().to_ascii_lowercase()
+                );
+                Gemma4KvQuantMode::Off
+            });
         }
         // Legacy env var fallback (kept for backward compat).
         if legacy().map(|v| v == "1").unwrap_or(false) {
@@ -1540,63 +1534,50 @@ pub(crate) mod imp {
     /// perceived speed for 4× KV memory headroom on long-context requests.
     pub type Gemma4QuantKvMode = Gemma4KvQuantMode;
 
-    pub fn gemma4_quant_kv_mode() -> Gemma4QuantKvMode {
-        kv_quant_mode(
-            "LUMEN_GEMMA4_QUANT_KV_MODE",
-            std::env::var("LUMEN_GEMMA4_QUANT_KV_MODE"),
-            || std::env::var("LUMEN_GEMMA4_QUANT_KV"),
-        )
-    }
-
-    /// Auto-mode prompt-length threshold (in tokens) at which Q4 kicks in.
-    /// `LUMEN_GEMMA4_QUANT_KV_AUTO_THRESHOLD_TOKENS`, default 16384 (16K).
+    /// The settings of the full-attention layers' quantized cache (mode, bits, group, auto
+    /// threshold): the shared resolver over the process environment, with Gemma's own variable
+    /// names and its old on/off gate (`LUMEN_GEMMA4_QUANT_KV=1`, read only when no mode is set).
+    /// Whatever the resolver has to say about the values is printed once.
     ///
-    /// Rationale (2026-05-26 3-way sweep on M3 Max): Q4 is ≈ neutral vs bf16
-    /// for decode at 8K-32K (within ±5%), so users only see memory benefit
-    /// without throughput cost. The default is the 24 GB Mac mini target —
-    /// 16K is where bf16 KV pressure starts to bind and quantized sliding-
-    /// window wins are verified. (A 128K default made Auto a near no-op.)
-    /// This fallback only applies for standalone runs; the desktop app emits
-    /// the env var from `kv_auto_threshold_tokens` (default 16384).
-    pub fn gemma4_quant_kv_auto_threshold() -> usize {
-        std::env::var("LUMEN_GEMMA4_QUANT_KV_AUTO_THRESHOLD_TOKENS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(16384usize)
-            .max(1)
-    }
-
-    /// Bit width for the simple Q4 cache (`NativeKvCacheQuantized`).
-    /// `LUMEN_GEMMA4_QUANT_KV_BITS`, accepts 3 / 4 / 6 / 8. Default 4.
-    /// Trade-off: more bits = less quant noise = closer to bf16 quality at
-    /// the cost of smaller memory savings. 4-bit gives 4× compression, 8-bit
-    /// gives 2×. Invalid values fall back to 4 with a warning.
-    pub fn gemma4_quant_kv_bits() -> u32 {
-        let raw = std::env::var("LUMEN_GEMMA4_QUANT_KV_BITS")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok());
-        match raw {
-            Some(b) if b == 3 || b == 4 || b == 6 || b == 8 => b,
-            Some(b) => {
-                eprintln!(
-                    "[gemma4] WARN LUMEN_GEMMA4_QUANT_KV_BITS={b} not in {{3,4,6,8}}, \
-                     defaulting to 4"
-                );
-                4
-            }
-            None => 4,
+    /// Defaults: 4 bits (3, 4, 6 or 8 are taken), group 64, `auto` from 16,384 tokens. The
+    /// threshold default is the 24 GB Mac mini target: 16K is where bf16 KV pressure starts to
+    /// bind (2026-05-26 sweep on M3 Max: quantized ≈ bf16 decode at 8K–32K within ±5%; a 128K
+    /// default made `auto` a near no-op). The desktop app emits the variable from
+    /// `kv_auto_threshold_tokens`; the default only applies to standalone runs.
+    pub fn gemma4_quant_kv_config() -> KvQuantConfig {
+        let (config, notes) = KvQuantConfig::resolve(KvFamily::Gemma4, &ProcessEnv, || {
+            kv_quant::gate_is_one(&ProcessEnv, "LUMEN_GEMMA4_QUANT_KV")
+        });
+        for note in notes {
+            kv_quant::warn_once(&format!("[gemma4] WARN {note}"));
         }
+        config
     }
 
-    /// Per-request resolution of simple Q4 on/off based on mode + prompt length.
+    pub fn gemma4_quant_kv_mode() -> Gemma4QuantKvMode {
+        gemma4_quant_kv_config().mode
+    }
+
+    /// Auto-mode prompt-length threshold (in tokens) at which the quantized cache kicks in.
+    pub fn gemma4_quant_kv_auto_threshold() -> usize {
+        gemma4_quant_kv_config().auto_threshold_tokens
+    }
+
+    /// Per-request resolution of the quantized cache on/off based on mode + prompt length.
     /// Returns `true` iff this request should build a `NativeKvCacheQuantized`
     /// cache for its full-attention layers.
     pub fn resolve_quant_kv_for_request(prompt_tokens: usize) -> bool {
-        match gemma4_quant_kv_mode() {
-            Gemma4QuantKvMode::Off => false,
-            Gemma4QuantKvMode::On => true,
-            Gemma4QuantKvMode::Auto => prompt_tokens >= gemma4_quant_kv_auto_threshold(),
-        }
+        gemma4_quant_kv_config().quantize_for(prompt_tokens)
+    }
+
+    /// `(bits, group_size)` of the sliding-window layers' quantized cache from the env values of
+    /// `LUMEN_GEMMA4_QUANT_KV_SLIDING_BITS` and `..._GROUP_SIZE`: 4 and 32 unless a number is
+    /// given. A number is not checked here; MLX refuses the ones it cannot quantize with.
+    fn sliding_quant_params_from(bits: Option<&str>, group_size: Option<&str>) -> (i32, i32) {
+        (
+            bits.and_then(|s| s.parse().ok()).unwrap_or(4),
+            group_size.and_then(|s| s.parse().ok()).unwrap_or(32),
+        )
     }
 
     /// Apply TurboQuant Stage-1 quantization to the **full-attention** layers
@@ -1965,12 +1946,13 @@ pub(crate) mod imp {
                             };
                             NativeGemma4LayerCache::FullTurboquant(cache)
                         } else if quant_kv {
-                            // Bits driven by LUMEN_GEMMA4_QUANT_KV_BITS env
-                            // (3 / 4 / 6 / 8, default 4). group_size=64
-                            // matches the original FullQuantized layout.
-                            let bits = gemma4_quant_kv_bits() as i32;
+                            // Bits and group from the shared KV-quant settings
+                            // (3 / 4 / 6 / 8, default 4; group 64, which matches the
+                            // original FullQuantized layout).
+                            let quant = gemma4_quant_kv_config();
                             NativeGemma4LayerCache::FullQuantized(NativeKvCacheQuantized::new(
-                                64, bits,
+                                quant.group_size,
+                                quant.bits as i32,
                             ))
                         } else {
                             NativeGemma4LayerCache::Full(NativeKvCache::new())
@@ -2007,15 +1989,14 @@ pub(crate) mod imp {
                             // step ~7). Halving group_size halves the per-row
                             // dequant noise floor, preserving 4-bit's memory
                             // win while restoring quality.
-                            let bits: i32 = std::env::var("LUMEN_GEMMA4_QUANT_KV_SLIDING_BITS")
-                                .ok()
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(4);
-                            let group_size: i32 =
+                            let (bits, group_size) = sliding_quant_params_from(
+                                std::env::var("LUMEN_GEMMA4_QUANT_KV_SLIDING_BITS")
+                                    .ok()
+                                    .as_deref(),
                                 std::env::var("LUMEN_GEMMA4_QUANT_KV_SLIDING_GROUP_SIZE")
                                     .ok()
-                                    .and_then(|s| s.parse().ok())
-                                    .unwrap_or(32);
+                                    .as_deref(),
+                            );
                             NativeGemma4LayerCache::SlidingQuantized(
                                 NativeRotatingKvCacheQuantized::new(
                                     cfg.sliding_window,
@@ -7853,6 +7834,61 @@ pub(crate) mod imp {
         use super::*;
 
         const LMSTUDIO_CONFIG_PATH: &str = "/path/to/models/gemma-4-26b-a4b-mlx-4bit/config.json";
+
+        // ---- the KV-quantization switches, from the env values they are read from ----
+
+        fn not_set() -> Result<String, std::env::VarError> {
+            Err(std::env::VarError::NotPresent)
+        }
+
+        #[test]
+        fn a_kv_quant_mode_value_is_read_and_the_legacy_gate_is_asked_only_when_it_is_unset() {
+            use Gemma4KvQuantMode::{Auto, Off, On};
+            let never = || -> Result<String, std::env::VarError> {
+                panic!("the legacy gate was asked although the mode is set")
+            };
+            for (raw, want) in [
+                ("off", Off),
+                ("0", Off),
+                ("false", Off),
+                ("no", Off),
+                ("on", On),
+                ("1", On),
+                ("true", On),
+                ("yes", On),
+                ("On", On),
+                ("auto", Auto),
+                ("  AUTO ", Auto),
+                // Unknown, or empty, is off — and does not fall back to the legacy gate.
+                ("maybe", Off),
+                ("", Off),
+            ] {
+                assert_eq!(
+                    kv_quant_mode("X", Ok(raw.to_string()), never),
+                    want,
+                    "{raw:?}"
+                );
+            }
+            // Unset: only the legacy gate's exact `1` turns it on.
+            assert_eq!(kv_quant_mode("X", not_set(), || Ok("1".into())), On);
+            for legacy in ["0", "true", "on", ""] {
+                assert_eq!(
+                    kv_quant_mode("X", not_set(), || Ok(legacy.into())),
+                    Off,
+                    "{legacy:?}"
+                );
+            }
+            assert_eq!(kv_quant_mode("X", not_set(), not_set), Off);
+        }
+
+        #[test]
+        fn the_sliding_cache_is_4_bit_group_32_and_takes_any_number_it_is_given() {
+            assert_eq!(sliding_quant_params_from(None, None), (4, 32));
+            assert_eq!(sliding_quant_params_from(Some("8"), Some("64")), (8, 64));
+            assert_eq!(sliding_quant_params_from(Some("x"), Some("")), (4, 32));
+            // Not checked here: MLX is what refuses a width it cannot quantize with.
+            assert_eq!(sliding_quant_params_from(Some("5"), Some("7")), (5, 7));
+        }
 
         fn minimal_config_json(layer_types: &str, with_quant: bool) -> String {
             let quant_block = if with_quant {

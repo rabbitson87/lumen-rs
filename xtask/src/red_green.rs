@@ -122,6 +122,12 @@ const fn srv(filter: &'static str) -> Guard {
     guard("lumen-server", "mlx-native", true, "", filter)
 }
 
+/// `lumen-app` lib guard: the desktop app's settings and the environment it launches the server
+/// with. No feature and no GPU, so it builds in seconds once the app's dependencies are built.
+const fn app(filter: &'static str) -> Guard {
+    guard("lumen-app", "", true, "", filter)
+}
+
 /// `lumen-server` lib guard that loads a real checkpoint. Release, because
 /// loading ~16 GB of weights in a debug build spends minutes before the test
 /// starts; pair it with `needs_checkpoint` so the run skips without one.
@@ -5408,9 +5414,9 @@ static DEFECTS: &[Defect] = &[
         name: "inkling2-window-kv-keeps-a-row-too-few",
         symptom: "a sliding-window visit kept the window less two rows, not less one, so the first query after a trim lost the oldest key it can still read and the logits moved",
         revert: &[Mutation {
-            path: "crates/lumen-mlx/src/inkling2/model.rs",
-            find: "NativeKvCache::windowed(window - 1)",
-            replace: "NativeKvCache::windowed(window - 2) // defect: one row too few",
+            path: "crates/lumen-mlx/src/inkling2/visit_kv.rs",
+            find: "NativeKvCache::windowed(window - 1)),\n",
+            replace: "NativeKvCache::windowed(window - 2)), // defect: one row too few\n",
         }],
         guards: &[
             mlx(
@@ -5480,9 +5486,9 @@ static DEFECTS: &[Defect] = &[
         name: "inkling2-rewind-does-not-restore-the-window",
         symptom: "a rewind cut a sliding-window visit's cache back to the point's length instead of putting the point's window rows back, so a reply that outran the window left it without the rows the point needs",
         revert: &[Mutation {
-            path: "crates/lumen-mlx/src/inkling2/model.rs",
-            find: "visit.kv.restore_window(window.as_ref());",
-            replace: "visit.kv.truncate_abs(len)?; // defect: cuts back what is no longer there",
+            path: "crates/lumen-mlx/src/inkling2/visit_kv.rs",
+            find: "                kv.restore_window(window);\n",
+            replace: "                kv.truncate_abs(len)?; // defect: cuts back what is no longer there\n",
         }],
         guards: &[mlx(
             "inkling2::tests::a_rewind_point_brings_back_the_window_a_long_reply_trimmed",
@@ -5515,6 +5521,436 @@ static DEFECTS: &[Defect] = &[
         }],
         guards: &[mlx(
             "inkling2::tests::a_rewind_point_is_taken_back_to_its_own_length_and_no_further",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-threshold-default-moves",
+        symptom: "the Gemma auto threshold for quantizing the KV moved from 16,384 tokens, so requests between the old and new value changed cache kind with no setting changed",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "const DEFAULT_AUTO_THRESHOLD_TOKENS: usize = 16384;",
+            replace: "const DEFAULT_AUTO_THRESHOLD_TOKENS: usize = 8192; // defect: moved default",
+        }],
+        guards: &[mlx(
+            "kv_quant::config::tests::the_auto_threshold_is_16384_unless_a_number_is_given_and_never_below_one",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-bits-accept-5",
+        symptom: "a Gemma KV bit width the quantized cache is not validated for (5) was taken as given instead of falling back to 4",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "bits: &[4, 3, 6, 8],",
+            replace: "bits: &[4, 3, 5, 6, 8], // defect: 5 accepted",
+        }],
+        guards: &[mlx(
+            "kv_quant::config::tests::gemma_bits_are_3_4_6_or_8_and_anything_else_is_4",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-legacy-gate-reads-zero-as-on",
+        symptom: "the legacy KV-quantization gate (LUMEN_GEMMA4_QUANT_KV) turned the cache on for `0`, so a deployment that switched it off got it on",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "if legacy().map(|v| v == \"1\").unwrap_or(false) {",
+            replace: "if legacy().map(|v| v == \"0\").unwrap_or(false) { // defect: 0 is on",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::a_kv_quant_mode_value_is_read_and_the_legacy_gate_is_asked_only_when_it_is_unset",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-auto-starts-one-token-late",
+        symptom: "auto mode quantized a request only above the threshold, not at it, so a prompt of exactly the threshold stayed bf16",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "KvQuantMode::Auto => prompt_tokens >= self.auto_threshold_tokens,",
+            replace: "KvQuantMode::Auto => prompt_tokens > self.auto_threshold_tokens, // defect: starts one token late",
+        }],
+        guards: &[mlx(
+            "kv_quant::config::tests::a_request_is_quantized_by_the_mode_and_auto_starts_at_the_threshold_itself",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-sliding-group-default-moves",
+        symptom: "the Gemma sliding cache's default group size moved from 32 to 64, the setting whose 4-bit noise made 25 layers degenerate",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "group_size.and_then(|s| s.parse().ok()).unwrap_or(32),",
+            replace: "group_size.and_then(|s| s.parse().ok()).unwrap_or(64), // defect: group 64",
+        }],
+        guards: &[mlx(
+            "gemma4_moe::imp::tests::the_sliding_cache_is_4_bit_group_32_and_takes_any_number_it_is_given",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen-kv-turboquant-drops-a-spelling",
+        symptom: "Qwen's TurboQuant switch stopped taking `yes`, so a deployment that spelled it so served bf16 KV with no message",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen3_5_moe.rs",
+            find: "matches!(v, \"1\" | \"true\" | \"on\" | \"yes\")",
+            replace: "matches!(v, \"1\" | \"true\" | \"on\" /* defect: yes dropped */)",
+        }],
+        guards: &[mlx(
+            "qwen3_5_moe::imp::kv_plan_tests::turboquant_takes_four_spellings_and_wins_over_the_affine_cache",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen-kv-turboquant-bits-take-one",
+        symptom: "Qwen's TurboQuant accepted 1 bit, which degenerates, instead of falling back to 8",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen3_5_moe.rs",
+            find: ".filter(|&b| (2..=8).contains(&b))",
+            replace: ".filter(|&b| (1..=8).contains(&b)) // defect: 1 bit",
+        }],
+        guards: &[mlx(
+            "qwen3_5_moe::imp::kv_plan_tests::the_turboquant_bits_are_two_to_eight_and_eight_when_missing_or_outside",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-identity-forgets-the-gemma-quant-kv-switches",
+        symptom: "a snapshot saved with Gemma's KV quantized was served to a run with it off, because the quant-KV env names were not part of the identity",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_disk.rs",
+            find: "    \"LUMEN_GEMMA4_QUANT_KV_\",\n",
+            replace: "    \"LUMEN_GEMMA4_QUANT_KV_UNUSED\", // defect: prefix not covered\n",
+        }],
+        guards: &[mlx(
+            "kv_disk::tests::the_identity_covers_the_switches_of_the_quantized_kv_caches",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-identity-hash-layout-changes",
+        symptom: "the snapshot identity's hashed fields changed, so every saved state of every user became a miss at once",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_disk.rs",
+            find: "field(\"model_id\", model_id.as_bytes());",
+            replace: "field(\"model-id\", model_id.as_bytes()); // defect: field renamed",
+        }],
+        guards: &[mlx(
+            "kv_disk::tests::the_identity_of_a_fixed_model_and_settings_is_pinned",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-gate-reads-zero-as-on",
+        symptom: "the shared old on/off KV gate (LUMEN_GEMMA4_QUANT_KV) turned the cache on for `0`, so a deployment that switched it off got it on",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "env.get(name).is_some_and(|v| v == \"1\")",
+            replace: "env.get(name).is_some_and(|v| v == \"0\") // defect: 0 is on",
+        }],
+        guards: &[mlx("kv_quant::config::tests::a_gate_is_on_for_exactly_one")],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-old-bits-name-beats-the-neutral-one",
+        symptom: "LUMEN_GEMMA4_QUANT_KV_BITS won over LUMEN_KV_QUANT_BITS, so the setting every model reads was silently ignored where the old name was also set",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "    let bits = if neutral.is_some() {\n        neutral_bits\n    } else {\n        own_bits\n    };\n",
+            replace: "    let bits = if own.is_some() { own_bits } else { neutral_bits }; // defect: old name wins\n",
+        }],
+        guards: &[mlx(
+            "kv_quant::config::tests::the_neutral_bits_win_and_qwen_takes_eight_only",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-qwen-gets-auto",
+        symptom: "Qwen was handed `auto` for its KV quantization although its cache is built before the prompt is known, so `auto` quantized nothing and said nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "                bits: &[8],\n                group_size: DEFAULT_GROUP_SIZE,\n                auto: false,\n",
+            replace: "                bits: &[8],\n                group_size: DEFAULT_GROUP_SIZE,\n                auto: true, // defect: Qwen takes auto\n",
+        }],
+        guards: &[mlx(
+            "kv_quant::config::tests::qwen_is_on_by_its_flag_and_has_no_auto",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-qwen-takes-four-bits",
+        symptom: "Qwen's KV was quantized at four bits when asked for, where its attention output drifts to cos 0.991 against bf16 instead of 0.99994 at eight",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "bits: &[8],",
+            replace: "bits: &[8, 4], // defect: 4 accepted",
+        }],
+        guards: &[mlx(
+            "kv_quant::config::tests::the_neutral_bits_win_and_qwen_takes_eight_only",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-kv-card-sends-inkling-the-gemma-names",
+        symptom: "the app's KV card did nothing for Inkling 2: it was launched with `LUMEN_GEMMA4_QUANT_KV_*`, which only Gemma 4 reads, so a card set to on left the cache in bf16 with no word about it",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/config.rs",
+            find: "        if INKLING2_ID_MARKERS.iter().any(|m| lower.contains(m)) {\n            Self::Neutral\n",
+            replace: "        if INKLING2_ID_MARKERS.iter().any(|m| lower.contains(m)) {\n            Self::Gemma4 // defect: Inkling gets Gemma's names\n",
+        }],
+        guards: &[
+            app(
+                "server::launch_env_tests::inkling_gets_the_card_under_the_neutral_names_only_when_it_asks",
+            ),
+            app("config::tests::every_recommended_model_gets_the_names_of_its_family"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-kv-card-sends-qwen-the-gemma-names",
+        symptom: "Qwen and Flash-Next were launched with `LUMEN_GEMMA4_QUANT_KV_*`, which they ignore but which sit in the key of their saved caches: every change of the KV card (made for another model) made those caches unfindable",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/config.rs",
+            find: "        } else if lower.contains(\"qwen\") {\n            Self::Unread\n",
+            replace: "        } else if lower.contains(\"qwen\") {\n            Self::Gemma4 // defect: Qwen gets Gemma's names\n",
+        }],
+        guards: &[
+            app("server::launch_env_tests::qwen_and_flash_next_are_sent_no_kv_quant_name"),
+            app("config::tests::every_recommended_model_gets_the_names_of_its_family"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-kv-card-drops-an-unplaced-gemma",
+        symptom: "a Gemma 4 fine-tune loaded from a folder with any other name was sent nothing: the card the user had set silently stopped working for it. An id the app cannot place keeps Gemma 4's names, as every launch used to send",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/config.rs",
+            find: "        } else {\n            Self::Gemma4\n        }\n",
+            replace: "        } else {\n            Self::Unread // defect: an unplaced id loses the card\n        }\n",
+        }],
+        guards: &[
+            app("server::launch_env_tests::an_id_the_app_cannot_place_keeps_gemmas_names"),
+            app("config::tests::the_names_are_found_from_a_folder_name_too"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-kv-card-off-switches-inkling-off-explicitly",
+        symptom: "the card at off sent `LUMEN_KV_QUANT_MODE=off` to Inkling 2, whose own default is already off: a mode exported before the app was opened was overridden by a card that had never been touched, and the saved caches of every default launch changed key",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/config.rs",
+            find: "            KvQuantNames::Neutral if self.kv_mode == QuantKvMode::Off => return Vec::new(),\n",
+            replace: "            KvQuantNames::Neutral if false => return Vec::new(), // defect: off is sent\n",
+        }],
+        guards: &[app(
+            "server::launch_env_tests::inkling_gets_the_card_under_the_neutral_names_only_when_it_asks",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-kv-card-sends-a-bit-width-it-was-not-given",
+        symptom: "the bit width the card showed was not the one the server got: the width was replaced by a constant, so an 8-bit card quantized at 4",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/config.rs",
+            find: "            (bits_key, self.bits.to_string()),\n",
+            replace: "            (bits_key, \"4\".to_string()), // defect: a constant width\n",
+        }],
+        guards: &[
+            app("server::launch_env_tests::gemma_gets_the_card_under_its_own_names"),
+            app(
+                "server::launch_env_tests::inkling_gets_the_card_under_the_neutral_names_only_when_it_asks",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-kv-card-auto-threshold-not-a-typed-key",
+        symptom: "the auto threshold the card sends was not declared as a typed key, so an Env Overrides entry of the same name replaced it with no shadowing warning, while the card kept showing the value the user chose",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/server.rs",
+            find: "    \"LUMEN_GEMMA4_QUANT_KV_AUTO_THRESHOLD_TOKENS\",\n    // The same card",
+            replace: "    // The same card",
+        }],
+        guards: &[app(
+            "server::launch_env_tests::every_kv_quant_name_a_launch_sends_is_declared",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-inkling-spelling-drifts-from-the-server",
+        symptom: "the app told an Inkling 2 id from another by a spelling the server's catalog does not use, so a copy the server serves as Inkling 2 was sent the names of Gemma 4",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/config.rs",
+            find: "[\"inkling-2\", \"inkling2\", \"inkling_2\"]",
+            replace: "[\"inkling-2\", \"inkling2\", \"inkling.2\"]",
+        }],
+        guards: &[app("config::tests::the_inkling_spellings_are_the_servers")],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-identity-forgets-the-generic-kv-quant-switches",
+        symptom: "a snapshot saved with LUMEN_KV_QUANT_MODE=on was served to a run with it off, because the generic KV-quant env names were not part of the identity",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_disk.rs",
+            find: "    \"LUMEN_KV_QUANT_\",\n",
+            replace: "    \"LUMEN_KV_QUANT_UNUSED\", // defect: prefix not covered\n",
+        }],
+        guards: &[mlx(
+            "kv_disk::tests::the_identity_covers_the_switches_of_the_quantized_kv_caches",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-estimate-forgets-the-scales",
+        symptom: "the KV byte estimate counted a quantized row as its packed values alone, leaving out the scales and biases, so a memory guard on a quantized cache read low",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/estimate.rs",
+            find: "groups.saturating_mul(2 * 2)",
+            replace: "groups.saturating_mul(0) /* defect: scales and biases forgotten */",
+        }],
+        guards: &[mlx(
+            "kv_quant::estimate::tests::an_affine_row_is_its_packed_values_and_the_scales_and_biases_of_its_groups",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-quant-inkling-group-of-64",
+        symptom: "Inkling 2's quantized global KV took groups of 64 unless told otherwise, where only the groups of 32 measured clear of the speed and quality bars (4-bit groups of 64 cost +1.3% perplexity pooled, +3.8% on Korean-heavy text)",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/config.rs",
+            find: "                group_size: 32,\n                auto: false,\n",
+            replace: "                group_size: 64, // defect: groups of 64\n                auto: false,\n",
+        }],
+        guards: &[mlx(
+            "kv_quant::config::tests::inkling_is_off_by_default_and_takes_4_bits_in_groups_of_32",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-quantizes-a-sliding-window-visit",
+        symptom: "a sliding-window visit was handed the quantized cache, which has no window to cut or restore, so its rows grew with the sequence and a rewind could not give back the window",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/visit_kv.rs",
+            find: "Some(spec) if window == 0 => {",
+            replace: "Some(spec) => { // defect: every visit quantized",
+        }],
+        guards: &[mlx(
+            "inkling2::visit_kv::tests::a_global_visit_is_quantized_and_a_sliding_one_never_is",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-quantized-attention-scale-too-large",
+        symptom: "the softmax scale of the explicit-scores attention over a quantized global cache was 1.3 times too large, so every decode step and verify block read sharper attention than the dense path",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/quant_attention.rs",
+            find: "scalar(scale).as_dtype(q.dtype())?",
+            replace: "scalar(scale * 1.3).as_dtype(q.dtype())? /* defect: scale too large */",
+        }],
+        guards: &[
+            mlx(
+                "inkling2::quant_attention::tests::the_explicit_scores_match_the_dense_attention_over_the_same_rows",
+            ),
+            mlx(
+                "inkling2::tests::a_quantized_global_cache_moves_the_stream_after_its_first_layer_by_no_more_than_its_width",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-quantized-attention-loses-the-sink-logit",
+        symptom: "the sink column of the explicit-scores attention was a zero logit instead of the layer's own, so the sink took the wrong share of every softmax over a quantized global cache",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/quant_attention.rs",
+            find: "concatenate_axis(&[sink_logit, &scores], -1)?;",
+            replace: "concatenate_axis(&[&mlx_rs::ops::zeros_like(sink_logit)?, &scores], -1)?; // defect: sink logit lost",
+        }],
+        guards: &[mlx(
+            "inkling2::quant_attention::tests::the_sink_takes_its_share_of_the_softmax",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-quantized-attention-pass-reuses-the-first-rows-mask",
+        symptom: "a verify block longer than one pass of the explicit-scores attention gave every later pass the mask of the block's first rows, so its rows saw keys they come before (or missed ones they follow) and the speculative step's logits moved",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/quant_attention.rs",
+            find: "            &rows(&key_mask)?,\n",
+            replace: "            &key_mask.try_index((.., .., .., ..(i1 - i0), ..))?, // defect: first rows' mask\n",
+        }],
+        guards: &[
+            mlx(
+                "inkling2::quant_attention::tests::in_float32_the_explicit_scores_are_the_dense_attention_to_rounding",
+            ),
+            mlx(
+                "inkling2::quant_attention::tests::the_explicit_scores_match_the_dense_attention_over_the_same_rows",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-rewind-leaves-quantized-rows",
+        symptom: "a rewind to a recorded point left the rows past it in the quantized global caches, so the next pass attended to tokens the conversation had gone back over",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/visit_kv.rs",
+            find: "            Self::Dense(kv) => kv.truncate_abs(len),\n            Self::Quant(kv) => kv.truncate_to(len),\n        }\n    }\n\n    /// Drops everything past",
+            replace: "            Self::Dense(kv) => kv.truncate_abs(len),\n            Self::Quant(_) => Ok(()), // defect: rows left behind\n        }\n    }\n\n    /// Drops everything past",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_rewound_quantized_cache_gives_the_logits_of_one_that_never_went_past",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-rollback-leaves-quantized-rows",
+        symptom: "a rejected draft block rolled back left its rows in the quantized global caches, so the next token attended to tokens that were never accepted",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/visit_kv.rs",
+            find: "            Self::Dense(kv) => kv.truncate_abs(len),\n            Self::Quant(kv) => kv.truncate_to(len),\n        }\n    }\n\n    /// The arrays holding",
+            replace: "            Self::Dense(kv) => kv.truncate_abs(len),\n            Self::Quant(_) => Ok(()), // defect: rows left behind\n        }\n    }\n\n    /// The arrays holding",
+        }],
+        guards: &[mlx(
+            "inkling2::tests::a_rolled_back_verify_pass_leaves_a_quantized_cache_where_a_shorter_prefill_does",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-peak-forgets-the-dequantized-rows",
+        symptom: "the prefill memory guard counted a quantized global cache's packed rows but not the bfloat16 copy a chunk's attention builds of one visit's keys and values, so the guard read about 0.27 GB low at 64K tokens",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/peak.rs",
+            find: "            + self.dequantized_per_token.saturating_mul(n)\n",
+            replace: "            + 0 // defect: the dequantized rows are forgotten\n",
+        }],
+        guards: &[mlx(
+            "inkling2::peak::tests::at_64k_tokens_the_quantized_peak_is_a_gigabyte_under_the_dense_one",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "kv-fused-fit-takes-four-bit-at-128",
+        symptom: "the fused quantized decode kernel was offered a 128-wide head at 4 bits, where its packed words do not fill and it reads the wrong lanes",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/kv_quant/estimate.rs",
+            find: "&& (per_lane * bits) % 32 == 0",
+            replace: "&& (per_lane * bits) % 16 == 0 // defect: 4-bit at 128 accepted",
+        }],
+        guards: &[mlx(
+            "kv_quant::estimate::tests::the_fused_kernel_takes_the_shapes_it_was_written_for",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling-peak-counts-a-kv-element-at-four-bytes",
+        symptom: "the Inkling prefill peak model counted a cached K or V element at four bytes instead of two, doubling the KV term and refusing prompts the machine could hold",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/peak.rs",
+            find: "const KV_REPR: KvRepr = KvRepr::Dense { elem_bytes: 2 };",
+            replace: "const KV_REPR: KvRepr = KvRepr::Dense { elem_bytes: 4 }; // defect: four bytes",
+        }],
+        guards: &[mlx(
+            "inkling2::peak::tests::the_model_follows_the_dimensions_of_the_replica_config",
         )],
         ..PLAIN
     },

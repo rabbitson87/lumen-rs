@@ -1345,13 +1345,13 @@ pub(crate) mod imp {
             // to reason about it. Q4 simple quantization is the supported
             // memory-saving lever and is exposed below.
             let cfg = &self.model.config().text_config;
-            let q4_mode = match crate::gemma4_moe::imp::gemma4_quant_kv_mode() {
+            let q4 = crate::gemma4_moe::imp::gemma4_quant_kv_config();
+            let q4_mode = match q4.mode {
                 crate::gemma4_moe::imp::Gemma4QuantKvMode::Off => "off",
                 crate::gemma4_moe::imp::Gemma4QuantKvMode::On => "on",
                 crate::gemma4_moe::imp::Gemma4QuantKvMode::Auto => "auto",
             };
-            let q4_threshold = crate::gemma4_moe::imp::gemma4_quant_kv_auto_threshold();
-            let q4_bits = crate::gemma4_moe::imp::gemma4_quant_kv_bits();
+            let (q4_threshold, q4_bits) = (q4.auto_threshold_tokens, q4.bits);
             format!(
                 "max_ctx={} sliding_window={} top_k_experts={}/{} layers={} vocab={} mtp={} \
                  quant_kv={q4_mode} quant_kv_threshold={q4_threshold} quant_kv_bits={q4_bits}",

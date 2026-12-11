@@ -8,15 +8,21 @@
 //! one block of a global layer's queries, `[heads, rows, keys + 1]` in the query's dtype. The
 //! rest is constant: one chunk's activations and the sliding-window caches' buffers.
 //!
+//! With the global layers' KV quantized (`visit_kv`) the first term shrinks to the packed rows,
+//! and a chunk's attention dequantizes one visit's keys and values to bfloat16 for as long as it
+//! runs, which is a term of its own that grows with the prompt too.
+//!
 //! The constant is the prefill's peak over the weights at a short prompt, less what the terms
 //! above account for there; `examples/inkling2_window_probe.rs` measures it (and the totals
 //! this model is checked against) with MLX's own high-water mark.
 
 use super::backend::PREFILL_CHUNK;
 use super::text_config::TextArgs;
+use super::visit_kv::QuantSpec;
+use crate::kv_quant::{KvRepr, row_bytes};
 
-/// Bytes per stored K or V element: the cache keeps bfloat16.
-const KV_ELEM_BYTES: u64 = 2;
+/// How a dense cache stores a K or V element: bfloat16.
+const KV_REPR: KvRepr = KvRepr::Dense { elem_bytes: 2 };
 
 /// Bytes per mask element: the mask is in the query's dtype, bfloat16 in serving.
 const MASK_ELEM_BYTES: u64 = 2;
@@ -36,6 +42,9 @@ const CHUNK_ACTIVATION_BYTES: u64 = 1_350_000_000;
 pub(super) struct PrefillPeakModel {
     /// What a token adds to the global layers' caches, over all their visits.
     global_kv_per_token: u64,
+    /// What a token adds while one global visit's chunk attention runs on a quantized cache: its
+    /// keys and values dequantized to bfloat16. Zero when the cache is bfloat16 already.
+    dequantized_per_token: u64,
     /// Query heads of a global layer: its mask has a row of keys for each.
     global_heads: u64,
     /// The sliding-window visits' buffers at their largest: the window, a chunk and a growth
@@ -44,21 +53,33 @@ pub(super) struct PrefillPeakModel {
 }
 
 impl PrefillPeakModel {
-    pub(super) fn new(args: &TextArgs) -> Self {
+    /// `quant` is how the global layers' caches are quantized, if they are.
+    pub(super) fn new(args: &TextArgs, quant: Option<QuantSpec>) -> Self {
         let schedule = args.layer_schedule().unwrap_or_default();
-        let (mut global_kv_per_token, mut window_buffers) = (0, 0);
+        let (mut global_kv_per_token, mut dequantized_per_token, mut window_buffers) = (0, 0, 0);
         for &(layer, _) in &schedule {
             let dims = args.dims(args.is_sliding(layer));
-            let per_row = 2 * (dims.kv_heads * dims.head_dim) as u64 * KV_ELEM_BYTES;
+            let elems = (dims.kv_heads * dims.head_dim) as u64;
             if dims.window == 0 {
-                global_kv_per_token += per_row;
+                // Keys and values of every KV head of one position, as the cache stores them.
+                let repr = quant.map_or(KV_REPR, |q| KvRepr::Affine {
+                    bits: q.bits as u32,
+                    group_size: q.group_size as u32,
+                });
+                global_kv_per_token += 2 * row_bytes(repr, elems);
+                if quant.is_some() {
+                    // One visit at a time: the most of them.
+                    dequantized_per_token =
+                        dequantized_per_token.max(2 * row_bytes(KV_REPR, elems));
+                }
             } else {
                 let rows = dims.window + PREFILL_CHUNK + crate::native_cache::KV_CACHE_STEP;
-                window_buffers += 2 * rows as u64 * per_row;
+                window_buffers += 2 * rows as u64 * 2 * row_bytes(KV_REPR, elems);
             }
         }
         Self {
             global_kv_per_token,
+            dequantized_per_token,
             global_heads: args.dims(false).heads as u64,
             window_buffers,
         }
@@ -78,6 +99,7 @@ impl PrefillPeakModel {
         CHUNK_ACTIVATION_BYTES
             + self.window_buffers
             + self.global_kv_per_token.saturating_mul(n)
+            + self.dequantized_per_token.saturating_mul(n)
             + self.mask_bytes(n)
     }
 }
@@ -92,6 +114,7 @@ mod tests {
     fn mini() -> PrefillPeakModel {
         PrefillPeakModel {
             global_kv_per_token: 8 * 4096,
+            dequantized_per_token: 0,
             global_heads: 24,
             window_buffers: 40 * 2 * (1024 + 512 + 256) * 4096,
         }
@@ -100,11 +123,12 @@ mod tests {
     #[test]
     fn the_model_follows_the_dimensions_of_the_replica_config() {
         let args = TextArgs::load(&super::super::tests::fixture_dir()).unwrap();
-        let model = PrefillPeakModel::new(&args);
+        let model = PrefillPeakModel::new(&args, None);
         // Eight global visits (layers 5 and 23 once; 11 and 17 three times each) of 2 KV heads of
         // 32 dims in bfloat16, keys and values.
         assert_eq!(model.global_kv_per_token, 8 * 2 * (2 * 32) * 2);
         assert_eq!(model.global_heads, 4);
+        assert_eq!(model.dequantized_per_token, 0);
         // Forty sliding-window visits, each with a window of 16, a chunk and a growth step.
         let rows = (16 + PREFILL_CHUNK + crate::native_cache::KV_CACHE_STEP) as u64;
         assert_eq!(model.window_buffers, 40 * 2 * rows * (2 * (2 * 32) * 2));
@@ -168,5 +192,48 @@ mod tests {
         // alone.
         let bytes = mini().transient_bytes(65_536);
         assert!(bytes > 5_000_000_000 && bytes < 5_400_000_000, "{bytes}");
+    }
+
+    /// 4-bit keys and values in groups of 32 take 640 of the 2,048 bytes a bf16 visit's row takes
+    /// (64 packed bytes and four scales and biases of 4 bytes, for each of 1,024 elements' worth
+    /// of K and V), and one visit's dequantized rows come back as a transient.
+    #[test]
+    fn a_quantized_cache_is_a_third_of_the_bytes_and_adds_one_visits_dequantized_rows() {
+        let args = TextArgs::load(&super::super::tests::fixture_dir()).unwrap();
+        let spec = QuantSpec {
+            bits: 4,
+            group_size: 32,
+        };
+        let (dense, quant) = (
+            PrefillPeakModel::new(&args, None),
+            PrefillPeakModel::new(&args, Some(spec)),
+        );
+        // The replica's heads are 32 wide: a row of 64 elements is 32 packed bytes and two
+        // groups of a 2-byte scale and bias, for keys and for values, over eight global visits.
+        assert_eq!(quant.global_kv_per_token, 8 * 2 * (32 + 2 * 4));
+        assert_eq!(quant.dequantized_per_token, 2 * (2 * 32) * 2);
+        assert!(quant.global_kv_per_token < dense.global_kv_per_token / 2);
+        // The sliding-window buffers and the mask do not depend on how the global layers store.
+        assert_eq!(quant.window_buffers, dense.window_buffers);
+        assert_eq!(quant.mask_bytes(5_000), dense.mask_bytes(5_000));
+    }
+
+    /// At 64K tokens the quantized cache's peak is what `inkling2_kv_quant_prefill_probe`
+    /// measured over the same chunks (2.85 GB against 4.06 GB for the cache and what the
+    /// attention builds around it), to its rounding, and under the bfloat16 peak by about a
+    /// gigabyte.
+    #[test]
+    fn at_64k_tokens_the_quantized_peak_is_a_gigabyte_under_the_dense_one() {
+        let quant = PrefillPeakModel {
+            global_kv_per_token: 8 * 2 * 640,
+            dequantized_per_token: 4096,
+            ..mini()
+        };
+        let (dense, quantized) = (
+            mini().transient_bytes(65_536),
+            quant.transient_bytes(65_536),
+        );
+        let saved = (dense - quantized) as f64 / 1e9;
+        assert!((1.0..1.3).contains(&saved), "{saved:.2} GB saved");
     }
 }

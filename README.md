@@ -265,6 +265,12 @@ active; its middle 12 layers run three times per token).
   of memory per token); the sliding-window layers keep their window, so a 64K-token prompt
   peaks about 5 GB above the weights. The server's [prompt limit](#run-the-server) applies
   below that.
+- Can store those global layers' keys and values in 4 bits (groups of 32) instead of
+  bfloat16. Off by default; turn it on with the app's CACHE card or
+  `LUMEN_KV_QUANT_MODE=on` (`LUMEN_KV_QUANT_BITS=8` for 8 bits; `auto` is not available).
+  Measured on an M3 Max in December 2026: a 64K-token prompt peaks 1.2 GB lower (5.0 to
+  3.8 GB above the weights), plain decoding at 12K tokens went from 37.1 to 41.1 tok/s,
+  and perplexity rose about 0.35 % (about 2 % on text that is mostly Korean).
 - Not yet: `response_format` and `parallel_tool_calls`; a forced `tool_choice`
   is treated as `auto`; requests are not batched.
 

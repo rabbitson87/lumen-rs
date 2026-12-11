@@ -20,6 +20,7 @@ use mlx_rs::Array;
 
 use super::model::{ImageRows, Inkling2Model, LoadOptions};
 use super::ops::mix_messages;
+use super::visit_kv::QuantSpec;
 
 /// The committed replica. A missing fixture fails the test: a skip here would read as a pass.
 pub(super) fn fixture_dir() -> PathBuf {
@@ -1829,5 +1830,167 @@ fn a_rollback_across_the_trim_of_the_window_gives_the_full_cache_logits() {
     assert_eq!(trims, 5, "a verify block trimmed the window once an epoch");
     for (step, (a, b)) in full.iter().zip(&windowed).enumerate() {
         assert_eq!(a, b, "block {step}'s logits differ from the full cache's");
+    }
+}
+
+// ---- the quantized global KV cache -------------------------------------------------------------
+
+fn quantized(model: &Inkling2Model, bits: i32) -> super::model::Inkling2Cache {
+    model.make_cache_with(Some(QuantSpec {
+        bits,
+        group_size: 32,
+    }))
+}
+
+/// The residual stream after the first global layer (the stream entering visit 6) of a pass of
+/// `tail` tokens fed after `head` tokens, from a quantized cache and a bfloat16 one: (the
+/// largest difference over the stream's largest value, the smallest cosine of a token's row).
+/// `head` of 0 is a prefill, and a pass of more rows than a decode step runs the dequantized
+/// route; a short pass after a head runs the explicit scores over the quantized rows.
+fn first_global_stream(model: &Inkling2Model, bits: i32, head: usize, tail: usize) -> (f32, f32) {
+    let ids = long_ids(head + tail);
+    let capture = |mut cache: super::model::Inkling2Cache| {
+        if head > 0 {
+            model.advance(&ids[..head], &mut cache).unwrap();
+        }
+        let (_, streams) = model.forward_captured(&ids[head..], &mut cache).unwrap();
+        host_f32(&streams[6])
+    };
+    let (got, want) = (
+        capture(quantized(model, bits)),
+        capture(model.make_cache_with(None)),
+    );
+    let scale = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    let (max_abs, min_cos) = compare(&got, &want, model.args().hidden_size);
+    (max_abs / scale, min_cos)
+}
+
+/// What 8 and 4 bits cost the stream where the quantized rows are first read: right after the
+/// first global layer, before anything downstream can amplify it. The replica has random weights
+/// and a top-4-of-16 router, so a rounding that moves a routing score across a tie sends a token
+/// to another expert and the stream away from the dense one by an arbitrary amount a few layers
+/// on (the logits of the 8-bit cache after 200 tokens have a worst row at cosine 0.91): the
+/// layers after this one say nothing about the attention.
+///
+/// Random weights make the attention a weak instrument too. A planted fault, the softmax scale
+/// 1.3 times too large in the explicit-scores form, moves the 8-bit stream of a decode step from
+/// 3e-5 to 5e-4 and the 4-bit one not at all beyond its own rounding (3e-4 to 5e-4), so the 8-bit
+/// bounds sit between the two; `quant_attention`'s own tests see the same fault by a wide margin
+/// and are the ones that pin the arithmetic.
+#[test]
+fn a_quantized_global_cache_moves_the_stream_after_its_first_layer_by_no_more_than_its_width() {
+    let model = load_replica();
+    // (head, tail): a prefill, a decode step and a verify block after 200 tokens.
+    for (head, tail) in [(0, 200), (200, 1), (200, 4)] {
+        for (bits, max_rel, min_cos) in [(8, 2e-4, 0.999_999), (4, 5e-3, 0.9999)] {
+            let (rel, cos) = first_global_stream(&model, bits, head, tail);
+            eprintln!("{bits} bits, {head} + {tail}: rel max diff {rel:.3e}, min cos {cos:.7}");
+            assert!(
+                rel < max_rel && cos > min_cos,
+                "{bits} bits, {head} + {tail}: {rel}, {cos}"
+            );
+        }
+    }
+}
+
+/// Before the first global layer nothing is quantized: the stream entering visit 5 is the dense
+/// cache's to the bit.
+#[test]
+fn the_stream_before_the_first_global_layer_is_the_dense_one_to_the_bit() {
+    let model = load_replica();
+    let ids = long_ids(120);
+    let run = |mut cache: super::model::Inkling2Cache| {
+        let (_, streams) = model.forward_captured(&ids, &mut cache).unwrap();
+        streams[..=5].iter().map(bits_of).collect::<Vec<_>>()
+    };
+    assert_eq!(run(quantized(&model, 4)), run(model.make_cache_with(None)));
+}
+
+/// Only the eight global visits quantize: every other visit holds what it held, and the global
+/// ones hold the sequence in a third of the bytes or less.
+#[test]
+fn only_the_global_visits_are_quantized_and_they_hold_fewer_bytes() {
+    let model = load_replica();
+    let ids = long_ids(300);
+    let (mut dense, mut packed) = (model.make_cache_with(None), quantized(&model, 4));
+    for chunk in ids.chunks(100) {
+        model.advance(chunk, &mut dense).unwrap();
+        model.advance(chunk, &mut packed).unwrap();
+    }
+    assert_eq!(packed.len(), 300);
+    assert_eq!(packed.rows_held().unwrap(), dense.rows_held().unwrap());
+    let (before, after) = (dense.kv_bytes().unwrap(), packed.kv_bytes().unwrap());
+    assert!(after < before, "{after} bytes against {before}");
+    // Eight global visits of 300 rows are the part that shrinks; the forty windowed ones are the
+    // same bytes either way.
+    let global_dense = 8 * 300 * 2 * (2 * 32) * 4;
+    assert!(before - after > global_dense / 2, "{}", before - after);
+}
+
+/// A verify pass rolled back leaves a quantized cache where a prefill of the kept tokens does:
+/// the rows past them are cut off (the next write overwrites them).
+#[test]
+fn a_rolled_back_verify_pass_leaves_a_quantized_cache_where_a_shorter_prefill_does() {
+    let model = load_replica();
+    let ids = long_ids(120);
+    let (start, block) = (60usize, 8usize);
+    for kept in [1usize, 3, 8] {
+        let mut cache = quantized(&model, 8);
+        model.advance(&ids[..start], &mut cache).unwrap();
+        let (logits, _) = model
+            .verify(&ids[start..start + block], &mut cache, &[5])
+            .unwrap();
+        logits.eval().unwrap();
+        cache.rollback(block - kept).expect("rollback");
+        assert_eq!(cache.len(), start + kept);
+        let mut fresh = quantized(&model, 8);
+        model.advance(&ids[..start + kept], &mut fresh).unwrap();
+        let next = &ids[start + block..start + block + 4];
+        let a = model.forward(next, &mut cache, false).unwrap();
+        let b = model.forward(next, &mut fresh, false).unwrap();
+        let live = model.args().unpadded_vocab_size;
+        let strip = |x: &Array| -> Vec<f32> {
+            host_f32(x)
+                .chunks(model.args().vocab_size)
+                .flat_map(|r| r[..live].iter().copied())
+                .collect()
+        };
+        let (max_abs, min_cos) = compare(&strip(&a), &strip(&b), live);
+        eprintln!("kept {kept}: max |diff| {max_abs:.2e}, min cosine {min_cos:.7}");
+        assert!(
+            max_abs < 3e-3 && min_cos > 0.999_99,
+            "kept {kept}: {max_abs}, {min_cos}"
+        );
+    }
+}
+
+/// A rewind of a quantized cache is the same cache the sequence had at the point: what follows
+/// it gives the logits of a cache that never went past, to the bit (the rows are quantized one
+/// way, whichever pass wrote them).
+#[test]
+fn a_rewound_quantized_cache_gives_the_logits_of_one_that_never_went_past() {
+    let model = load_replica();
+    let ids = long_ids(500);
+    let mut cache = quantized(&model, 4);
+    for chunk in ids[..300].chunks(100) {
+        model.advance(chunk, &mut cache).unwrap();
+    }
+    let point = cache.rewind_point().unwrap();
+    for chunk in ids[300..420].chunks(40) {
+        model.advance(chunk, &mut cache).unwrap();
+    }
+    cache.rewind(300, &point).unwrap();
+    assert_eq!(cache.len(), 300);
+    let mut fresh = quantized(&model, 4);
+    for chunk in ids[..300].chunks(100) {
+        model.advance(chunk, &mut fresh).unwrap();
+    }
+    for (step, next) in [&ids[420..460], &ids[460..461], &ids[461..465]]
+        .into_iter()
+        .enumerate()
+    {
+        let a = bits_of(&model.forward(next, &mut cache, true).unwrap());
+        let b = bits_of(&model.forward(next, &mut fresh, true).unwrap());
+        assert_eq!(a, b, "step {step}");
     }
 }

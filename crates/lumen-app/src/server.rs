@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-use crate::config::{BackendMode, CorsMode, PersistentConfig, QuantKvMode, SpecKind};
+use crate::config::{BackendMode, CorsMode, KvQuantNames, PersistentConfig, SpecKind};
 use crate::flash_next;
 use crate::sysinfo;
 
@@ -839,27 +839,14 @@ fn apply_env(
         cmd.env("SKIP_WARMUP", "1");
     }
 
-    // ── Quantization (TurboQuant) ──────────────────────────────────
-    // QJL Stage-2 projection dimension is fixed to D·4 = 1024 (Gemma 4
-    // KV-cache simple quantization (Q3/Q4/Q6/Q8). The TurboQuant lever was
-    // retired from the user-facing surface in schema v8 — empirical sweeps
-    // (2026-05-26) showed TQ is net-negative on Apple Silicon batch=1 at
-    // every context length tested. TQ env vars are no longer emitted; the
-    // kernel code remains in-tree behind dev-only `LUMEN_GEMMA4_TQ_*` env
-    // vars that users can still set manually through the Env Overrides tab
-    // for ablation / CUDA Phase 2 work.
-    let kv_mode_str = match cfg.quant.kv_mode {
-        QuantKvMode::Off => "off",
-        QuantKvMode::On => "on",
-        QuantKvMode::Auto => "auto",
-    };
-    cmd.env("LUMEN_GEMMA4_QUANT_KV_MODE", kv_mode_str);
-    cmd.env("LUMEN_GEMMA4_QUANT_KV_BITS", cfg.quant.bits.to_string());
-    if matches!(cfg.quant.kv_mode, QuantKvMode::Auto) {
-        cmd.env(
-            "LUMEN_GEMMA4_QUANT_KV_AUTO_THRESHOLD_TOKENS",
-            cfg.quant.kv_auto_threshold_tokens.to_string(),
-        );
+    // ── Quantization ───────────────────────────────────────────────
+    // The KV card, under the names the launched model reads (`KvQuantNames`). The TurboQuant
+    // lever was retired from the user-facing surface in schema v8 — empirical sweeps
+    // (2026-05-26) showed TQ is net-negative on Apple Silicon batch=1 at every context length
+    // tested — so no TQ variable is emitted; the kernel code remains in-tree behind dev-only
+    // `LUMEN_GEMMA4_TQ_*` variables that can still be set through the Env Overrides tab.
+    for (key, value) in cfg.quant.env(KvQuantNames::of_model(model_id)) {
+        cmd.env(key, value);
     }
 
     // ── Context ────────────────────────────────────────────────────
@@ -1028,6 +1015,7 @@ mod launch_env_tests {
     use super::*;
     use crate::config::{
         FlashNextConfig, FlashNextCopy, FlashNextDraftHead, FlashNextIoMode, FlashNextPack,
+        QuantKvMode,
     };
 
     /// The env a default-config UI launch hands the server.
@@ -1107,6 +1095,146 @@ mod launch_env_tests {
 
     const GIB: u64 = 1 << 30;
     const FLASH_NEXT_ID: &str = "/models/pipenetwork--Qwen3.8-Flash-Next-MLX-4bit";
+    const GEMMA_ID: &str = "mlx-community/gemma-4-26b-a4b-it-nvfp4";
+    const INKLING_ID: &str = "mlx-community/Inkling-2-Mini-oQ4e-mtp";
+    const QWEN_IDS: [&str; 3] = [
+        "mlx-community/Qwen3.6-35B-A3B-mxfp4",
+        "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed",
+        FLASH_NEXT_ID,
+    ];
+
+    /// Every KV-quantization variable a launch of `model_id` sends, for the KV card set to
+    /// `mode` at `bits` (and, in `auto`, from 4,096 prompt tokens).
+    fn kv_quant_env(model_id: &str, mode: QuantKvMode, bits: u8) -> BTreeMap<String, String> {
+        let env = launch_on(model_id, 36, |c| {
+            c.quant.kv_mode = mode;
+            c.quant.bits = bits;
+            c.quant.kv_auto_threshold_tokens = 4096;
+        });
+        env.into_iter()
+            .filter(|(k, _)| k.contains("QUANT_KV") || k.contains("KV_QUANT"))
+            .collect()
+    }
+
+    fn pairs(items: &[(&str, &str)]) -> BTreeMap<String, String> {
+        items
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// Gemma 4 reads the card under its own names, and has since the card was made: a saved cache
+    /// is keyed by the launch's environment, so the names and values it gets must not move.
+    #[test]
+    fn gemma_gets_the_card_under_its_own_names() {
+        for id in [GEMMA_ID, "hsng95/gemma-4-26b-a4b-nvfp4-qmax-mlx"] {
+            assert_eq!(
+                kv_quant_env(id, QuantKvMode::Off, 4),
+                pairs(&[
+                    ("LUMEN_GEMMA4_QUANT_KV_MODE", "off"),
+                    ("LUMEN_GEMMA4_QUANT_KV_BITS", "4"),
+                ]),
+                "{id}",
+            );
+            assert_eq!(
+                kv_quant_env(id, QuantKvMode::On, 8),
+                pairs(&[
+                    ("LUMEN_GEMMA4_QUANT_KV_MODE", "on"),
+                    ("LUMEN_GEMMA4_QUANT_KV_BITS", "8"),
+                ]),
+                "{id}",
+            );
+            assert_eq!(
+                kv_quant_env(id, QuantKvMode::Auto, 6),
+                pairs(&[
+                    ("LUMEN_GEMMA4_QUANT_KV_MODE", "auto"),
+                    ("LUMEN_GEMMA4_QUANT_KV_BITS", "6"),
+                    ("LUMEN_GEMMA4_QUANT_KV_AUTO_THRESHOLD_TOKENS", "4096"),
+                ]),
+                "{id}",
+            );
+        }
+    }
+
+    /// A weights folder whose name says nothing (a Gemma 4 fine-tune loaded through
+    /// `LUMEN_GEMMA4_DIR`) is still told what it was always told: only an id the app can place as
+    /// another family loses the card.
+    #[test]
+    fn an_id_the_app_cannot_place_keeps_gemmas_names() {
+        for id in ["/models/my-finetune", ""] {
+            assert_eq!(
+                kv_quant_env(id, QuantKvMode::On, 4),
+                pairs(&[
+                    ("LUMEN_GEMMA4_QUANT_KV_MODE", "on"),
+                    ("LUMEN_GEMMA4_QUANT_KV_BITS", "4"),
+                ]),
+                "{id:?}",
+            );
+        }
+    }
+
+    /// Inkling 2 reads the family-neutral names, and only when the card asks for a quantized
+    /// cache: its own default is off, so `off` sends nothing (and a manual
+    /// `LUMEN_KV_QUANT_MODE` in the env overrides still decides).
+    #[test]
+    fn inkling_gets_the_card_under_the_neutral_names_only_when_it_asks() {
+        assert_eq!(
+            kv_quant_env(INKLING_ID, QuantKvMode::Off, 4),
+            BTreeMap::new()
+        );
+        assert_eq!(
+            kv_quant_env(INKLING_ID, QuantKvMode::On, 4),
+            pairs(&[("LUMEN_KV_QUANT_MODE", "on"), ("LUMEN_KV_QUANT_BITS", "4")]),
+        );
+        assert_eq!(
+            kv_quant_env(INKLING_ID, QuantKvMode::On, 8),
+            pairs(&[("LUMEN_KV_QUANT_MODE", "on"), ("LUMEN_KV_QUANT_BITS", "8")]),
+        );
+        // `auto` is the server's to refuse (Inkling builds its cache before it knows the
+        // prompt): the app sends what the card says, and the server logs that it chose `off`.
+        assert_eq!(
+            kv_quant_env(INKLING_ID, QuantKvMode::Auto, 4),
+            pairs(&[
+                ("LUMEN_KV_QUANT_MODE", "auto"),
+                ("LUMEN_KV_QUANT_BITS", "4"),
+                ("LUMEN_KV_QUANT_AUTO_THRESHOLD_TOKENS", "4096"),
+            ]),
+        );
+    }
+
+    /// Qwen and Flash-Next do not follow the card, so they are sent nothing: the names Gemma
+    /// reads mean nothing to them, and being in their saved caches' key they would drop those
+    /// caches whenever the card changed.
+    #[test]
+    fn qwen_and_flash_next_are_sent_no_kv_quant_name() {
+        for id in QWEN_IDS {
+            for (mode, bits) in [
+                (QuantKvMode::Off, 4),
+                (QuantKvMode::On, 8),
+                (QuantKvMode::Auto, 4),
+            ] {
+                assert_eq!(
+                    kv_quant_env(id, mode, bits),
+                    BTreeMap::new(),
+                    "{id} {mode:?}"
+                );
+            }
+        }
+    }
+
+    /// The card's names are typed keys: an env override of one is flagged as shadowing the card,
+    /// and the app cannot send a name it did not declare.
+    #[test]
+    fn every_kv_quant_name_a_launch_sends_is_declared() {
+        let typed: std::collections::BTreeSet<&str> = TYPED_ENV_KEYS.iter().copied().collect();
+        for id in [GEMMA_ID, INKLING_ID, "/models/my-finetune"] {
+            for mode in [QuantKvMode::Off, QuantKvMode::On, QuantKvMode::Auto] {
+                for key in kv_quant_env(id, mode, 4).keys() {
+                    assert!(typed.contains(key.as_str()), "{key} ({id}, {mode:?})");
+                }
+            }
+        }
+    }
 
     /// A launch of `model_id` on a Mac with `ram_gib` of RAM. The MLX memory cap is pinned (the
     /// default config probes this machine's RAM for it), so the result does not depend on it.
@@ -1516,6 +1644,12 @@ pub const TYPED_ENV_KEYS: &[&str] = &[
     // while still showing the user's chosen value.
     "LUMEN_GEMMA4_QUANT_KV_MODE",
     "LUMEN_GEMMA4_QUANT_KV_BITS",
+    "LUMEN_GEMMA4_QUANT_KV_AUTO_THRESHOLD_TOKENS",
+    // The same card under the family-neutral names, sent to a model that reads them
+    // (`KvQuantNames::Neutral`).
+    "LUMEN_KV_QUANT_MODE",
+    "LUMEN_KV_QUANT_BITS",
+    "LUMEN_KV_QUANT_AUTO_THRESHOLD_TOKENS",
     "LUMEN_GEMMA4_QUANT_KV_SLIDING_TURBOQUANT",
     "LUMEN_GEMMA4_QUANT_KV_SLIDING_TURBOQUANT_BITS",
     "LUMEN_GEMMA4_QUANT_KV_SLIDING_TURBOQUANT_QJL",

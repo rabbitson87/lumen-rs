@@ -255,13 +255,7 @@ mod imp {
                 "quantized_sdpa_decode: {h} query heads over {h_kv} KV heads"
             ));
         }
-        let per_lane = d / 32;
-        if d % 32 != 0
-            || per_lane % 4 != 0
-            || !(bits == 4 || bits == 8)
-            || (per_lane * bits) % 32 != 0
-            || group_size % per_lane != 0
-        {
+        if !crate::kv_quant::fused_decode_fits(d, bits, group_size) {
             return Err(anyhow!(
                 "quantized_sdpa_decode: unsupported D={d} bits={bits} group_size={group_size}"
             ));

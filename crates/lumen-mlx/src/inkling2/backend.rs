@@ -326,7 +326,8 @@ impl Inkling2Backend {
         }
         Some(crate::PrefillPeak {
             resident: crate::metal_memory::get_active_memory().ok()? as u64,
-            transient: PrefillPeakModel::new(self.model.args()).transient_bytes(prompt_tokens),
+            transient: PrefillPeakModel::new(self.model.args(), self.model.kv_quant())
+                .transient_bytes(prompt_tokens),
             working_set: crate::metal_memory::working_set_limit()? as u64,
         })
     }
