@@ -86,7 +86,28 @@ writes weights under `~/models/<owner>--<name>/` by default.
 
 The models the app offers come from the server's catalog
 (`lumen-server --catalog`, `crates/lumen-server/src/catalog.rs`); the top-level README
-lists them.
+lists them. A row can be one folder of a repository that holds several builds (its
+`subfolder`): the app downloads that folder alone, at the commit the row pins, into the
+model's own directory with the files at the top. A gated repository (the OrcaRouter
+Inkling 2 build) needs its terms accepted on the Hub and a token: `HF_TOKEN` in the
+app's environment, else the file `hf auth login` writes (`~/.cache/huggingface/token`,
+or where `HF_TOKEN_PATH` / `HF_HOME` point; read on every request, so a login made while
+the app runs counts, and an app opened from Finder finds it). Without them the download
+stops with a message that says so. The app logs where its token came from at start,
+never the token. A gated row is marked in the picker (`gated` in the catalog, shown as a
+lock); selecting it runs `check_model_access`, which sends one `HEAD` of the row's
+`config.json` (at the pinned commit and folder) and asks the Hub for the account name, and
+the card shows the answer: ready, no login, token not accepted, terms not accepted, no such
+file, or Hub unreachable. Download stays off while the check runs and while the answer is no
+login, token not accepted or terms not accepted; "no such file" and "unreachable" leave it on,
+since the download then reports its own error. The card links to the token page
+and the model page and re-checks when the window gets focus again; it never takes a token
+from the user. A row can
+also carry a `companion`: one file of another repository, at a commit, that the app
+downloads into the same directory once the model's own files are in (the abliterated
+build takes the oQ4e build's `mtp.safetensors`, the draft head it lacks). A download
+whose companion cannot be had has failed and carries no marker; the next click fetches
+only what is missing.
 
 ## What's not in v1
 

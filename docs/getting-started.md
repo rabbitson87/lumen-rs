@@ -64,7 +64,12 @@ hf download mlx-community/gemma-4-26b-a4b-it-nvfp4 \
 
 (`huggingface-cli download` does the same on older `huggingface_hub`.) Qwen
 chat models can also be given as a repo id in `MODEL_ID`; the server downloads
-them on first start.
+them on first start. A model that is one folder of a gated repository (the
+OrcaRouter build of Inkling 2) needs the repository's terms accepted, a login
+(`hf auth login`; the app reads the token file it writes, and marks such a model with a lock
+and checks the login before it downloads) and `--include` for its folder: the README's
+[Getting a model](../README.md#getting-a-model) has the command, and the one that
+adds the draft head that build lacks (the app fetches it for you).
 
 ## 4. Run the bundled examples
 

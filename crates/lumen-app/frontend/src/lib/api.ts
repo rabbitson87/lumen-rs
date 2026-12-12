@@ -170,6 +170,26 @@ export interface RecommendedModel {
   approx_size_gb: number;
   min_ram_gb: number;
   notes: string;
+  /** The repository asks for its terms to be accepted on its model page, with the
+   *  account whose token the app sends. `#[serde(default)]` on the Rust side, so it
+   *  is absent against an older server binary. */
+  gated?: boolean;
+}
+
+/** What the Hub says about this machine's Hugging Face login for one repository
+ *  (`check_model_access`). `token_source` names a variable or a file, never the token. */
+export type AccessState =
+  | "allowed"
+  | "no_token"
+  | "invalid_token"
+  | "terms_not_accepted"
+  | "not_found"
+  | "unreachable";
+
+export interface HubAccess {
+  state: AccessState;
+  account: string | null;
+  token_source: string | null;
 }
 
 export interface RecommendedEmbedding {
@@ -405,6 +425,9 @@ export const api = {
    * its outdated-set so `startServer` will refuse to launch a stale model. */
   checkModelUpdates: (repo_ids: string[]) =>
     invoke<UpdateStatus[]>("check_model_updates", { repoIds: repo_ids }),
+  /** Ask the Hub whether this machine's login may download a catalog model. */
+  checkModelAccess: (repo_id: string) =>
+    invoke<HubAccess>("check_model_access", { repoId: repo_id }),
   downloadModel: (repo_id: string, files: string[] | null = null) =>
     invoke<void>("download_model", { repoId: repo_id, files }),
 

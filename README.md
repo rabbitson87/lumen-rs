@@ -207,6 +207,7 @@ keeps them in step.
 | Gemma 4 — Quality-Max (NVFP4 hybrid) | [`hsng95/gemma-4-26b-a4b-nvfp4-qmax-mlx`](https://huggingface.co/hsng95/gemma-4-26b-a4b-nvfp4-qmax-mlx) | Gemma 4 | 16 GB | 22 GB |
 | Gemma 4 — Size-Min (NVFP4 hybrid) | [`hsng95/gemma-4-26b-a4b-nvfp4-smin-mlx`](https://huggingface.co/hsng95/gemma-4-26b-a4b-nvfp4-smin-mlx) | Gemma 4 | 12 GB | 16 GB |
 | Inkling 2 Mini — 26.4B-A3.4B looped MoE (oQ4e) | [`mlx-community/Inkling-2-Mini-oQ4e-mtp`](https://huggingface.co/mlx-community/Inkling-2-Mini-oQ4e-mtp) | Inkling 2 | 17 GB | 24 GB |
+| Inkling 2 Mini — abliterated, 16 GB build (OrcaRouter) | [`orcarouter/Inkling-2-Mini-abliterated-MLX`](https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated-MLX/tree/90da167bfc092104a3611b67337475e8d9accdce/Inkling-2-Mini-abliterated-MLX-16GB), folder `Inkling-2-Mini-abliterated-MLX-16GB`, plus `mtp.safetensors` of [`mlx-community/Inkling-2-Mini-oQ4e-mtp`](https://huggingface.co/mlx-community/Inkling-2-Mini-oQ4e-mtp/tree/3eea042751cd296b7266628a8342c1749242e1fe) | Inkling 2 | 16 GB | 24 GB |
 
 ### Embedding models
 
@@ -243,6 +244,40 @@ hf download mlx-community/Qwen3-Embedding-0.6B-8bit \
   --local-dir ~/models/qwen3-embedding-0.6b-8bit
 ```
 
+The OrcaRouter build of Inkling 2 is one folder of a repository that holds two
+builds, and the repository is gated (see [Inkling 2](#inkling-2) below). Accept its
+terms on the model page, log in (`hf auth login`), and download the folder alone;
+`MODEL_ID` is then the folder inside `--local-dir`:
+
+```bash
+hf download orcarouter/Inkling-2-Mini-abliterated-MLX \
+  --include "Inkling-2-Mini-abliterated-MLX-16GB/*" \
+  --local-dir ~/models/Inkling-2-Mini-abliterated-MLX
+# MODEL_ID=~/models/Inkling-2-Mini-abliterated-MLX/Inkling-2-Mini-abliterated-MLX-16GB
+```
+
+That build ships no draft head. The oQ4e build's is the same model's and works
+with it; add it next to the weights, from the commit the app uses, to decode with
+it (about 1.0 to 2.1 times the plain speed, see [Inkling 2](#inkling-2)):
+
+```bash
+hf download mlx-community/Inkling-2-Mini-oQ4e-mtp mtp.safetensors \
+  --revision 3eea042751cd296b7266628a8342c1749242e1fe \
+  --local-dir ~/models/Inkling-2-Mini-abliterated-MLX/Inkling-2-Mini-abliterated-MLX-16GB
+```
+
+The app's MODELS card downloads that folder into a directory of its own, and the
+`mtp.safetensors` above next to it. It attaches your Hugging Face token to the
+download: the one in `HF_TOKEN` when the app has it, else the one `hf auth login`
+left in `~/.cache/huggingface/token` (or where `HF_TOKEN_PATH` or `HF_HOME` point),
+which an app opened from Finder reads too, as it does not see your shell's
+variables. A gated model needs one of them, and its terms accepted on the model page.
+The picker marks such a model with a lock; once you pick it, the card asks the Hub
+whether this login may download it and says which step is missing — no login, a token
+the Hub does not accept, or terms not yet accepted — with buttons that open the token
+page and the model page, and keeps Download off until the login is ready. It never asks
+for the token itself.
+
 (`huggingface-cli download` does the same on older `huggingface_hub`.)
 
 ### What each family does
@@ -250,7 +285,11 @@ hf download mlx-community/Qwen3-Embedding-0.6B-8bit \
 #### Inkling 2
 
 Thinking Machines' looped mixture-of-experts (Mini: 26.4B parameters, 3.4B
-active; its middle 12 layers run three times per token).
+active; its middle 12 layers run three times per token). Two builds of Mini are
+listed: oMLX's oQ4e, and OrcaRouter's abliterated 16 GB build, which is read as
+it is, in the layout mlx-vlm writes (the loader maps its tensor names and joins
+its separate projections at load time; a checkpoint in oMLX's layout is read
+untouched).
 
 - Chat with reasoning and tool calls. `reasoning_effort` takes `none`,
   `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or a number up to 0.99.
@@ -259,7 +298,20 @@ active; its middle 12 layers run three times per token).
   2,560 x 2,560 pixels (a larger image is refused, not resized); the vision
   tower (0.6 GB) loads with the first image.
 - Decodes with the draft head bundled in the checkpoint
-  (`LUMEN_INKLING2_DRAFT=0` turns it off).
+  (`LUMEN_INKLING2_DRAFT=0` turns it off). The OrcaRouter build ships none: the app
+  downloads the oQ4e build's `mtp.safetensors` (0.6 GB, the same model's head,
+  Apache-2.0, one pinned commit) into its folder, and a folder made with `hf
+  download` gets it from the command under [Getting a model](#getting-a-model);
+  without the file it decodes at the plain speed. With it on an M3 Max, greedy
+  requests ran 1.0 to 2.1 times the plain speed (prose the least, a list of primes
+  the most) and sampled ones 1.0 to 1.8 times; it adds 0.7 GB.
+- The OrcaRouter build is the **abliterated** model: its safety alignment is
+  substantially reduced and it complies with many requests the original
+  declines. Its publisher releases it for research (interpretability,
+  refusal-mechanism study, red teaming) and leaves its use and the safeguards
+  around it to you; its [model page](https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated-MLX)
+  carries the full disclaimer. Its 12 GB sibling is not served: that build's
+  experts go down to 2 bits, which the loader does not accept.
 - Keeps the previous turn's state, so a follow-up reads only the new tokens.
 - Context is at most 64K tokens. Only the four global layers keep every token (about 32 KB
   of memory per token); the sliding-window layers keep their window, so a 64K-token prompt
@@ -610,6 +662,7 @@ detail.
 | Model | Figures | Source |
 |---|---|---|
 | Inkling 2 Mini | reads a prompt at about 600 tok/s; decodes about 42 tok/s without the draft head, about 45 (prose) to 79 (very predictable text) with it; first token about 70 ms after a short prompt | measured 2026-12 over HTTP |
+| Inkling 2 Mini, OrcaRouter 16 GB | reads a 9,900-token prompt at about 580 tok/s; decodes about 45 tok/s after a short prompt and about 40 at 10K tokens of context without the draft head, and with the oQ4e build's head 1.0 to 2.1 times that (about 47 tok/s on prose, 61 on code, 92 on a list of primes, greedy); loads in 11 to 22 s | measured 2026-12 over HTTP |
 | Gemma 4 26B-A4B (NVFP4) | about 60 tok/s decode (Quality-Max), about 78 (Size-Min) | catalog |
 | Qwen 3.6 27B dense, MTP | about 17.5 tok/s decode | catalog |
 | Qwen 3.8 Flash-Next 4-bit | about 8 tok/s with 15 GB of expert cache (36 GB Mac); less with less memory, see [docs/flash-next.md](docs/flash-next.md) | catalog |

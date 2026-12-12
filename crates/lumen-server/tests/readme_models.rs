@@ -5,7 +5,7 @@
 //! Regenerate the tables with
 //! `LUMEN_UPDATE_README=1 cargo test -p lumen-server --test readme_models`.
 
-use lumen_server::catalog::{Catalog, ModelFamily, catalog};
+use lumen_server::catalog::{Catalog, ModelFamily, RecommendedModel, catalog};
 use std::path::PathBuf;
 
 const BEGIN: &str = "<!-- catalog:begin -->";
@@ -40,6 +40,31 @@ fn repo(id: &str) -> String {
     }
 }
 
+/// A chat model's repository; for a model that is one folder of a repository, the folder's page
+/// (at the commit the app downloads) and its name.
+fn repo_or_folder(id: &str, subfolder: Option<&str>, revision: Option<&str>) -> String {
+    match subfolder {
+        Some(folder) => format!(
+            "[`{id}`](https://huggingface.co/{id}/tree/{}/{folder}), folder `{folder}`",
+            revision.unwrap_or("main")
+        ),
+        None => repo(id),
+    }
+}
+
+/// A chat model's repository cell: its repository or folder, and the file of another repository
+/// the app downloads with it (at the commit the catalog pins).
+fn chat_repo(m: &RecommendedModel) -> String {
+    let mut cell = repo_or_folder(m.id, m.subfolder, m.revision);
+    if let Some(c) = m.companion {
+        cell.push_str(&format!(
+            ", plus `{}` of [`{}`](https://huggingface.co/{}/tree/{})",
+            c.file, c.repo, c.repo, c.revision
+        ));
+    }
+    cell
+}
+
 fn family_label(c: &Catalog, family: ModelFamily) -> &'static str {
     c.families
         .iter()
@@ -56,7 +81,7 @@ fn tables(c: &Catalog) -> String {
         out.push_str(&format!(
             "| {} | {} | {} | {} GB | {} GB |\n",
             m.label,
-            repo(m.id),
+            chat_repo(m),
             family_label(c, m.family),
             m.approx_size_gb,
             m.min_ram_gb

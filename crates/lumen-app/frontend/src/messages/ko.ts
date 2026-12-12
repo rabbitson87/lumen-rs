@@ -56,6 +56,27 @@ export const ko: Record<string, string> = {
   "models.thisMac.overflow": "— 이 용량을 초과하는 모델은 표시됩니다.",
   "models.picker.placeholder": "— 추천 모델 선택 —",
   "models.picker.allDownloaded": "추천 모델 모두 다운로드 완료",
+  "models.access.badge": "🔒 약관 동의 필요",
+  "models.access.badgeTitle":
+    "Hugging Face 게이트 모델: 받는 계정으로 모델 페이지에서 약관에 동의해야 합니다",
+  "models.access.checking": "Hugging Face 로그인을 확인하는 중…",
+  "models.access.allowed": "✓ 준비됨 — 이 로그인으로 받을 수 있습니다.",
+  "models.access.account": "계정",
+  "models.access.tokenFrom": "토큰 출처",
+  "models.access.noToken":
+    "이 모델의 저장소는 게이트이고, 앱에 Hugging Face 로그인이 없습니다. `hf auth login` 으로 로그인하거나(앱이 그 토큰 파일을 읽습니다) HF_TOKEN 에 토큰을 넣고 앱을 시작하세요. 그다음 모델 페이지에서 약관에 동의하세요.",
+  "models.access.invalidToken":
+    "Hugging Face 가 앱이 찾은 토큰을 받아들이지 않았습니다. 폐기되었거나 만료됐을 수 있습니다: 새 토큰을 만들어 다시 로그인하세요.",
+  "models.access.termsNotAccepted":
+    "로그인은 되지만 이 계정이 모델의 약관에 아직 동의하지 않았습니다(또는 게시자가 요청을 아직 승인하지 않았습니다). 모델 페이지에서 동의한 뒤 다시 확인하세요.",
+  "models.access.notFound":
+    "이 로그인에는 Hugging Face 에 해당 파일이 없습니다(비공개 저장소도 이렇게 보입니다). 모델 페이지에서 이유를 확인하세요.",
+  "models.access.unreachable":
+    "Hugging Face 에 연결하지 못해 확인하지 못했습니다. 다운로드는 그대로 시도할 수 있습니다.",
+  "models.access.createToken": "토큰 만들기",
+  "models.access.openModelPage": "모델 페이지 열기",
+  "models.access.recheck": "다시 확인",
+  "models.access.downloadBlocked": "먼저 로그인하고 약관에 동의하세요(아래 안내)",
   "models.broken.label": "⚠ 다운로드 미완료 — 사용 전 재다운로드 필요",
   "models.downloading.label": "⬇ 다운로드 중…",
   "models.outdated.label": "⚠ Hub에 최신 가중치 있음 — 사용 전 업데이트 필요",

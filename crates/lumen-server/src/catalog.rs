@@ -57,11 +57,37 @@ pub struct RecommendedModel {
     /// deletes the folder with them. Moving it is a release change, measured like any other.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<&'static str>,
+    /// The folder of the repository that is this model, when the repository holds several builds
+    /// of one model side by side (`Inkling-2-Mini-abliterated-MLX-16GB`). The app downloads that
+    /// folder alone, into the model's own directory with its files at the top, where the loader
+    /// looks for them; without it the repository's root is the model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subfolder: Option<&'static str>,
+    /// A file of another repository that belongs with this model: the app fetches it into the
+    /// model's own directory when it downloads the model. For a build that ships without the
+    /// draft head its model family decodes with (`mtp.safetensors`), which the same model's other
+    /// build does ship.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub companion: Option<Companion>,
+    /// The repository's terms have to be accepted on its model page, by the account whose token
+    /// the app sends, before the Hub lets its files out: it answers an anonymous request with
+    /// 401 and one from an account that has not accepted with 403. The app marks such a row and
+    /// asks the Hub whether this machine's login may download it before it starts.
+    pub gated: bool,
     pub family: ModelFamily,
     pub label: &'static str,
     pub approx_size_gb: u32,
     pub min_ram_gb: u32,
     pub notes: &'static str,
+}
+
+/// One file of a Hugging Face repository, at one commit.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct Companion {
+    pub repo: &'static str,
+    /// A commit, never `main`: the file is tested against the weights it is paired with.
+    pub revision: &'static str,
+    pub file: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -150,6 +176,9 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         // 8.97 / 11.78 (6.7 / 15 GB of pool for the uniform build; docs/flash-next.md).
         id: "pipenetwork/Qwen3.8-Flash-Next-MLX-mixed-4_8bit",
         revision: Some("b2c422f3c643e36f04227a64d61796b44a4b1029"),
+        subfolder: None,
+        companion: None,
+        gated: false,
         family: ModelFamily::Qwen4Exp,
         label: "Qwen 3.8 — Flash-Next 125B-A6B mixed 4/8-bit (SSD-streamed)",
         approx_size_gb: 106,
@@ -169,6 +198,9 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         // mlx-community group-32 build (104 GB vs 112 GB on disk), which also loads.
         id: "pipenetwork/Qwen3.8-Flash-Next-MLX-4bit",
         revision: Some("aa7c790e804bbf9d491ddb109c3d61bc4a555f7c"),
+        subfolder: None,
+        companion: None,
+        gated: false,
         family: ModelFamily::Qwen4Exp,
         label: "Qwen 3.8 — Flash-Next 125B-A6B 4-bit (SSD-streamed, smaller download)",
         approx_size_gb: 104,
@@ -178,6 +210,9 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
     RecommendedModel {
         id: "mlx-community/Qwen3.6-35B-A3B-mxfp4",
         revision: None,
+        subfolder: None,
+        companion: None,
+        gated: false,
         family: ModelFamily::Qwen35Moe,
         label: "Qwen 3.6 — 35B A3B (MXFP4)",
         approx_size_gb: 19,
@@ -194,6 +229,9 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         // (LUMEN_QWEN35_MTP=0 turns it off).
         id: "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed",
         revision: None,
+        subfolder: None,
+        companion: None,
+        gated: false,
         family: ModelFamily::Qwen35Dense,
         label: "Qwen 3.6 — 27B Dense (MTPLX)",
         approx_size_gb: 16,
@@ -218,6 +256,9 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         // auto-enables from the repo's own `mtp.safetensors`.
         id: "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed",
         revision: None,
+        subfolder: None,
+        companion: None,
+        gated: false,
         family: ModelFamily::Qwen35Dense,
         label: "Qwen 3.8 — 27B Dense (MTPLX)",
         approx_size_gb: 21,
@@ -237,6 +278,9 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         // perplexity of the family; same weights Ollama's `gemma4:26b-mlx` serves.
         id: "mlx-community/gemma-4-26b-a4b-it-nvfp4",
         revision: None,
+        subfolder: None,
+        companion: None,
+        gated: false,
         family: ModelFamily::Gemma4,
         label: "Gemma 4 — Basic (Community NVFP4)",
         approx_size_gb: 16,
@@ -252,6 +296,9 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         // tok/s — far faster than the retired full-affine hybrid route (52.9).
         id: "hsng95/gemma-4-26b-a4b-nvfp4-qmax-mlx",
         revision: None,
+        subfolder: None,
+        companion: None,
+        gated: false,
         family: ModelFamily::Gemma4,
         label: "Gemma 4 — Quality-Max (NVFP4 hybrid)",
         approx_size_gb: 16,
@@ -267,6 +314,9 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         // base (KL 1.42) than stock affine it-4bit (1.95) despite being smaller.
         id: "hsng95/gemma-4-26b-a4b-nvfp4-smin-mlx",
         revision: None,
+        subfolder: None,
+        companion: None,
+        gated: false,
         family: ModelFamily::Gemma4,
         label: "Gemma 4 — Size-Min (NVFP4 hybrid)",
         approx_size_gb: 12,
@@ -285,11 +335,47 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         // 5.0 GB over the weights (20.6 GB in all); the context is capped at 64K tokens.
         id: "mlx-community/Inkling-2-Mini-oQ4e-mtp",
         revision: None,
+        subfolder: None,
+        companion: None,
+        gated: false,
         family: ModelFamily::Inkling2,
         label: "Inkling 2 Mini — 26.4B-A3.4B looped MoE (oQ4e)",
         approx_size_gb: 17,
         min_ram_gb: 24,
         notes: "**A looped reasoning MoE: 26.4B parameters, 3.4B active, its middle 12 layers run three times per token.** 4.9 bits per weight, ~16 GB of RAM for the weights plus about 32 KB per token of context (64K tokens at most; a 64K-token prompt peaks about 5 GB above the weights). Chat with reasoning (`reasoning_effort`: none, minimal, low, medium, high, xhigh, max, or a number up to 0.99), tool calls and image input (a picture costs one token per 40-pixel block, no resizing; the 0.6 GB vision tower loads with the first image); reuses the previous turn's state, so a follow-up feeds only the new tokens, pictures included. Optional: the app's CACHE card (or `LUMEN_KV_QUANT_MODE=on`) stores the global layers' keys and values in 4 bits, which takes 1.2 GB off a 64K-token prompt's peak at about 0.35% more perplexity (about 2% on mostly-Korean text); off by default. Requests decode with the bundled draft head, which measured 1.1 to 2.1 times the plain speed for greedy ones and the plain speed up to about 1.9 times for sampled ones on an M3 Max (it adds 0.7 GB; `LUMEN_INKLING2_DRAFT=0` turns it off). Not yet: `response_format` and a forced `tool_choice`. On an M3 Max it reads a prompt at about 600 tok/s and decodes about 42 tok/s without the draft head, up to about 79 with it on very predictable text.",
+    },
+    RecommendedModel {
+        // OrcaRouter's abliterated Inkling-2-Mini, its 16 GB build (the repository also holds a
+        // 12 GB one, whose experts go down to 2 bits: not served). The checkpoint is mlx-vlm's
+        // layout of the same model, read through `inkling2/layout.rs`: experts of layers 0-19
+        // NVFP4, 20-23 affine 4-bit with NVFP4 `down_proj`, attention / head 8-bit, embedding
+        // 6-bit, a quantized vision tower (dequantized to bf16 when an image arrives, the size the
+        // oQ4e build's tower has). No draft head ships with it: the row takes the oQ4e build's
+        // `mtp.safetensors` (the same model's head, Apache-2.0, bf16, 0.6 GB; pinned, and the file
+        // tested is the one at that commit, sha256 7c3b6513...) as a companion file. The head
+        // reads the target's hidden states and shares its embedding and LM head, and it agrees on
+        // about as many drafts here as on the original (greedy 41-84% against 39-76%). The repository is gated (terms
+        // accepted automatically), hence the pin: the Hub's `main` moves when the publisher adds a
+        // build, and an update would delete the folder with its 15.7 GB.
+        // Measured on an M3 Max (2026-12): loads in 11-22 s, a 9,924-token prompt is read at
+        // about 580 tok/s, plain decode 45 tok/s on a short prompt and 40 tok/s at 10K tokens of
+        // context; with the draft head, three prompts three times each: greedy 1.05x (prose), 1.39x
+        // (code) and 2.09x (a list of primes) the plain 44 tok/s, sampled (T 0.7) 1.01x, 1.26x and
+        // 1.83x.
+        id: "orcarouter/Inkling-2-Mini-abliterated-MLX",
+        revision: Some("90da167bfc092104a3611b67337475e8d9accdce"),
+        subfolder: Some("Inkling-2-Mini-abliterated-MLX-16GB"),
+        companion: Some(Companion {
+            repo: "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+            revision: "3eea042751cd296b7266628a8342c1749242e1fe",
+            file: "mtp.safetensors",
+        }),
+        gated: true,
+        family: ModelFamily::Inkling2,
+        label: "Inkling 2 Mini — abliterated, 16 GB build (OrcaRouter)",
+        approx_size_gb: 16,
+        min_ram_gb: 24,
+        notes: "**The abliterated Inkling 2 Mini: its safety alignment is substantially reduced, so it complies with many requests the original declines.** Its publisher (OrcaRouter) releases it for research — interpretability, refusal-mechanism study, red teaming — and leaves what it generates, and the safeguards around it, to you. The same looped MoE as the oQ4e row (26.4B parameters, 3.4B active, its middle 12 layers run three times per token), quantized with MLX's own formats: 4.77 bits per weight, 15.7 GB of weights, and the publisher measures 96.8% of the BF16's next tokens kept. **The repository is gated** (terms accepted automatically): accept them on the model page and log in with `hf auth login` (the app reads the token file it writes; `HF_TOKEN` works too) before the download. Chat with reasoning, tool calls and image input work as in the oQ4e row (a picture costs one token per 40-pixel block; the vision tower is read when the first image arrives), and so does the context: about 32 KB a token, 64K tokens at most. This build ships no draft head, so the app downloads the oQ4e build's `mtp.safetensors` (0.6 GB; the same model's head, Apache-2.0, pinned to one commit) into its folder, and requests decode with it as in the oQ4e row: on an M3 Max greedy ones measured 1.0 to 2.1 times the plain speed and sampled ones 1.0 to 1.8 times (it adds 0.7 GB; `LUMEN_INKLING2_DRAFT=0` turns it off). A copy of the folder made some other way decodes at the plain speed until that file is added next to the weights. The CACHE card's 4-bit global KV applies to it as to the other. On an M3 Max it loads in 11 to 22 s, reads a 9,900-token prompt at about 580 tok/s and, without the draft head, decodes about 45 tok/s on a short prompt and 40 tok/s at 10K tokens of context. The publisher scored it on MLX's CUDA backend and had not run it on a Mac; this app's Mac runs are the first. Not served: the repository's 12 GB build (its experts go down to 2 bits).",
     },
 ];
 
@@ -439,7 +525,7 @@ pub fn catalog() -> Catalog {
 
 #[cfg(test)]
 mod tests {
-    use super::{Catalog, ModelFamily, catalog, family_of};
+    use super::{Catalog, Companion, ModelFamily, RecommendedModel, catalog, family_of};
 
     #[test]
     fn the_qwen38_row_is_serveable_and_downloadable() {
@@ -535,6 +621,58 @@ mod tests {
         assert_eq!(family_of(row.id), Some(row.family));
     }
 
+    /// A companion file is fetched from another repository into the model's folder, so it must
+    /// name one commit (a moved `main` would swap the file under a tested pairing), a plain file
+    /// name (it lands at the top of the folder), and a repository that is not the row's own.
+    #[test]
+    fn a_companion_file_is_pinned_to_a_commit_and_named_plainly() {
+        let Catalog { recommended, .. } = catalog();
+        let with: Vec<(&str, Companion)> = recommended
+            .iter()
+            .filter_map(|r| Some((r.id, r.companion?)))
+            .collect();
+        let orca = with
+            .iter()
+            .find(|(id, _)| *id == "orcarouter/Inkling-2-Mini-abliterated-MLX")
+            .expect("the abliterated build takes the draft head of the oQ4e build");
+        assert_eq!(orca.1.file, "mtp.safetensors");
+        assert_eq!(orca.1.repo, "mlx-community/Inkling-2-Mini-oQ4e-mtp");
+        for (id, c) in with {
+            assert_ne!(c.repo, id, "{id}: a companion is another repository's file");
+            assert!(
+                c.revision.len() == 40 && c.revision.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{id}: `{}` is not a commit",
+                c.revision
+            );
+            assert!(
+                !c.file.is_empty() && !c.file.contains('/'),
+                "{id}: `{}` is not a file at the top of a folder",
+                c.file
+            );
+        }
+    }
+
+    /// A repository that asks for terms is marked, so the app can say so and check the login
+    /// before the download; and it is pinned, because terms and weights move under a gate too.
+    #[test]
+    fn a_row_whose_repository_asks_for_terms_is_marked_and_pinned() {
+        let Catalog { recommended, .. } = catalog();
+        let gated: Vec<_> = recommended.iter().filter(|r| r.gated).collect();
+        assert!(
+            gated
+                .iter()
+                .any(|r| r.id == "orcarouter/Inkling-2-Mini-abliterated-MLX"),
+            "the abliterated build's repository is gated (terms accepted on its model page)"
+        );
+        for r in gated {
+            assert!(
+                r.revision.is_some(),
+                "{}: a gated repository is pinned to a commit",
+                r.id
+            );
+        }
+    }
+
     #[test]
     fn inkling2_is_its_own_family_with_a_recommended_row() {
         for id in [
@@ -560,6 +698,36 @@ mod tests {
                 .iter()
                 .any(|f| matches!(f.family, ModelFamily::Inkling2))
         );
+    }
+
+    /// A row that is one folder of a repository holding several builds is pinned to a commit: the
+    /// Hub's `main` moves whenever the publisher adds a build, and the app reads a moved `main` as
+    /// "this install is out of date" and an update deletes the folder.
+    #[test]
+    fn a_row_that_is_a_folder_of_a_repository_is_pinned_and_names_a_plain_folder() {
+        let Catalog { recommended, .. } = catalog();
+        let folders: Vec<&RecommendedModel> = recommended
+            .iter()
+            .filter(|r| r.subfolder.is_some())
+            .collect();
+        let abliterated = folders
+            .iter()
+            .find(|r| r.id == "orcarouter/Inkling-2-Mini-abliterated-MLX")
+            .expect("the abliterated Inkling 2 build is a folder row");
+        assert_eq!(
+            abliterated.subfolder,
+            Some("Inkling-2-Mini-abliterated-MLX-16GB")
+        );
+        assert_eq!(family_of(abliterated.id), Some(ModelFamily::Inkling2));
+        for row in folders {
+            let folder = row.subfolder.unwrap();
+            assert!(row.revision.is_some(), "{}: a folder row is pinned", row.id);
+            assert!(
+                !folder.is_empty() && !folder.starts_with('/') && !folder.ends_with('/'),
+                "{}: `{folder}` is not a folder name",
+                row.id
+            );
+        }
     }
 
     #[test]

@@ -6013,6 +6013,372 @@ static DEFECTS: &[Defect] = &[
         )],
         ..PLAIN
     },
+    Defect {
+        name: "inkling2-layout-gate-and-up-stacked-not-interleaved",
+        symptom: "an mlx-vlm checkpoint keeps the gate and up experts apart; the loader reads one `w13` whose rows alternate gate, up, gate, up. Joined one half after the other, every expert multiplied the wrong rows: the model loaded and produced words with no sense",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/layout.rs",
+            find: "let stacked = mlx_rs::ops::stack_axis(&[a, b], rows_axis + 1)?;",
+            replace: "let stacked = mlx_rs::ops::concatenate_axis(&[a, b], rows_axis)?; // defect: one half after the other",
+        }],
+        guards: &[
+            mlx("inkling2::layout::tests::interleaving_puts_a_row_of_each_half_in_turn"),
+            mlx(
+                "inkling2::layout::tests::a_replica_in_the_mlx_vlm_layout_gives_the_logits_of_the_native_one",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-layout-gate-and-up-scales-not-compared",
+        symptom: "the loader keeps one outer scale per expert for gate and up together. A checkpoint whose two differ would have had the gate's used for both halves, silently scaling the up projection wrong",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/layout.rs",
+            find: "same_values(g, u).context(\"gate and up experts have different outer scales\")?;",
+            replace: "let _ = u; // defect: the up scale is never looked at",
+        }],
+        guards: &[mlx(
+            "inkling2::layout::tests::gate_and_up_experts_with_different_outer_scales_are_refused",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-layout-outer-scale-left-unscaled",
+        symptom: "the source stores an expert's outer scale as the loader's `global_scale` divided by 6 x 448, and the loader divides again: handed over as it was, every NVFP4 expert came out 2,688 times too small and the model's layers 0-19 stopped contributing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/layout.rs",
+            find: "mlx_rs::ops::multiply(outer.as_dtype(Dtype::Float32)?, scalar(NVFP4_DENOMINATOR))?;",
+            replace: "mlx_rs::ops::multiply(outer.as_dtype(Dtype::Float32)?, scalar(1.0))?; // defect: not scaled back",
+        }],
+        guards: &[
+            mlx(
+                "inkling2::layout::tests::a_replica_in_the_mlx_vlm_layout_is_read_as_the_native_one",
+            ),
+            mlx(
+                "inkling2::layout::tests::a_replica_in_the_mlx_vlm_layout_gives_the_logits_of_the_native_one",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-layout-fused-projections-of-different-bits",
+        symptom: "the rows of q, k, v, r and gate become one projection read at one bit width; fused from modules quantized differently, the rows of one would be read at the width of another",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/layout.rs",
+            find: "parts.iter().all(|p| p.spec == spec),",
+            replace: "parts.iter().all(|_| true), // defect: the specs are not compared",
+        }],
+        guards: &[mlx(
+            "inkling2::layout::tests::projections_of_one_fused_matrix_quantized_differently_are_refused",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-layout-unknown-layout-read-as-mlx-vlm",
+        symptom: "a directory that is neither layout failed deep inside the translation with the name of whichever tensor was asked for first, instead of saying which layouts the loader reads",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/layout.rs",
+            find: "weights.get(MLX_VLM_MARK).is_some(),",
+            replace: "true, // defect: any directory is taken for the mlx-vlm layout",
+        }],
+        guards: &[mlx(
+            "inkling2::layout::tests::a_directory_of_neither_layout_is_refused_by_name",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-layout-sink-rows-left-out-of-the-projection",
+        symptom: "the attention sinks (and the global layers' dynamic-convolution weights) are dense matrices in the mlx-vlm layout and rows of the quantized projection in the loader's: left off, the projection was 24 rows short and the load stopped on a shape error at layer 0",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/layout.rs",
+            find: "let fused = t.join_rows(&parts, Some(&sink))?;",
+            replace: "let fused = t.join_rows(&parts, None)?; // defect: no sink rows",
+        }],
+        guards: &[mlx(
+            "inkling2::layout::tests::a_replica_in_the_mlx_vlm_layout_is_read_as_the_native_one",
+        )],
+        occurrences: 2,
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-layout-vision-names-unmapped",
+        symptom: "the vision tower asks for `ls_1.gamma`, the mlx-vlm checkpoint calls it `lambda_1`: with the names passed through, the first image stopped the server with a missing-tensor error",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/layout.rs",
+            find: ".replace(\".lambda_1\", \".ls_1.gamma\")",
+            replace: ".replace(\".lambda_1\", \".lambda_1\") // defect: layer scale left unmapped",
+        }],
+        guards: &[mlx(
+            "inkling2::layout::tests::the_vision_names_are_the_towers",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-layout-quantized-vision-linear-passed-through",
+        symptom: "the mlx-vlm build quantizes the vision tower's linears to 8 bits; the tower multiplies by dense matrices. Passed through as packed words, an image would have been read through a 4 x narrower weight (the shape check names it) or, past it, as noise",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/layout.rs",
+            find: "let value = if leaf == \"weight\" && src.get(&format!(\"{stem}.scales\")).is_some() {",
+            replace: "let value = if false && leaf == \"weight\" && src.get(&format!(\"{stem}.scales\")).is_some() { // defect: never dequantized",
+        }],
+        guards: &[mlx(
+            "inkling2::layout::tests::a_quantized_vision_linear_is_dequantized_and_its_bias_kept",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-quant-six-bit-affine-refused",
+        symptom: "the 16 GB build quantizes the token embedding to 6 bits; the spec check accepted 4 and 8 only and the load stopped at the first module with \"affine with 6 bits is not accepted\"",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/quant.rs",
+            find: "QuantMode::Affine => matches!(bits, 4 | 6 | 8) && group_size == 64,",
+            replace: "QuantMode::Affine => matches!(bits, 4 | 8) && group_size == 64, // defect: no 6 bits",
+        }],
+        guards: &[mlx(
+            "inkling2::quant::tests::only_the_accepted_mode_and_bit_group_pairs_are_taken",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "catalog-folder-row-follows-the-hub-main",
+        symptom: "a catalog row that is one folder of a repository was left to the Hub's `main`: when the publisher added a build the app read every install as out of date, and an update deletes the model's folder and fetches it again",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/catalog.rs",
+            find: "revision: Some(\"90da167bfc092104a3611b67337475e8d9accdce\"),",
+            replace: "revision: None, // defect: not pinned",
+        }],
+        guards: &[srv(
+            "catalog::tests::a_row_that_is_a_folder_of_a_repository_is_pinned_and_names_a_plain_folder",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-download-of-a-folder-fetches-the-repository-root",
+        symptom: "the app built a download's URLs from the repository's root, so a model that is one folder of a repository asked for `config.json` where there is none, and got a 404 the downloader skips: the download \"finished\" with no model in the directory",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "Some(folder) => format!(\"{hub}/{repo_id}/resolve/{rev}/{folder}/{file}\"),",
+            replace: "Some(_) => format!(\"{hub}/{repo_id}/resolve/{rev}/{file}\"), // defect: the folder is dropped",
+        }],
+        guards: &[app(
+            "models::tests::a_folder_of_a_repository_is_fetched_from_its_folder",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-folder-download-sizes-the-wrong-files",
+        symptom: "the disk check and the skip-what-is-already-there check look files up by the name they have inside the model; a folder's listing names them from the repository's root, so every lookup missed and a model that does not fit on the disk was started anyway",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "Some(p) => path.strip_prefix(p.as_str())?,",
+            replace: "Some(_) => path, // defect: the folder prefix is kept",
+        }],
+        guards: &[app(
+            "models::tests::a_folder_of_a_repository_is_fetched_from_its_folder",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-gated-download-fails-without-saying-why",
+        symptom: "the Hub answers a gated repository with 401 or 403 and the downloader reported \"HTTP status client error\" with a URL: nothing said that the terms had to be accepted or that the app takes a token from HF_TOKEN",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN",
+            replace: "reqwest::StatusCode::UNAUTHORIZED // defect: a 403 is not a login refusal",
+        }],
+        guards: &[app(
+            "models::tests::a_refusal_for_want_of_a_login_says_what_to_do",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-token-file-never-read",
+        symptom: "an app opened from Finder sent no token to the Hub although the user had run `hf auth login`: only the variables of a shell were read, so a gated model said 401 until the user exported HF_TOKEN in a terminal and started the app from it",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "read_token_file(&path).map(|token| (token, TokenSource::File(path)))",
+            replace: "None // defect: the token file is never read",
+        }],
+        guards: &[app(
+            "models::tests::a_token_file_is_read_when_the_environment_has_none",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-token-file-garbage-sent-as-a-token",
+        symptom: "a token file that held more than a token (a second line, a space, binary bytes) was sent as the Authorization header, which the client rejects as invalid, so every download, public models included, stopped with \"invalid Hub token\"",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "token.bytes().all(|b| b.is_ascii_graphic())",
+            replace: "true /* defect: any text is a token */",
+        }],
+        guards: &[app(
+            "models::tests::a_token_file_that_is_not_a_token_is_ignored",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-token-path-of-the-hf-cli-ignored",
+        symptom: "a user whose hf CLI keeps its login somewhere else (`HF_TOKEN_PATH`, `HF_HOME`) had the app read another file, or none, and a gated download said 401 although `hf auth whoami` answered with their account",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "absolute(\"HF_TOKEN_PATH\")",
+            replace: "absolute(\"HF_TOKEN_PATH_IS_NOT_READ\")",
+        }],
+        guards: &[app(
+            "models::tests::the_token_file_is_found_where_huggingface_hub_looks",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "catalog-gated-row-not-marked",
+        symptom: "the one row whose repository asks for terms went out unmarked: the app showed no lock and no login check for it, and the first the user heard of the terms was a refused download",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/catalog.rs",
+            find: "        gated: true,",
+            replace: "        gated: false, // defect: the terms are not shown",
+        }],
+        guards: &[srv(
+            "catalog::tests::a_row_whose_repository_asks_for_terms_is_marked_and_pinned",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-access-terms-refusal-called-no-token",
+        symptom: "a login the Hub knew but that had not accepted the terms was told to \"log in\": the card sent a user who had just logged in back to the token page instead of to the model page's terms",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "Some(S::FORBIDDEN) => AccessState::TermsNotAccepted,",
+            replace: "Some(S::FORBIDDEN) => AccessState::NoToken, // defect: terms read as no login",
+        }],
+        guards: &[
+            app("models::tests::what_the_hub_answers_says_what_the_login_may_do"),
+            app("models::tests::a_login_the_hub_turns_away_is_told_which_way"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-access-anonymous-refusal-called-invalid-token",
+        symptom: "an app with no token at all was told its token had been revoked, so the user looked for a token that did not exist instead of creating one",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "Some(S::UNAUTHORIZED | S::FORBIDDEN) if !has_token => AccessState::NoToken,",
+            replace: "Some(S::UNAUTHORIZED | S::FORBIDDEN) if !has_token => AccessState::InvalidToken, // defect: no token read as a bad one",
+        }],
+        guards: &[
+            app("models::tests::what_the_hub_answers_says_what_the_login_may_do"),
+            app("models::tests::a_login_the_hub_turns_away_is_told_which_way"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-access-checks-the-repository-root",
+        symptom: "the login check asked the Hub about the repository's root and the Hub's `main`, not the folder and commit the download reads, so a row that is one folder of a repository was checked against a file the download never fetches",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "resolve_url(hub, repo_id, revision, subfolder, \"config.json\");",
+            replace: "resolve_url(hub, repo_id, None, None, \"config.json\"); // defect: the pin and folder are dropped",
+        }],
+        guards: &[app(
+            "models::tests::an_account_that_may_download_is_told_so_with_its_name",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "catalog-companion-follows-the-hub-main",
+        symptom: "a catalog row's companion file was left to the Hub's `main`: the draft head tested with the abliterated build could be replaced by whatever the oQ4e repository holds next, and the app would pair it with weights it was never run against",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/catalog.rs",
+            find: "revision: \"3eea042751cd296b7266628a8342c1749242e1fe\",",
+            replace: "revision: \"main\", // defect: not pinned",
+        }],
+        guards: &[srv(
+            "catalog::tests::a_companion_file_is_pinned_to_a_commit_and_named_plainly",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "catalog-companion-names-the-wrong-file",
+        symptom: "the abliterated build's companion named another file than the draft head, so the app downloaded a model's weights into the folder where the loader looks for `mtp.safetensors` and the build decoded at the plain speed",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/catalog.rs",
+            find: "file: \"mtp.safetensors\",",
+            replace: "file: \"model.safetensors\", // defect: not the draft head",
+        }],
+        guards: &[srv(
+            "catalog::tests::a_companion_file_is_pinned_to_a_commit_and_named_plainly",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-companion-left-out-of-the-download",
+        symptom: "the download of a row with a companion fetched the model's own files and stopped: the draft head never reached the folder and the build decoded at the plain speed with no word of why",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "fetch_companion(client, src, files, &target, repo_id, sizes.as_ref(), &tx).await?;",
+            replace: "let _ = (src, files, sizes); // defect: the companion is never fetched",
+        }],
+        guards: &[app(
+            "models::tests::a_download_takes_the_catalogs_companion_along",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-companion-failure-ignored",
+        symptom: "a companion that could not be fetched was ignored: the download ended as done, wrote its marker and left a model that looks complete but decodes at the plain speed, and a retry had no failure to resume from",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "fetch_companion(client, src, files, &target, repo_id, sizes.as_ref(), &tx).await?;",
+            replace: "let _ = fetch_companion(client, src, files, &target, repo_id, sizes.as_ref(), &tx).await; // defect: a failed companion is ignored",
+        }],
+        guards: &[app(
+            "models::tests::a_missing_companion_fails_the_download_and_a_retry_fetches_only_it",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-companion-absence-passes-as-done",
+        symptom: "the file loop skips a 404 as one of a model's optional metadata files; a companion the Hub did not have at its commit was skipped the same way, and the download finished without it",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "target.join(file).is_file(),",
+            replace: "true, // defect: a missing companion is not checked",
+        }],
+        guards: &[
+            app("models::tests::a_companion_the_hub_does_not_have_fails_the_download"),
+            app(
+                "models::tests::a_missing_companion_fails_the_download_and_a_retry_fetches_only_it",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-companion-fetched-from-the-models-repository",
+        symptom: "the companion's URL was built from the model's own repository, so the app asked the gated repository for a draft head it does not hold and got a 404 the loop skips",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "repo_id: &c.repo,",
+            replace: "repo_id, // defect: the model's own repository",
+        }],
+        guards: &[app(
+            "models::tests::a_download_takes_the_catalogs_companion_along",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-companion-progress-under-its-own-repository",
+        symptom: "the companion's progress events carried the companion repository's id, which no card listens for: the bar for the model stalled while its draft head came in, then jumped",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "repo_id: progress_id.into(),",
+            replace: "repo_id: src.repo_id.into(), // defect: the file's repository, not the model's",
+        }],
+        occurrences: 4, // the four progress events of a file: start, chunk, kept and done
+        guards: &[app(
+            "models::tests::a_companion_lands_beside_the_model_from_its_own_repository",
+        )],
+        ..PLAIN
+    },
 ];
 
 /// The file a mutation edits.
