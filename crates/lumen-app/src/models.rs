@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, Companion};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelEntry {
@@ -568,13 +568,95 @@ pub fn local_path_for(models_dir: &Path, repo_id: &str) -> PathBuf {
     models_dir.join(flat)
 }
 
+/// Where the Hub token in use came from. It never carries the token itself, so it is safe to log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenSource {
+    /// An environment variable of this name.
+    Env(&'static str),
+    /// The file `hf auth login` writes.
+    File(PathBuf),
+}
+
+/// The environment variables a Hub token is read from, in the order they win.
+const TOKEN_ENVS: [&str; 2] = ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"];
+
+/// A Hub token is about forty bytes; a file longer than this holds something else.
+const TOKEN_FILE_MAX_BYTES: u64 = 512;
+
+/// The file `hf auth login` leaves the active token in, found the way `huggingface_hub` finds
+/// it: `HF_TOKEN_PATH`, else `token` in `HF_HOME`, else in `$XDG_CACHE_HOME/huggingface`, else in
+/// `~/.cache/huggingface`. A relative path is ignored: an app opened from Finder runs in `/`, so
+/// it would name a different file than the shell that set it.
+fn token_file(env: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> Option<PathBuf> {
+    let absolute = |key: &str| {
+        env(key)
+            .map(|v| PathBuf::from(v.trim()))
+            .filter(|p| p.is_absolute())
+    };
+    if let Some(path) = absolute("HF_TOKEN_PATH") {
+        return Some(path);
+    }
+    let hf_home = absolute("HF_HOME")
+        .or_else(|| absolute("XDG_CACHE_HOME").map(|x| x.join("huggingface")))
+        .or_else(|| home.map(|h| h.join(".cache").join("huggingface")))?;
+    Some(hf_home.join("token"))
+}
+
+/// The token in the file at `path`, or `None` when the file is not one: missing, not a regular
+/// file, longer than a token, empty, or holding anything but visible ASCII. A file that is not a
+/// token is ignored rather than sent: its bytes would break the request header and, with it,
+/// every download, public models included.
+fn read_token_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    // A named pipe would block the open; only a regular file is read.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut raw = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(TOKEN_FILE_MAX_BYTES + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    let token = raw.trim();
+    let fits = token.len() as u64 <= TOKEN_FILE_MAX_BYTES;
+    (fits && !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()))
+        .then(|| token.to_owned())
+}
+
+/// The Hub token, and where it came from, for an environment and a home directory: a variable
+/// of [`TOKEN_ENVS`] first (a blank one counts as unset), else the file `hf auth login` wrote.
+fn hub_token_from(
+    env: &dyn Fn(&str) -> Option<String>,
+    home: Option<&Path>,
+) -> Option<(String, TokenSource)> {
+    for name in TOKEN_ENVS {
+        if let Some(token) = env(name)
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+        {
+            return Some((token, TokenSource::Env(name)));
+        }
+    }
+    let path = token_file(env, home)?;
+    read_token_file(&path).map(|token| (token, TokenSource::File(path)))
+}
+
+/// The token the app sends to the Hub, and where it came from; `None` when there is none.
+///
+/// Read on every call, so a login made while the app runs applies to the next request. An app
+/// opened from Finder has none of a shell's variables, which is why the file counts.
+pub fn hub_token() -> Option<(String, TokenSource)> {
+    let home = directories::UserDirs::new().map(|d| d.home_dir().to_path_buf());
+    hub_token_from(&|key| std::env::var(key).ok(), home.as_deref())
+}
+
 /// Build a `reqwest::Client` configured for HuggingFace Hub calls.
 ///
-/// Attaches `Authorization: Bearer <token>` automatically when one of the
-/// well-known HF token env vars is set:
-///   - `HF_TOKEN` (preferred; matches `huggingface_hub` Python lib + the
-///     `huggingface-cli login` convention)
-///   - `HUGGING_FACE_HUB_TOKEN` (legacy fallback)
+/// Attaches `Authorization: Bearer <token>` automatically when [`hub_token`] finds one: the
+/// `HF_TOKEN` variable (what `huggingface_hub` reads; preferred), the legacy
+/// `HUGGING_FACE_HUB_TOKEN`, or the file `hf auth login` writes. The header is marked sensitive,
+/// and `reqwest` drops it when a redirect leaves the host (the Hub sends large files to its CDN).
 ///
 /// Without a token the client behaves identically to before — anonymous
 /// access works for any non-gated repo.
@@ -583,26 +665,130 @@ pub fn local_path_for(models_dir: &Path, repo_id: &str) -> PathBuf {
 /// periodic `check_model_updates` path all auth-up consistently. Adding a
 /// new HTTP call site? Use this builder, don't roll your own.
 pub fn hf_client(timeout: Option<std::time::Duration>) -> Result<reqwest::Client> {
-    let token = std::env::var("HF_TOKEN")
-        .ok()
-        .or_else(|| std::env::var("HUGGING_FACE_HUB_TOKEN").ok())
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
+    hf_client_with(hub_token().map(|(token, _)| token).as_deref(), timeout)
+}
+
+/// [`hf_client`] with the token given instead of looked up.
+fn hf_client_with(
+    token: Option<&str>,
+    timeout: Option<std::time::Duration>,
+) -> Result<reqwest::Client> {
     let mut builder =
         reqwest::Client::builder().user_agent(concat!("lumen-app/", env!("CARGO_PKG_VERSION")));
     if let Some(d) = timeout {
         builder = builder.timeout(d);
     }
-    if let Some(t) = &token {
+    if let Some(t) = token {
         use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
         let mut headers = HeaderMap::new();
         let mut val = HeaderValue::try_from(format!("Bearer {t}"))
-            .context("invalid HF_TOKEN — must be ASCII (no newline / non-printable bytes)")?;
+            .context("invalid Hub token — must be ASCII (no newline / non-printable bytes)")?;
         val.set_sensitive(true);
         headers.insert(AUTHORIZATION, val);
         builder = builder.default_headers(headers);
     }
     builder.build().context("init hf http client")
+}
+
+/// Whether this machine's Hugging Face login may download a repository, from how the Hub answers
+/// a request for one of its files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessState {
+    /// The Hub let the request through.
+    Allowed,
+    /// The Hub asked for a login and the app has no token.
+    NoToken,
+    /// The app sent a token and the Hub did not accept it: revoked, expired or mistyped.
+    InvalidToken,
+    /// The token is good, and the account has not accepted the repository's terms (or the
+    /// publisher has not approved the request yet).
+    TermsNotAccepted,
+    /// The Hub has no such repository or file for this login.
+    NotFound,
+    /// The Hub did not answer, or answered with an error of its own.
+    Unreachable,
+}
+
+/// What the app can say about the login before it starts a download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HubAccess {
+    pub state: AccessState,
+    /// The account the token belongs to, when the Hub could be asked.
+    pub account: Option<String>,
+    /// Where the token came from: a variable's name, or the file's path. Never the token.
+    pub token_source: Option<String>,
+}
+
+/// What a request's status says about the login. `None` is a request that got no answer.
+fn access_state(status: Option<reqwest::StatusCode>, has_token: bool) -> AccessState {
+    use reqwest::StatusCode as S;
+    match status {
+        None => AccessState::Unreachable,
+        Some(s) if s.is_success() => AccessState::Allowed,
+        // An anonymous request is told to log in either way.
+        Some(S::UNAUTHORIZED | S::FORBIDDEN) if !has_token => AccessState::NoToken,
+        Some(S::UNAUTHORIZED) => AccessState::InvalidToken,
+        Some(S::FORBIDDEN) => AccessState::TermsNotAccepted,
+        Some(S::NOT_FOUND) => AccessState::NotFound,
+        Some(_) => AccessState::Unreachable,
+    }
+}
+
+/// Ask the Hub, at `hub`, whether the login `client` carries may download `repo_id`: a `HEAD` of
+/// its `config.json` (every model has one) at the commit and folder the download would read, and
+/// the account the token belongs to. `source` is where that token came from, for the answer.
+async fn hub_access_from(
+    client: &reqwest::Client,
+    hub: &str,
+    repo_id: &str,
+    revision: Option<&str>,
+    subfolder: Option<&str>,
+    source: Option<&TokenSource>,
+) -> HubAccess {
+    let url = resolve_url(hub, repo_id, revision, subfolder, "config.json");
+    let status = client.head(&url).send().await.ok().map(|r| r.status());
+    let account = match source {
+        Some(_) => hub_account(client, hub).await,
+        None => None,
+    };
+    HubAccess {
+        state: access_state(status, source.is_some()),
+        account,
+        token_source: source.map(|s| match s {
+            TokenSource::Env(name) => (*name).to_owned(),
+            TokenSource::File(path) => path.display().to_string(),
+        }),
+    }
+}
+
+/// The account name of the token `client` carries, or `None` when the Hub does not say.
+async fn hub_account(client: &reqwest::Client, hub: &str) -> Option<String> {
+    let resp = client
+        .get(format!("{hub}/api/whoami-v2"))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let body: serde_json::Value = resp.json().await.ok()?;
+    Some(body.get("name")?.as_str()?.to_owned())
+}
+
+/// [`hub_access_from`] on the real Hub, with the login this machine has (see [`hub_token`]).
+/// Short timeout: a screen waits on it.
+pub async fn check_access(
+    repo_id: &str,
+    revision: Option<&str>,
+    subfolder: Option<&str>,
+) -> Result<HubAccess> {
+    let token = hub_token();
+    let client = hf_client_with(
+        token.as_ref().map(|(t, _)| t.as_str()),
+        Some(std::time::Duration::from_secs(8)),
+    )?;
+    let source = token.map(|(_, source)| source);
+    Ok(hub_access_from(&client, HUB, repo_id, revision, subfolder, source.as_ref()).await)
 }
 
 /// Latest commit SHA for the `main` branch of an HF Hub repo. Used to detect
@@ -671,15 +857,46 @@ pub struct DownloadProgress {
 ///   `https://huggingface.co/<repo_id>/resolve/<revision>/<file>`
 /// 302-redirects to the LFS storage for large files. `reqwest` follows
 /// redirects by default (up to 10 hops). `revision` is the commit a catalog row
-/// pins the repo to, else `main`.
+/// pins the repo to, else `main`. `subfolder` is the folder of the repo that is the
+/// model when the repo holds several builds side by side: its files are fetched
+/// from there and land at the top of the model's own directory. `companion` is a file of another
+/// repository, at a commit, that belongs with the model (a draft head the model's repository
+/// does not carry): it lands in the same directory once the model's own files are in, and a
+/// download without it is not done.
 pub async fn download(
     models_dir: &Path,
     repo_id: &str,
     revision: Option<&str>,
+    subfolder: Option<&str>,
+    companion: Option<&Companion>,
     files: Option<Vec<String>>,
     tx: tokio::sync::mpsc::Sender<DownloadProgress>,
 ) -> Result<PathBuf> {
+    let main = Source {
+        hub: HUB,
+        repo_id,
+        revision,
+        subfolder,
+    };
     let client = hf_client(None).context("init hf http client for download")?;
+    download_from(&client, models_dir, &main, companion, files, tx).await
+}
+
+/// [`download`] from `main`, on whatever server `main.hub` is, with `client`.
+async fn download_from(
+    client: &reqwest::Client,
+    models_dir: &Path,
+    main: &Source<'_>,
+    companion: Option<&Companion>,
+    files: Option<Vec<String>>,
+    tx: tokio::sync::mpsc::Sender<DownloadProgress>,
+) -> Result<PathBuf> {
+    let Source {
+        repo_id,
+        revision,
+        subfolder,
+        ..
+    } = *main;
     let _awake = StayAwake::hold();
 
     let target = local_path_for(models_dir, repo_id);
@@ -688,7 +905,7 @@ pub async fn download(
     std::fs::create_dir_all(models_dir)
         .with_context(|| format!("create_dir_all {}", models_dir.display()))?;
 
-    let url_of = |file: &str| resolve_url(repo_id, revision, file);
+    let url_of = |file: &str| resolve_url(main.hub, repo_id, revision, subfolder, file);
 
     // Resolve file list: caller-supplied OR probe repo for standard layout.
     let files = match files {
@@ -730,6 +947,8 @@ pub async fn download(
             } else if idx_resp.status() == reqwest::StatusCode::NOT_FOUND {
                 // Single-file repo — fall through to plain `model.safetensors`.
                 list.push("model.safetensors".into());
+            } else if let Some(refusal) = hub_refusal(idx_resp.status(), repo_id) {
+                return Err(refusal);
             } else {
                 return Err(anyhow::anyhow!(
                     "probe safetensors index for {repo_id}: HTTP {}",
@@ -743,22 +962,86 @@ pub async fn download(
     // Refuse a download the volume cannot hold before the first byte, not at the shard that fills
     // the disk an hour in. A leftover `.part` restarts from zero anyway, so its space counts as
     // free. When the Hub does not list sizes (offline, an API change) the download goes ahead.
-    for file in &files {
+    let extra = match companion {
+        Some(c) => {
+            let src = Source {
+                hub: main.hub,
+                repo_id: &c.repo,
+                revision: Some(&c.revision),
+                subfolder: None,
+            };
+            let sizes = remote_sizes(client, &src).await;
+            Some((src, vec![c.file.clone()], sizes))
+        }
+        None => None,
+    };
+    for file in files.iter().chain(extra.iter().flat_map(|(_, f, _)| f)) {
         let _ = std::fs::remove_file(target.join(format!("{file}.part")));
     }
-    let sizes = remote_sizes(&client, repo_id, revision).await;
+    let sizes = remote_sizes(client, main).await;
     if let Some(sizes) = &sizes {
+        let companion_need = extra.as_ref().map_or(0, |(_, f, s)| {
+            s.as_ref().map_or(0, |s| bytes_to_fetch(&target, f, s))
+        });
         check_fits(
             repo_id,
-            bytes_to_fetch(&target, &files, sizes),
+            bytes_to_fetch(&target, &files, sizes) + companion_need,
             crate::doctor::statvfs_free(models_dir),
         )?;
     }
     std::fs::create_dir_all(&target)
         .with_context(|| format!("create_dir_all {}", target.display()))?;
 
-    for file in &files {
-        let url = url_of(file);
+    fetch_files(client, main, &target, repo_id, &files, sizes.as_ref(), &tx).await?;
+    if let Some((src, files, sizes)) = &extra {
+        fetch_companion(client, src, files, &target, repo_id, sizes.as_ref(), &tx).await?;
+    }
+
+    // Stamp the HF Hub commit SHA so future revision checks can detect when
+    // the same repo id has been re-uploaded with different weights.  Best-
+    // effort — `fetch_hub_sha` failure (offline finish, transient 5xx) just
+    // skips the marker; the model is still usable, the user just won't see
+    // an Update notification if the repo changes later. A pinned download
+    // is that commit's files, so the pin is the marker.
+    if let Some(pin) = revision {
+        write_sha_marker(&target, pin);
+        return Ok(target);
+    }
+    match fetch_hub_sha(client, repo_id).await {
+        Ok(sha) => write_sha_marker(&target, &sha),
+        Err(e) => eprintln!(
+            "lumen-app: could not fetch HF Hub SHA for {repo_id} post-download: {e} \
+             (download succeeded; future update detection disabled for this install)"
+        ),
+    }
+
+    Ok(target)
+}
+
+/// Where files of a download come from: a repository at a commit (`main` when `revision` is
+/// `None`), inside `subfolder` when the model is one folder of it.
+struct Source<'a> {
+    /// The server the repository is on: the Hub, or a local one in the tests.
+    hub: &'a str,
+    repo_id: &'a str,
+    revision: Option<&'a str>,
+    subfolder: Option<&'a str>,
+}
+
+/// Fetches `files` of `src` into `target`, one at a time, into `.part` files promoted when whole.
+/// A file already there at the size the Hub lists is kept. `progress_id` names the model in the
+/// progress events: a companion's bytes count for the model they belong to.
+async fn fetch_files(
+    client: &reqwest::Client,
+    src: &Source<'_>,
+    target: &Path,
+    progress_id: &str,
+    files: &[String],
+    sizes: Option<&std::collections::HashMap<String, u64>>,
+    tx: &tokio::sync::mpsc::Sender<DownloadProgress>,
+) -> Result<()> {
+    for file in files {
+        let url = resolve_url(src.hub, src.repo_id, src.revision, src.subfolder, file);
         let dest = target.join(file);
         let part = target.join(format!("{file}.part"));
 
@@ -770,7 +1053,7 @@ pub async fn download(
         if let Ok(meta) = std::fs::metadata(&dest) {
             if meta.len() > 0 {
                 // The Hub's listing sizes the file; a HEAD only when it does not.
-                let expected = match sizes.as_ref().and_then(|s| s.get(file)) {
+                let expected = match sizes.and_then(|s| s.get(file)) {
                     Some(&n) => Some(n),
                     None => {
                         let head = client
@@ -796,7 +1079,7 @@ pub async fn download(
                 if local_ok {
                     let _ = tx
                         .send(DownloadProgress {
-                            repo_id: repo_id.into(),
+                            repo_id: progress_id.into(),
                             file: file.clone(),
                             downloaded_bytes: meta.len(),
                             total_bytes: Some(meta.len()),
@@ -827,7 +1110,7 @@ pub async fn download(
 
         let _ = tx
             .send(DownloadProgress {
-                repo_id: repo_id.into(),
+                repo_id: progress_id.into(),
                 file: file.clone(),
                 downloaded_bytes: 0,
                 total_bytes: None,
@@ -845,6 +1128,12 @@ pub async fn download(
             // File not present in this repo — skip silently. Common for the
             // optional metadata files in the default list.
             continue;
+        }
+        if let Some(refusal) = hub_refusal(status, src.repo_id) {
+            // The refused file was the first one: an empty folder would list as an incomplete
+            // model. `remove_dir` only takes a folder with nothing in it.
+            let _ = std::fs::remove_dir(target);
+            return Err(refusal);
         }
         let mut resp = resp
             .error_for_status()
@@ -872,7 +1161,7 @@ pub async fn download(
             if downloaded - last_emit >= 512 * 1024 {
                 let _ = tx
                     .send(DownloadProgress {
-                        repo_id: repo_id.into(),
+                        repo_id: progress_id.into(),
                         file: file.clone(),
                         downloaded_bytes: downloaded,
                         total_bytes: total,
@@ -914,7 +1203,7 @@ pub async fn download(
 
         let _ = tx
             .send(DownloadProgress {
-                repo_id: repo_id.into(),
+                repo_id: progress_id.into(),
                 file: file.clone(),
                 downloaded_bytes: downloaded,
                 total_bytes: total.or(Some(downloaded)),
@@ -922,26 +1211,31 @@ pub async fn download(
             })
             .await;
     }
+    Ok(())
+}
 
-    // Stamp the HF Hub commit SHA so future revision checks can detect when
-    // the same repo id has been re-uploaded with different weights.  Best-
-    // effort — `fetch_hub_sha` failure (offline finish, transient 5xx) just
-    // skips the marker; the model is still usable, the user just won't see
-    // an Update notification if the repo changes later. A pinned download
-    // is that commit's files, so the pin is the marker.
-    if let Some(pin) = revision {
-        write_sha_marker(&target, pin);
-        return Ok(target);
+/// Fetches the files of another repository that belong with a model (`fetch_files`). A file the
+/// Hub does not have at that commit is skipped by the loop, as the optional metadata files of a
+/// model are; a companion is not optional.
+async fn fetch_companion(
+    client: &reqwest::Client,
+    src: &Source<'_>,
+    files: &[String],
+    target: &Path,
+    progress_id: &str,
+    sizes: Option<&std::collections::HashMap<String, u64>>,
+    tx: &tokio::sync::mpsc::Sender<DownloadProgress>,
+) -> Result<()> {
+    fetch_files(client, src, target, progress_id, files, sizes, tx).await?;
+    for file in files {
+        anyhow::ensure!(
+            target.join(file).is_file(),
+            "{} has no {file} at commit {}",
+            src.repo_id,
+            src.revision.unwrap_or("main")
+        );
     }
-    match fetch_hub_sha(&client, repo_id).await {
-        Ok(sha) => write_sha_marker(&target, &sha),
-        Err(e) => eprintln!(
-            "lumen-app: could not fetch HF Hub SHA for {repo_id} post-download: {e} \
-             (download succeeded; future update detection disabled for this install)"
-        ),
-    }
-
-    Ok(target)
+    Ok(())
 }
 
 /// Keeps the Mac from idle-sleeping while it lives: a sleep drops the connection, and the file
@@ -986,15 +1280,22 @@ fn header_length(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 /// What a download leaves free on the volume, for the system and the app's own files.
 const DOWNLOAD_HEADROOM_BYTES: u64 = 2_000_000_000;
 
-/// The size of each file at the top of `repo_id` at `revision`, from the Hub's tree listing.
-/// `None` when the Hub does not answer with one.
+/// The size of each file at the top of `src` (of its `subfolder`, when the model is one) at its
+/// commit, from the Hub's tree listing, keyed by the name the file has inside the model. `None`
+/// when the Hub does not answer with one.
 async fn remote_sizes(
     client: &reqwest::Client,
-    repo_id: &str,
-    revision: Option<&str>,
+    src: &Source<'_>,
 ) -> Option<std::collections::HashMap<String, u64>> {
+    let Source {
+        hub,
+        repo_id,
+        revision,
+        subfolder,
+    } = *src;
     let rev = revision.unwrap_or("main");
-    let url = format!("https://huggingface.co/api/models/{repo_id}/tree/{rev}");
+    let at = subfolder.map_or_else(String::new, |f| format!("/{f}"));
+    let url = format!("{hub}/api/models/{repo_id}/tree/{rev}{at}");
     let resp = client
         .get(&url)
         .send()
@@ -1003,17 +1304,45 @@ async fn remote_sizes(
         .error_for_status()
         .ok()?;
     let entries: Vec<serde_json::Value> = resp.json().await.ok()?;
-    Some(
-        entries
-            .iter()
-            .filter_map(|e| {
-                Some((
-                    e.get("path")?.as_str()?.to_owned(),
-                    e.get("size")?.as_u64()?,
-                ))
-            })
-            .collect(),
+    Some(sizes_in_folder(&entries, subfolder))
+}
+
+/// The file sizes of a Hub tree listing, each under its name inside `subfolder` (the listing names
+/// them from the repository's root).
+fn sizes_in_folder(
+    entries: &[serde_json::Value],
+    subfolder: Option<&str>,
+) -> std::collections::HashMap<String, u64> {
+    let prefix = subfolder.map(|f| format!("{f}/"));
+    entries
+        .iter()
+        .filter_map(|e| {
+            let path = e.get("path")?.as_str()?;
+            let name = match &prefix {
+                Some(p) => path.strip_prefix(p.as_str())?,
+                None => path,
+            };
+            Some((name.to_owned(), e.get("size")?.as_u64()?))
+        })
+        .collect()
+}
+
+/// What to tell the user when the Hub refuses a download for want of a login: the repository is
+/// gated or private, and the app attaches the token of `HF_TOKEN`, or of the file `hf auth login`
+/// writes, when it has one.
+fn hub_refusal(status: reqwest::StatusCode, repo_id: &str) -> Option<anyhow::Error> {
+    matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
     )
+    .then(|| {
+        anyhow::anyhow!(
+            "the Hub refused the download of {repo_id} (HTTP {status}): the repository is gated or \
+             private. Accept its terms at https://huggingface.co/{repo_id} with your account, then \
+             log in with `hf auth login` (the app reads the token file it writes) or start the app \
+             with that account's token in HF_TOKEN"
+        )
+    })
 }
 
 /// The bytes a download of `files` into `target` still has to fetch: each file the Hub sizes,
@@ -1048,10 +1377,23 @@ fn check_fits(repo_id: &str, need: u64, free: Option<u64>) -> Result<()> {
     }
 }
 
-/// The URL of `file` in `repo_id` at `revision` (`main` when the catalog pins none).
-fn resolve_url(repo_id: &str, revision: Option<&str>, file: &str) -> String {
+/// The server of the Hub.
+const HUB: &str = "https://huggingface.co";
+
+/// The URL of `file` in `repo_id` at `revision` (`main` when the catalog pins none) on the server
+/// `hub`, inside `subfolder` when the model is one folder of the repository.
+fn resolve_url(
+    hub: &str,
+    repo_id: &str,
+    revision: Option<&str>,
+    subfolder: Option<&str>,
+    file: &str,
+) -> String {
     let rev = revision.unwrap_or("main");
-    format!("https://huggingface.co/{repo_id}/resolve/{rev}/{file}")
+    match subfolder {
+        Some(folder) => format!("{hub}/{repo_id}/resolve/{rev}/{folder}/{file}"),
+        None => format!("{hub}/{repo_id}/resolve/{rev}/{file}"),
+    }
 }
 
 pub async fn delete(models_dir: &Path, repo_id: &str) -> Result<()> {
@@ -1206,13 +1548,818 @@ mod tests {
     #[test]
     fn a_pinned_download_reads_that_commit() {
         assert_eq!(
-            resolve_url("org/repo", Some("b2c422f3"), "model-00001.safetensors"),
+            resolve_url(
+                HUB,
+                "org/repo",
+                Some("b2c422f3"),
+                None,
+                "model-00001.safetensors"
+            ),
             "https://huggingface.co/org/repo/resolve/b2c422f3/model-00001.safetensors"
         );
         assert_eq!(
-            resolve_url("org/repo", None, "config.json"),
+            resolve_url(HUB, "org/repo", None, None, "config.json"),
             "https://huggingface.co/org/repo/resolve/main/config.json"
         );
+    }
+
+    /// A model that is one folder of a repository is fetched from that folder, and its files'
+    /// sizes are looked up under the names they have inside it.
+    #[test]
+    fn a_folder_of_a_repository_is_fetched_from_its_folder() {
+        assert_eq!(
+            resolve_url(
+                HUB,
+                "org/repo",
+                Some("b2c422f3"),
+                Some("Model-16GB"),
+                "config.json"
+            ),
+            "https://huggingface.co/org/repo/resolve/b2c422f3/Model-16GB/config.json"
+        );
+        let listing: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[
+                {"type": "file", "path": "Model-16GB/config.json", "size": 92},
+                {"type": "file", "path": "Model-16GB/model-00001-of-00002.safetensors", "size": 2598},
+                {"type": "directory", "path": "Model-16GB/tiktoken"},
+                {"type": "file", "path": "Model-12GB/config.json", "size": 80}
+            ]"#,
+        )
+        .unwrap();
+        let sizes = sizes_in_folder(&listing, Some("Model-16GB"));
+        assert_eq!(sizes.len(), 2, "{sizes:?}");
+        assert_eq!(sizes["config.json"], 92);
+        assert_eq!(sizes["model-00001-of-00002.safetensors"], 2598);
+        // Without a folder the names are the repository's own.
+        let top = sizes_in_folder(&listing, None);
+        assert_eq!(top["Model-16GB/config.json"], 92);
+    }
+
+    /// A local stand-in for the Hub: answers each of `routes` (path, body) with its body and any
+    /// other path with 404, for `requests` connections or until three seconds pass without one.
+    /// Returns its address and, once joined, the paths it was asked for.
+    fn fake_hub(
+        routes: Vec<(&'static str, &'static [u8])>,
+        requests: usize,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hub = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            let mut idle = std::time::Instant::now();
+            while asked.len() < requests && idle.elapsed() < std::time::Duration::from_secs(3) {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                idle = std::time::Instant::now();
+                sock.set_nonblocking(false).unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let reply = match routes.iter().find(|(p, _)| *p == path) {
+                    Some((_, body)) => {
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(body);
+                        r
+                    }
+                    None => {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    }
+                };
+                sock.write_all(&reply).unwrap();
+                asked.push(path);
+            }
+            asked
+        });
+        (hub, handle)
+    }
+
+    /// The draft head of another repository lands at the top of the model's folder, beside the
+    /// model's own files; it is fetched from its own repository at its own commit, and its
+    /// progress is the model's.
+    #[tokio::test]
+    async fn a_companion_lands_beside_the_model_from_its_own_repository() {
+        let (hub, server) = fake_hub(
+            vec![
+                ("/org/model/resolve/aaaa/Folder/config.json", b"{}"),
+                ("/org/other/resolve/bbbb/mtp.safetensors", b"draft-head"),
+            ],
+            2,
+        );
+        let dir = tmpdir("companion-lands");
+        let client = reqwest::Client::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let model = Source {
+            hub: &hub,
+            repo_id: "org/model",
+            revision: Some("aaaa"),
+            subfolder: Some("Folder"),
+        };
+        let other = Source {
+            hub: &hub,
+            repo_id: "org/other",
+            revision: Some("bbbb"),
+            subfolder: None,
+        };
+        fetch_files(
+            &client,
+            &model,
+            &dir,
+            "org/model",
+            &["config.json".into()],
+            None,
+            &tx,
+        )
+        .await
+        .unwrap();
+        fetch_companion(
+            &client,
+            &other,
+            &["mtp.safetensors".into()],
+            &dir,
+            "org/model",
+            None,
+            &tx,
+        )
+        .await
+        .unwrap();
+        drop(tx);
+
+        assert_eq!(std::fs::read(dir.join("config.json")).unwrap(), b"{}");
+        assert_eq!(
+            std::fs::read(dir.join("mtp.safetensors")).unwrap(),
+            b"draft-head"
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "/org/model/resolve/aaaa/Folder/config.json",
+                "/org/other/resolve/bbbb/mtp.safetensors"
+            ]
+        );
+        let mut events = Vec::new();
+        while let Some(e) = rx.recv().await {
+            events.push(e);
+        }
+        assert!(
+            events.iter().all(|e| e.repo_id == "org/model"),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.file == "mtp.safetensors" && e.done && e.downloaded_bytes == 10),
+            "{events:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The routes of a fake Hub that holds a model (one folder of `org/model` at `aaaa`) and, in
+    /// another repository, its companion.
+    fn routes_with_companion(companion_file: bool) -> Vec<(&'static str, &'static [u8])> {
+        let mut routes: Vec<(&'static str, &'static [u8])> = vec![
+            (
+                "/api/models/org/model/tree/aaaa/Folder",
+                br#"[{"type":"file","path":"Folder/config.json","size":2}]"#,
+            ),
+            (
+                "/api/models/org/other/tree/bbbb",
+                br#"[{"type":"file","path":"mtp.safetensors","size":10}]"#,
+            ),
+            ("/org/model/resolve/aaaa/Folder/config.json", b"{}"),
+        ];
+        if companion_file {
+            routes.push(("/org/other/resolve/bbbb/mtp.safetensors", b"draft-head"));
+        }
+        routes
+    }
+
+    fn companion_of_the_fake_hub() -> Companion {
+        Companion {
+            repo: "org/other".into(),
+            revision: "bbbb".into(),
+            file: "mtp.safetensors".into(),
+        }
+    }
+
+    /// The whole download of a catalog row with a companion: the model's own files, then the
+    /// companion's, in the model's folder, with the commit the row pins as its marker.
+    #[tokio::test]
+    async fn a_download_takes_the_catalogs_companion_along() {
+        let (hub, server) = fake_hub(routes_with_companion(true), 4);
+        let models = tmpdir("download-companion");
+        let main = Source {
+            hub: &hub,
+            repo_id: "org/model",
+            revision: Some("aaaa"),
+            subfolder: Some("Folder"),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let dir = download_from(
+            &reqwest::Client::new(),
+            &models,
+            &main,
+            Some(&companion_of_the_fake_hub()),
+            Some(vec!["config.json".into()]),
+            tx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(dir, local_path_for(&models, "org/model"));
+        assert_eq!(std::fs::read(dir.join("config.json")).unwrap(), b"{}");
+        assert_eq!(
+            std::fs::read(dir.join("mtp.safetensors")).unwrap(),
+            b"draft-head"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".lumen_hub_sha")).unwrap(),
+            "aaaa"
+        );
+        let asked = server.join().unwrap();
+        assert!(
+            asked.contains(&"/org/other/resolve/bbbb/mtp.safetensors".to_string()),
+            "{asked:?}"
+        );
+        let mut files = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            assert_eq!(e.repo_id, "org/model");
+            files.push(e.file);
+        }
+        assert!(files.iter().any(|f| f == "mtp.safetensors"), "{files:?}");
+        std::fs::remove_dir_all(&models).ok();
+    }
+
+    /// A model without a companion downloads as before.
+    #[tokio::test]
+    async fn a_download_without_a_companion_fetches_only_the_model() {
+        let (hub, server) = fake_hub(routes_with_companion(true), 2);
+        let models = tmpdir("download-plain");
+        let main = Source {
+            hub: &hub,
+            repo_id: "org/model",
+            revision: Some("aaaa"),
+            subfolder: Some("Folder"),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let dir = download_from(
+            &reqwest::Client::new(),
+            &models,
+            &main,
+            None,
+            Some(vec!["config.json".into()]),
+            tx,
+        )
+        .await
+        .unwrap();
+        assert!(dir.join("config.json").is_file());
+        assert!(!dir.join("mtp.safetensors").exists());
+        assert_eq!(server.join().unwrap().len(), 2);
+        std::fs::remove_dir_all(&models).ok();
+    }
+
+    /// When the companion cannot be had the download has failed, said by name, and it carries no
+    /// marker; the model's own files stay, so the next try fetches only what is missing. A second
+    /// try with the file there asks for the two listings and nothing else.
+    #[tokio::test]
+    async fn a_missing_companion_fails_the_download_and_a_retry_fetches_only_it() {
+        let (hub, server) = fake_hub(routes_with_companion(false), 4);
+        let models = tmpdir("download-retry");
+        let main = Source {
+            hub: &hub,
+            repo_id: "org/model",
+            revision: Some("aaaa"),
+            subfolder: Some("Folder"),
+        };
+        let companion = companion_of_the_fake_hub();
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let err = download_from(
+            &reqwest::Client::new(),
+            &models,
+            &main,
+            Some(&companion),
+            Some(vec!["config.json".into()]),
+            tx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        server.join().unwrap();
+        assert!(
+            err.contains("org/other") && err.contains("mtp.safetensors"),
+            "{err}"
+        );
+        let dir = local_path_for(&models, "org/model");
+        assert!(dir.join("config.json").is_file());
+        assert!(
+            !dir.join(".lumen_hub_sha").exists(),
+            "an unfinished download has no marker"
+        );
+
+        // The file arrives: the retry asks for the companion alone, not for the model again.
+        let (hub, server) = fake_hub(routes_with_companion(true), 3);
+        let main = Source { hub: &hub, ..main };
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        download_from(
+            &reqwest::Client::new(),
+            &models,
+            &main,
+            Some(&companion),
+            Some(vec!["config.json".into()]),
+            tx,
+        )
+        .await
+        .unwrap();
+        let asked = server.join().unwrap();
+        assert!(
+            !asked.contains(&"/org/model/resolve/aaaa/Folder/config.json".to_string()),
+            "the model's file was fetched again: {asked:?}"
+        );
+        assert!(dir.join("mtp.safetensors").is_file());
+        assert!(dir.join(".lumen_hub_sha").is_file());
+        std::fs::remove_dir_all(&models).ok();
+    }
+
+    /// The Hub answering 404 for the file at that commit is skipped by the file loop (the optional
+    /// metadata files of a model); for a companion it is a failed download, said by name.
+    #[tokio::test]
+    async fn a_companion_the_hub_does_not_have_fails_the_download() {
+        let (hub, server) = fake_hub(vec![], 1);
+        let dir = tmpdir("companion-missing");
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let other = Source {
+            hub: &hub,
+            repo_id: "org/other",
+            revision: Some("bbbb"),
+            subfolder: None,
+        };
+        let err = fetch_companion(
+            &reqwest::Client::new(),
+            &other,
+            &["mtp.safetensors".into()],
+            &dir,
+            "org/model",
+            None,
+            &tx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("org/other") && err.contains("mtp.safetensors") && err.contains("bbbb"),
+            "{err}"
+        );
+        assert!(!dir.join("mtp.safetensors").exists());
+        assert_eq!(server.join().unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A retry after the model's own files came in does not fetch the head again: a file on disk
+    /// at the size the Hub lists is kept.
+    #[tokio::test]
+    async fn a_companion_already_there_at_its_size_is_not_fetched_again() {
+        let (hub, server) = fake_hub(vec![], 0);
+        let dir = tmpdir("companion-kept");
+        std::fs::write(dir.join("mtp.safetensors"), b"draft-head").unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let other = Source {
+            hub: &hub,
+            repo_id: "org/other",
+            revision: Some("bbbb"),
+            subfolder: None,
+        };
+        let sizes = std::collections::HashMap::from([("mtp.safetensors".to_string(), 10u64)]);
+        fetch_companion(
+            &reqwest::Client::new(),
+            &other,
+            &["mtp.safetensors".into()],
+            &dir,
+            "org/model",
+            Some(&sizes),
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("mtp.safetensors")).unwrap(),
+            b"draft-head"
+        );
+        assert!(server.join().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_refusal_for_want_of_a_login_says_what_to_do() {
+        for status in [
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::FORBIDDEN,
+        ] {
+            let msg = hub_refusal(status, "org/gated")
+                .expect("a login refusal")
+                .to_string();
+            assert!(
+                msg.contains("org/gated") && msg.contains("HF_TOKEN"),
+                "{msg}"
+            );
+            assert!(msg.contains("https://huggingface.co/org/gated"), "{msg}");
+            assert!(msg.contains("hf auth login"), "{msg}");
+        }
+        assert!(hub_refusal(reqwest::StatusCode::NOT_FOUND, "org/repo").is_none());
+        assert!(hub_refusal(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "org/repo").is_none());
+    }
+
+    /// An environment for the token lookup that holds `vars` and nothing else.
+    fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |key| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    fn put(dir: &Path, rel: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// The default place `hf auth login` writes to, under a home directory.
+    const LOGIN_FILE: &str = ".cache/huggingface/token";
+
+    #[test]
+    fn a_token_in_the_environment_beats_the_file() {
+        let home = tmpdir("token-env-wins");
+        put(&home, LOGIN_FILE, b"hf_file\n");
+        let token = |vars: &[(&str, &str)]| hub_token_from(&env_of(vars), Some(&home));
+
+        assert_eq!(
+            token(&[("HF_TOKEN", "hf_env")]),
+            Some(("hf_env".into(), TokenSource::Env("HF_TOKEN")))
+        );
+        assert_eq!(
+            token(&[("HUGGING_FACE_HUB_TOKEN", " hf_legacy \n")]),
+            Some((
+                "hf_legacy".into(),
+                TokenSource::Env("HUGGING_FACE_HUB_TOKEN")
+            ))
+        );
+        // `HF_TOKEN` is the one `huggingface_hub` reads first.
+        assert_eq!(
+            token(&[
+                ("HUGGING_FACE_HUB_TOKEN", "hf_legacy"),
+                ("HF_TOKEN", "hf_env")
+            ])
+            .map(|(t, _)| t),
+            Some("hf_env".to_owned())
+        );
+    }
+
+    /// An app opened from Finder has no variable of the shell's, only the file `hf auth login`
+    /// wrote: the download of a gated repository must still carry that login.
+    #[test]
+    fn a_token_file_is_read_when_the_environment_has_none() {
+        let home = tmpdir("token-file-read");
+        let path = put(&home, LOGIN_FILE, b"hf_file\n");
+
+        assert_eq!(
+            hub_token_from(&env_of(&[]), Some(&home)),
+            Some(("hf_file".into(), TokenSource::File(path.clone())))
+        );
+        // A blank variable is unset, not a token.
+        assert_eq!(
+            hub_token_from(&env_of(&[("HF_TOKEN", "  \n")]), Some(&home)),
+            Some(("hf_file".into(), TokenSource::File(path)))
+        );
+        // No file, no variable: anonymous.
+        assert_eq!(
+            hub_token_from(&env_of(&[]), Some(&tmpdir("token-none"))),
+            None
+        );
+        assert_eq!(hub_token_from(&env_of(&[]), None), None);
+    }
+
+    #[test]
+    fn the_token_file_is_found_where_huggingface_hub_looks() {
+        let root = tmpdir("token-file-places");
+        let at = |rel: &str| put(&root, rel, rel.as_bytes());
+        let explicit = at("explicit/token-file");
+        at("hf-home/token");
+        at("xdg/huggingface/token");
+        at("home/.cache/huggingface/token");
+        let path = |p: &Path| root.join(p).to_string_lossy().into_owned();
+        let which = |vars: &[(&str, String)]| {
+            let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            hub_token_from(&env_of(&vars), Some(&root.join("home")))
+                .map(|(t, _)| t)
+                .unwrap_or_default()
+        };
+        let hf_home = ("HF_HOME", path(Path::new("hf-home")));
+        let xdg = ("XDG_CACHE_HOME", path(Path::new("xdg")));
+        let token_path = ("HF_TOKEN_PATH", explicit.to_string_lossy().into_owned());
+
+        assert_eq!(
+            which(&[token_path.clone(), hf_home.clone(), xdg.clone()]),
+            "explicit/token-file"
+        );
+        assert_eq!(which(&[hf_home.clone(), xdg.clone()]), "hf-home/token");
+        assert_eq!(which(&[xdg]), "xdg/huggingface/token");
+        assert_eq!(which(&[]), "home/.cache/huggingface/token");
+        // A relative path names a different file for a program that runs in `/`: not used.
+        assert_eq!(
+            which(&[("HF_HOME", "hf-home".to_owned())]),
+            "home/.cache/huggingface/token"
+        );
+    }
+
+    /// What is in the file reaches the request header, and a file that is not a token would
+    /// break that header and with it every download, public models included.
+    #[test]
+    fn a_token_file_that_is_not_a_token_is_ignored() {
+        let root = tmpdir("token-file-garbage");
+        let read = |name: &str, bytes: &[u8]| read_token_file(&put(&root, name, bytes));
+
+        assert_eq!(read("ok", b"hf_ok").as_deref(), Some("hf_ok"));
+        assert_eq!(read("crlf", b"hf_ok\r\n").as_deref(), Some("hf_ok"));
+        let longest = "a".repeat(512);
+        assert_eq!(
+            read("longest", format!("{longest}\n").as_bytes()).as_deref(),
+            Some(longest.as_str())
+        );
+        for (name, bytes) in [
+            ("empty", &b""[..]),
+            ("blank", b"  \n\n"),
+            ("space", b"hf_a hf_b"),
+            ("two-lines", b"hf_a\nhf_b"),
+            ("not-ascii", "hf_\u{e9}".as_bytes()),
+            ("binary", &[0, 159, 146, 150][..]),
+            ("too-long", "a".repeat(513).as_bytes()),
+        ] {
+            assert_eq!(read(name, bytes), None, "{name}");
+        }
+        std::fs::create_dir_all(root.join("a-directory")).unwrap();
+        assert_eq!(read_token_file(&root.join("a-directory")), None);
+        assert_eq!(read_token_file(&root.join("missing")), None);
+    }
+
+    /// Serves one connection with `reply` and returns the head of the request it got.
+    fn serve_once(reply: String) -> (std::net::SocketAddr, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            while started.elapsed() < std::time::Duration::from_secs(5) {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    sock.set_nonblocking(false).unwrap();
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).unwrap();
+                    sock.write_all(reply.as_bytes()).unwrap();
+                    return String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            String::new()
+        });
+        (addr, handle)
+    }
+
+    const OK_BODY: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+    /// The token a login left in the file goes to the Hub as a bearer; the Hub sends big files
+    /// to another host, and the token must not follow it there.
+    #[tokio::test]
+    async fn a_token_from_the_file_goes_to_the_hub_and_not_past_a_redirect_to_another_host() {
+        let home = tmpdir("token-file-bearer");
+        put(&home, LOGIN_FILE, b"hf_secret_from_file\n");
+        let (token, source) = hub_token_from(&env_of(&[]), Some(&home)).unwrap();
+        assert!(matches!(source, TokenSource::File(_)), "{source:?}");
+
+        let (cdn, cdn_head) = serve_once(OK_BODY.to_owned());
+        // `localhost` is another host than `127.0.0.1`, as the Hub's CDN is than the Hub.
+        let (hub, hub_head) = serve_once(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/blob\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            cdn.port()
+        ));
+        let client = hf_client_with(Some(&token), None).unwrap();
+        let body = client
+            .get(format!("http://{hub}/file"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "ok");
+
+        let hub_head = hub_head.join().unwrap();
+        assert!(
+            hub_head.contains("authorization: bearer hf_secret_from_file"),
+            "{hub_head}"
+        );
+        let cdn_head = cdn_head.join().unwrap();
+        assert!(cdn_head.starts_with("get /blob"), "{cdn_head}");
+        assert!(
+            !cdn_head.contains("authorization") && !cdn_head.contains("hf_secret"),
+            "the token followed the redirect to another host: {cdn_head}"
+        );
+    }
+
+    /// Serves each path of `routes` with its raw reply (any other path with 404), for `n`
+    /// connections or until three seconds pass without one; returns the request heads.
+    fn serve_paths(
+        routes: Vec<(&'static str, String)>,
+        n: usize,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hub = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            let mut idle = std::time::Instant::now();
+            while heads.len() < n && idle.elapsed() < std::time::Duration::from_secs(3) {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                idle = std::time::Instant::now();
+                sock.set_nonblocking(false).unwrap();
+                let mut buf = [0u8; 4096];
+                let got = sock.read(&mut buf).unwrap();
+                let head = String::from_utf8_lossy(&buf[..got]).to_lowercase();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let reply = routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map(|(_, r)| r.clone())
+                    .unwrap_or_else(|| STATUS_404.to_owned());
+                sock.write_all(reply.as_bytes()).unwrap();
+                heads.push(head);
+            }
+            heads
+        });
+        (hub, handle)
+    }
+
+    const STATUS_404: &str =
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    fn json_reply(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn status_reply(line: &str) -> String {
+        format!("HTTP/1.1 {line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    #[test]
+    fn what_the_hub_answers_says_what_the_login_may_do() {
+        use reqwest::StatusCode as S;
+        let table = [
+            (Some(S::OK), true, AccessState::Allowed),
+            (Some(S::OK), false, AccessState::Allowed),
+            // No login: the Hub asks for one, as 401 or as 403.
+            (Some(S::UNAUTHORIZED), false, AccessState::NoToken),
+            (Some(S::FORBIDDEN), false, AccessState::NoToken),
+            // A login the Hub does not know, and one that has not accepted the terms.
+            (Some(S::UNAUTHORIZED), true, AccessState::InvalidToken),
+            (Some(S::FORBIDDEN), true, AccessState::TermsNotAccepted),
+            (Some(S::NOT_FOUND), true, AccessState::NotFound),
+            (Some(S::BAD_GATEWAY), true, AccessState::Unreachable),
+            (Some(S::TOO_MANY_REQUESTS), false, AccessState::Unreachable),
+            (None, true, AccessState::Unreachable),
+        ];
+        for (status, has_token, want) in table {
+            assert_eq!(
+                access_state(status, has_token),
+                want,
+                "{status:?} {has_token}"
+            );
+        }
+    }
+
+    /// The probe asks for the `config.json` the download would read, at its commit and folder,
+    /// and a login whose account has accepted the terms is told so with its account name.
+    #[tokio::test]
+    async fn an_account_that_may_download_is_told_so_with_its_name() {
+        let (hub, heads) = serve_paths(
+            vec![
+                (
+                    "/org/gated/resolve/aaaa/folder/config.json",
+                    status_reply("200 OK"),
+                ),
+                (
+                    "/api/whoami-v2",
+                    json_reply(r#"{"name":"alice","type":"user"}"#),
+                ),
+            ],
+            2,
+        );
+        let client = hf_client_with(Some("hf_test"), None).unwrap();
+        let source = TokenSource::Env("HF_TOKEN");
+        let access = hub_access_from(
+            &client,
+            &hub,
+            "org/gated",
+            Some("aaaa"),
+            Some("folder"),
+            Some(&source),
+        )
+        .await;
+        assert_eq!(
+            access,
+            HubAccess {
+                state: AccessState::Allowed,
+                account: Some("alice".into()),
+                token_source: Some("HF_TOKEN".into()),
+            }
+        );
+        let heads = heads.join().unwrap();
+        assert!(
+            heads[0].starts_with("head /org/gated/resolve/aaaa/folder/config.json"),
+            "{heads:?}"
+        );
+        assert!(
+            heads
+                .iter()
+                .all(|h| h.contains("authorization: bearer hf_test")),
+            "{heads:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_login_the_hub_turns_away_is_told_which_way() {
+        let probe = |reply: &'static str, token: Option<&'static str>| async move {
+            let (hub, heads) = serve_paths(
+                vec![("/org/gated/resolve/main/config.json", status_reply(reply))],
+                1,
+            );
+            let client = hf_client_with(token, None).unwrap();
+            let source =
+                token.map(|_| TokenSource::File("/home/u/.cache/huggingface/token".into()));
+            let access =
+                hub_access_from(&client, &hub, "org/gated", None, None, source.as_ref()).await;
+            let _ = heads.join();
+            access
+        };
+        let anonymous = probe("401 Unauthorized", None).await;
+        assert_eq!(anonymous.state, AccessState::NoToken);
+        assert_eq!((anonymous.account, anonymous.token_source), (None, None));
+
+        let refused = probe("401 Unauthorized", Some("hf_old")).await;
+        assert_eq!(refused.state, AccessState::InvalidToken);
+
+        let not_accepted = probe("403 Forbidden", Some("hf_ok")).await;
+        assert_eq!(not_accepted.state, AccessState::TermsNotAccepted);
+        assert_eq!(
+            not_accepted.token_source.as_deref(),
+            Some("/home/u/.cache/huggingface/token")
+        );
+
+        assert_eq!(
+            probe("404 Not Found", Some("hf_ok")).await.state,
+            AccessState::NotFound
+        );
+    }
+
+    /// A Hub that is not there is an answer, not an error that blanks the card.
+    #[tokio::test]
+    async fn a_hub_that_does_not_answer_is_unreachable() {
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let client = hf_client_with(None, Some(std::time::Duration::from_secs(2))).unwrap();
+        let access = hub_access_from(&client, &closed, "org/gated", None, None, None).await;
+        assert_eq!(access.state, AccessState::Unreachable);
+    }
+
+    #[tokio::test]
+    async fn without_a_token_a_request_to_the_hub_carries_no_authorization() {
+        let (hub, head) = serve_once(OK_BODY.to_owned());
+        let client = hf_client_with(None, None).unwrap();
+        client
+            .get(format!("http://{hub}/file"))
+            .send()
+            .await
+            .unwrap();
+        let head = head.join().unwrap();
+        assert!(head.starts_with("get /file"), "{head}");
+        assert!(!head.contains("authorization"), "{head}");
     }
 
     #[test]

@@ -18,6 +18,7 @@
     type DoctorReport,
     type Catalog,
     type RecommendedModel,
+    type HubAccess,
     type SystemInfo,
     type FlashNextSettings,
     type FlashNextStatus,
@@ -26,6 +27,7 @@
     type MemoryUsage,
     type CorsMode,
   } from "./lib/api";
+  import { open as openExternal } from "@tauri-apps/plugin-shell";
   import EnvOverrides from "./lib/EnvOverrides.svelte";
   import FlashNextCard from "./lib/FlashNextCard.svelte";
   import MemoryCalculator from "./lib/MemoryCalculator.svelte";
@@ -180,6 +182,58 @@
   };
   let memoryUsage = $state<MemoryUsage | null>(null);
   let selectedRecommend = $state<string>("");
+
+  // A gated model (its repository asks for terms to be accepted) is checked with the Hub when it
+  // is selected: no login, a login the Hub refuses, an account that has not accepted the terms, or
+  // fine. `result` is null while the Hub is being asked.
+  let access = $state<{ id: string; result: HubAccess | null } | null>(null);
+  let accessSeq = 0;
+  async function checkAccess(id: string) {
+    const seq = ++accessSeq;
+    access = { id, result: null };
+    let result: HubAccess;
+    try {
+      result = await api.checkModelAccess(id);
+    } catch {
+      result = { state: "unreachable", account: null, token_source: null };
+    }
+    // A newer check (another model, or Check again) has replaced this one.
+    if (seq === accessSeq) access = { id, result };
+  }
+  let selectedRow = $derived(catalog.recommended.find((x) => x.id === selectedRecommend));
+  $effect(() => {
+    const row = selectedRow;
+    if (row?.gated) {
+      void checkAccess(row.id);
+    } else {
+      accessSeq++;
+      access = null;
+    }
+  });
+  // The terms are accepted in a browser: come back to the window and the answer is asked again.
+  $effect(() => {
+    const recheck = () => {
+      const row = selectedRow;
+      if (row?.gated && access?.result && access.result.state !== "allowed") {
+        void checkAccess(row.id);
+      }
+    };
+    window.addEventListener("focus", recheck);
+    return () => window.removeEventListener("focus", recheck);
+  });
+  // The download cannot work until the login is right; a Hub that did not answer does not block it.
+  let accessBlocksDownload = $derived(
+    selectedRow?.gated === true &&
+      (access?.result === null ||
+        access?.result?.state === "no_token" ||
+        access?.result?.state === "invalid_token" ||
+        access?.result?.state === "terms_not_accepted"),
+  );
+  function openHub(path: string) {
+    openExternal(`https://huggingface.co${path}`).catch((e) => {
+      statusMessage = String(e);
+    });
+  }
 
   // Set of repo ids whose local SHA differs from HF Hub `main` — driven by
   // `api.checkModelUpdates(...)` after every model-list refresh. Drives the
@@ -1815,7 +1869,7 @@
         {#each availableRecommended as r}
           {@const fits = recFits(r)}
           <option value={r.id}>
-            {fits ? "" : "⚠ "}{r.label} · {r.approx_size_gb}GB · ≥{r.min_ram_gb}GB RAM
+            {fits ? "" : "⚠ "}{r.gated ? "🔒 " : ""}{r.label} · {r.approx_size_gb}GB · ≥{r.min_ram_gb}GB RAM
           </option>
         {/each}
         {#if availableRecommended.length === 0}
@@ -1825,12 +1879,54 @@
       <button
         class="primary"
         onclick={startDownload}
-        disabled={!selectedRecommend}
+        disabled={!selectedRecommend || accessBlocksDownload}
+        title={accessBlocksDownload ? t("models.access.downloadBlocked") : ""}
       >{t("action.download")}</button>
     </div>
     {#if selectedRecommend}
       {@const r = catalog.recommended.find((x) => x.id === selectedRecommend)}
       {#if r}
+        {#if r.gated}
+          <div class="mt-1.5 text-[11px]">
+            <span class="text-warn" title={t("models.access.badgeTitle")}>{t("models.access.badge")}</span>
+          </div>
+        {/if}
+        {#if r.gated && access?.id === r.id}
+          {@const res = access.result}
+          <div class="mt-2 flex flex-col gap-1.5 rounded-md border border-border bg-panel-2 px-3 py-2 text-[11px] leading-normal">
+            {#if res === null}
+              <div class="dim">{t("models.access.checking")}</div>
+            {:else}
+              {#if res.state === "allowed"}
+                <div class="text-ok">{t("models.access.allowed")}</div>
+              {:else if res.state === "no_token"}
+                <div class="text-warn">{t("models.access.noToken")}</div>
+              {:else if res.state === "invalid_token"}
+                <div class="text-err">{t("models.access.invalidToken")}</div>
+              {:else if res.state === "terms_not_accepted"}
+                <div class="text-warn">{t("models.access.termsNotAccepted")}</div>
+              {:else if res.state === "not_found"}
+                <div class="text-warn">{t("models.access.notFound")}</div>
+              {:else}
+                <div class="dim">{t("models.access.unreachable")}</div>
+              {/if}
+              {#if res.account || res.token_source}
+                <div class="dim mono">
+                  {#if res.account}{t("models.access.account")} <b class="text-text">{res.account}</b>{/if}
+                  {#if res.account && res.token_source} · {/if}
+                  {#if res.token_source}{t("models.access.tokenFrom")} {res.token_source}{/if}
+                </div>
+              {/if}
+              <div class="flex flex-wrap gap-2">
+                {#if res.state !== "allowed"}
+                  <button onclick={() => openHub("/settings/tokens")}>{t("models.access.createToken")}</button>
+                {/if}
+                <button onclick={() => openHub(`/${r.id}`)}>{t("models.access.openModelPage")}</button>
+                <button onclick={() => void checkAccess(r.id)}>{t("models.access.recheck")}</button>
+              </div>
+            {/if}
+          </div>
+        {/if}
         <div class="dim mt-1.5 text-[11px] leading-normal">{r.notes}</div>
       {/if}
     {/if}

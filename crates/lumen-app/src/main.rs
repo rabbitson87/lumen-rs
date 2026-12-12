@@ -16,34 +16,24 @@ use state::AppState;
 use tauri::Manager;
 
 fn main() {
-    // Surface HF_TOKEN detection at startup so users who configured one
-    // can see it took effect (no token value is logged — only its
-    // presence + source env var). Token unlocks gated HF repos and
-    // raises the anonymous rate limit ceiling for periodic update checks.
-    let hf_token_src = if std::env::var("HF_TOKEN")
-        .ok()
-        .filter(|t| !t.trim().is_empty())
-        .is_some()
-    {
-        Some("HF_TOKEN")
-    } else if std::env::var("HUGGING_FACE_HUB_TOKEN")
-        .ok()
-        .filter(|t| !t.trim().is_empty())
-        .is_some()
-    {
-        Some("HUGGING_FACE_HUB_TOKEN")
-    } else {
-        None
-    };
-    match hf_token_src {
-        Some(name) => {
+    // Surface the Hub token at startup so users who configured one can see it took effect (no
+    // token value is logged: only where it came from). A token unlocks gated HF repos and raises
+    // the anonymous rate limit ceiling for periodic update checks.
+    match models::hub_token().map(|(_, source)| source) {
+        Some(models::TokenSource::Env(name)) => {
             eprintln!(
                 "[lumen-app] HuggingFace token detected via ${name} — gated repos accessible"
             );
         }
+        Some(models::TokenSource::File(path)) => {
+            eprintln!(
+                "[lumen-app] HuggingFace token read from {} (hf auth login) — gated repos accessible",
+                path.display()
+            );
+        }
         None => {
             eprintln!(
-                "[lumen-app] no HuggingFace token configured (HF_TOKEN / HUGGING_FACE_HUB_TOKEN); anonymous HF access only — gated repos will 401"
+                "[lumen-app] no HuggingFace token configured (HF_TOKEN / HUGGING_FACE_HUB_TOKEN, or `hf auth login`); anonymous HF access only — gated repos will 401"
             );
         }
     }
@@ -85,6 +75,7 @@ fn main() {
             commands::delete_model,
             commands::download_model,
             commands::check_model_updates,
+            commands::check_model_access,
             commands::get_launch_at_login,
             commands::set_launch_at_login,
             commands::start_server,

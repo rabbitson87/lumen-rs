@@ -295,13 +295,24 @@ pub async fn download_model(
             let _ = app_emit.emit("lumen://download", p);
         }
     });
-    let revision = state
-        .catalog
-        .lock()
-        .await
-        .pinned_revision(&repo_id)
-        .map(str::to_owned);
-    let res = models::download(&dir, &repo_id, revision.as_deref(), files, tx).await;
+    let (revision, subfolder, companion) = {
+        let cat = state.catalog.lock().await;
+        (
+            cat.pinned_revision(&repo_id).map(str::to_owned),
+            cat.subfolder(&repo_id).map(str::to_owned),
+            cat.companion(&repo_id).cloned(),
+        )
+    };
+    let res = models::download(
+        &dir,
+        &repo_id,
+        revision.as_deref(),
+        subfolder.as_deref(),
+        companion.as_ref(),
+        files,
+        tx,
+    )
+    .await;
     let _ = pump.await;
     // Successful (re-)download clears the outdated flag — the SHA marker we
     // just wrote inside the download is the new ground truth.
@@ -309,6 +320,27 @@ pub async fn download_model(
         state.outdated_models.lock().await.remove(&repo_id);
     }
     res.map(|_| ()).map_err(err)
+}
+
+/// Whether this machine's Hugging Face login may download a catalog model, asked of the Hub: the
+/// card of a gated model shows the answer before the download starts (no token, a token the Hub
+/// refuses, an account that has not accepted the terms, or fine). Never fails the screen: a Hub
+/// that cannot be reached is an answer too.
+#[tauri::command]
+pub async fn check_model_access(
+    state: State<'_, AppState>,
+    repo_id: String,
+) -> CmdResult<models::HubAccess> {
+    let (revision, subfolder) = {
+        let cat = state.catalog.lock().await;
+        (
+            cat.pinned_revision(&repo_id).map(str::to_owned),
+            cat.subfolder(&repo_id).map(str::to_owned),
+        )
+    };
+    models::check_access(&repo_id, revision.as_deref(), subfolder.as_deref())
+        .await
+        .map_err(err)
 }
 
 /// Check each provided installed model against its HF Hub `main` commit SHA,
@@ -344,8 +376,9 @@ pub async fn check_model_updates(
 
     // 8s timeout — anonymous HF API replies in <200ms; if we hit the cap
     // something is wrong with the network and we'd rather skip the update
-    // check than wedge the UI. `hf_client` attaches HF_TOKEN automatically
-    // when set, so private/gated repos work for users who configured one.
+    // check than wedge the UI. `hf_client` attaches the Hub token automatically
+    // (`HF_TOKEN`, or the file `hf auth login` writes), so private/gated repos work for users who
+    // configured one.
     let client =
         models::hf_client(Some(std::time::Duration::from_secs(8))).map_err(|e| e.to_string())?;
 

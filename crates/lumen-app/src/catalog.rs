@@ -37,11 +37,29 @@ pub struct RecommendedModel {
     /// The commit to download and to check for updates against, instead of `main`.
     #[serde(default)]
     pub revision: Option<String>,
+    /// The folder of the repository that is this model, when the repository holds several builds.
+    #[serde(default)]
+    pub subfolder: Option<String>,
+    /// A file of another repository that is downloaded into the model's folder with the model.
+    #[serde(default)]
+    pub companion: Option<Companion>,
+    /// The repository asks for its terms to be accepted: the card is marked, and the login is
+    /// checked with the Hub before the download.
+    #[serde(default)]
+    pub gated: bool,
     pub family: ModelFamily,
     pub label: String,
     pub approx_size_gb: u32,
     pub min_ram_gb: u32,
     pub notes: String,
+}
+
+/// One file of a Hugging Face repository, at one commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Companion {
+    pub repo: String,
+    pub revision: String,
+    pub file: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +144,22 @@ impl Catalog {
             .and_then(|r| r.revision.as_deref())
     }
 
+    /// The folder of `repo_id` that a catalog row downloads as the model, when it is one.
+    pub fn subfolder(&self, repo_id: &str) -> Option<&str> {
+        self.recommended
+            .iter()
+            .find(|r| r.id == repo_id)
+            .and_then(|r| r.subfolder.as_deref())
+    }
+
+    /// The file of another repository that a catalog row downloads into `repo_id`'s folder.
+    pub fn companion(&self, repo_id: &str) -> Option<&Companion> {
+        self.recommended
+            .iter()
+            .find(|r| r.id == repo_id)
+            .and_then(|r| r.companion.as_ref())
+    }
+
     /// Find a text-to-image model entry by id (exact or trailing-component).
     pub fn find_image_model(&self, id: &str) -> Option<&RecommendedImageModel> {
         let suffix = id.rsplit('/').next().unwrap_or(id);
@@ -192,5 +226,30 @@ mod tests {
         // A local folder that only shares the name is not that commit.
         assert_eq!(cat.pinned_revision("other/pinned"), None);
         assert_eq!(cat.pinned_revision("pinned"), None);
+    }
+
+    /// The server serializes a row's companion as `{repo, revision, file}`; the app takes it along
+    /// for that row's id only.
+    #[test]
+    fn a_row_names_the_file_of_another_repo_it_takes_along() {
+        let cat: Catalog = serde_json::from_str(
+            r#"{"families": [], "recommended": [
+                {"id": "org/with", "companion": {"repo": "org/other", "revision": "b2c422f3",
+                 "file": "mtp.safetensors"}, "family": "inkling2", "label": "",
+                 "approx_size_gb": 1, "min_ram_gb": 1, "notes": ""},
+                {"id": "org/without", "family": "inkling2", "label": "",
+                 "approx_size_gb": 1, "min_ram_gb": 1, "notes": ""}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cat.companion("org/with"),
+            Some(&Companion {
+                repo: "org/other".into(),
+                revision: "b2c422f3".into(),
+                file: "mtp.safetensors".into(),
+            })
+        );
+        assert_eq!(cat.companion("org/without"), None);
+        assert_eq!(cat.companion("other/with"), None);
     }
 }

@@ -62,6 +62,27 @@ export const en: Record<string, string> = {
   "models.thisMac.overflow": "— models over this size are marked.",
   "models.picker.placeholder": "— pick a recommended model —",
   "models.picker.allDownloaded": "all recommended already downloaded",
+  "models.access.badge": "🔒 Terms required",
+  "models.access.badgeTitle":
+    "Gated on Hugging Face: accept the terms on the model's page, with the account you download with",
+  "models.access.checking": "Checking your Hugging Face login…",
+  "models.access.allowed": "✓ Ready — this login may download it.",
+  "models.access.account": "account",
+  "models.access.tokenFrom": "token from",
+  "models.access.noToken":
+    "This model's repository is gated, and the app has no Hugging Face login. Log in with `hf auth login` (the app reads the token file it writes), or start the app with a token in HF_TOKEN. Then accept the terms on the model page.",
+  "models.access.invalidToken":
+    "Hugging Face did not accept the token the app found. It may be revoked or expired: create a new one and log in again.",
+  "models.access.termsNotAccepted":
+    "The login works, but this account has not accepted the model's terms yet (or the publisher has not approved the request). Accept them on the model page, then check again.",
+  "models.access.notFound":
+    "Hugging Face has no such file for this login (a private repository looks like this). Open the model page to see why.",
+  "models.access.unreachable":
+    "Could not reach Hugging Face to check. You can still try the download.",
+  "models.access.createToken": "Create a token",
+  "models.access.openModelPage": "Open the model page",
+  "models.access.recheck": "Check again",
+  "models.access.downloadBlocked": "Log in and accept the terms first (see below)",
   "models.broken.label": "⚠ Incomplete download — re-download required before use",
   "models.downloading.label": "⬇ Downloading…",
   "models.outdated.label": "⚠ Newer weights available on Hub — update required before use",
