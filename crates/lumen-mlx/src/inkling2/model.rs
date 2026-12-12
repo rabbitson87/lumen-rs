@@ -41,7 +41,7 @@ use crate::qwen3_5_moe::NativeWeights;
 
 /// MLX's NVFP4 tensor scale is the expert's amax; the source scale is `global_scale / (6 * 448)`,
 /// applied after the matmul so the packed codes and E4M3 block scales stay as stored.
-const NVFP4_DENOMINATOR: f32 = 448.0 * 6.0;
+pub(super) const NVFP4_DENOMINATOR: f32 = 448.0 * 6.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct LoadOptions {
@@ -1733,20 +1733,14 @@ impl Inkling2Model {
     /// on this thread.
     pub fn load(dir: &Path, options: LoadOptions) -> Result<Self> {
         let args = TextArgs::load(dir)?;
-        let config: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join("config.json")).context("read config.json")?,
-        )?;
-        let block = config
-            .get("quantization")
-            .and_then(serde_json::Value::as_object)
-            .context("config.json has no quantization block")?;
-        let block: std::collections::BTreeMap<String, serde_json::Value> =
-            block.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let quant = QuantTable::from_block(&block)?;
+        // The tensors under the names below, and the quantization block that describes them: read
+        // as they are in the layout this loader was written for, translated in the other.
+        let checkpoint = super::layout::open_text(dir, &args)?;
+        let quant = QuantTable::from_block(&checkpoint.quant_block)?;
         let schedule = args.layer_schedule()?;
 
         let mut bag = Bag {
-            weights: NativeWeights::load_dir(dir)?,
+            weights: checkpoint.weights,
             used: Vec::new(),
         };
         let (h, vocab) = (args.hidden_size as i32, args.vocab_size as i32);

@@ -15,7 +15,6 @@ use mlx_rs::{Array, Dtype};
 use serde::Deserialize;
 
 use super::pixels::PreparedImage;
-use crate::qwen3_5_moe::NativeWeights;
 
 const CHANNELS: i32 = 3;
 
@@ -205,7 +204,7 @@ impl VisionTower {
         let config =
             std::fs::read_to_string(dir.join("config.json")).context("read config.json")?;
         let args = VisionArgs::from_config_str(&config)?;
-        let weights = NativeWeights::load_dir(dir)?;
+        let weights = super::layout::open_vision(dir)?;
         let tower = Self::build(args, &mut |name, shape| {
             let a = weights.require(name)?.clone();
             ensure!(

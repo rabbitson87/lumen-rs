@@ -32,6 +32,8 @@ mod expert_kernel;
 #[cfg(feature = "mlx-native")]
 mod fused;
 #[cfg(feature = "mlx-native")]
+mod layout;
+#[cfg(feature = "mlx-native")]
 mod loop_kernel;
 mod manifest;
 #[cfg(feature = "mlx-native")]

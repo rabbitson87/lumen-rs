@@ -39,16 +39,16 @@ pub struct QuantSpec {
 }
 
 impl QuantSpec {
-    /// Accepted: nvfp4 with 4 bits and group 16; affine with 4 or 8 bits and group 64.
+    /// Accepted: nvfp4 with 4 bits and group 16; affine with 4, 6 or 8 bits and group 64.
     fn new(what: &str, mode: QuantMode, bits: u32, group_size: u32) -> Result<Self> {
         let accepted = match mode {
             QuantMode::Nvfp4 => bits == 4 && group_size == 16,
-            QuantMode::Affine => matches!(bits, 4 | 8) && group_size == 64,
+            QuantMode::Affine => matches!(bits, 4 | 6 | 8) && group_size == 64,
         };
         ensure!(
             accepted,
             "{what}: {} with {bits} bits and group_size {group_size} is not accepted \
-             (nvfp4: 4 bits, group 16; affine: 4 or 8 bits, group 64)",
+             (nvfp4: 4 bits, group 16; affine: 4, 6 or 8 bits, group 64)",
             mode.name()
         );
         Ok(Self {
@@ -313,8 +313,11 @@ mod tests {
     fn only_the_accepted_mode_and_bit_group_pairs_are_taken() {
         let ok = |mode, bits, group| QuantSpec::new("t", mode, bits, group).is_ok();
         assert!(ok(QuantMode::Affine, 4, 64) && ok(QuantMode::Affine, 8, 64));
+        // The mlx-vlm build of the model keeps its embedding at 6 bits.
+        assert!(ok(QuantMode::Affine, 6, 64));
         assert!(ok(QuantMode::Nvfp4, 4, 16));
         assert!(!ok(QuantMode::Affine, 2, 64) && !ok(QuantMode::Affine, 4, 32));
+        assert!(!ok(QuantMode::Affine, 5, 64) && !ok(QuantMode::Affine, 7, 64));
         assert!(!ok(QuantMode::Nvfp4, 8, 16) && !ok(QuantMode::Nvfp4, 4, 64));
     }
 
