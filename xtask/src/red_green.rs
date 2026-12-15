@@ -3103,6 +3103,114 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "gemma4-shed-ignores-the-cover",
+        symptom: "Gemma 4 let go of a prefix snapshot when asked whatever the overage: a prompt too large for the machine anyway cost the warm cache and was refused all the same",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
+            find: "if !active.is_some_and(|a| retained::could_cover(overage, a, weights)) {",
+            replace: "if false { // defect: whatever the overage",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::guard_tests::a_step_that_could_not_cover_the_overage_lets_go_of_nothing",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-shed-takes-the-newest-snapshot",
+        symptom: "Gemma 4 gave up the snapshot used last instead of the one used longest ago, so the conversation the next request continues was the first to go and every older one stayed",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
+            find: ".min_by_key(|(_, e)| e.last_access)",
+            replace: ".max_by_key(|(_, e)| e.last_access) // defect: the newest, not the coldest",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::guard_tests::the_older_snapshots_go_coldest_first_and_the_newest_stays",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-older-points-take-the-newest",
+        symptom: "Gemma 4's first step of letting go gave up every snapshot including the newest, so the cheap step cost the conversation too and the second step had nothing left to be worth its cost",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
+            find: "Shed::OlderPoints => 1,",
+            replace: "Shed::OlderPoints => 0, // defect: the newest goes too",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::guard_tests::the_older_snapshots_go_coldest_first_and_the_newest_stays",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-weight-files-stay-in-the-resident",
+        symptom: "the Gemma 4 guard counted the weight files' size as resident for good, though the files hold a vision tower a text request never loads: every prompt was predicted 1.1 GB heavier than it is, and one near the limit was refused with room to spare",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
+            find: "        if active < weight_file_bytes / 2 {\n            weight_file_bytes\n        } else {\n            active\n        }",
+            replace: "        active.max(weight_file_bytes) // defect: the files stand in for good",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::guard_tests::what_is_in_use_stands_for_the_weights_once_they_are_mapped",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-peak-model-counts-every-layer",
+        symptom: "the Gemma 4 prediction counted K and V for every prompt token in all 30 layers, though 25 of them keep a window: the kept bytes a token came out six times too large and a long prompt was refused that the machine would have served",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
+            find: ".filter(|k| k.is_full())",
+            replace: ".filter(|_| true) // defect: sliding layers count too",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::guard_tests::the_kept_bytes_a_token_come_off_the_full_attention_layers_alone",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-fixed-part-borrowed-from-qwen",
+        symptom: "the Gemma 4 prediction used the Qwen checkpoints' 100 MB a layer for one chunk's activations where Gemma 4 measures 34-43 MB: every prediction was 1.7 GB over the high-water mark the real prefill reached",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/prefill_budget.rs",
+            find: "pub const GEMMA4_FIXED_BYTES_PER_LAYER: u64 = 45_000_000;",
+            replace: "pub const GEMMA4_FIXED_BYTES_PER_LAYER: u64 = 100_000_000; // defect: Qwen's constant",
+        }],
+        guards: &[mlx_lib(
+            "prefill_budget::peak_model::the_prediction_covers_the_measured_peaks_closely",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-guard-has-no-prediction",
+        symptom: "the server asked the backend for a prefill's predicted peak and Gemma 4 answered none, so the guard never ran for it: a prompt too large for the machine went to Metal instead of being refused",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "Self::Gemma4(g) => g.prefill_peak(prompt_tokens),",
+            replace: "Self::Gemma4(_) => None, // defect: no prediction",
+        }],
+        guards: &[mlx_checkpoint(
+            "tests::the_guard_reaches_gemma_and_shedding_gives_back_what_the_snapshots_held",
+        )],
+        needs_checkpoint: true,
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-backend-not-asked-to-shed",
+        symptom: "the server asked the backend to let go of retained state and Gemma 4 answered no without looking, so its prefix snapshots were never given up for the guard and a prompt that would have fit was refused",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "Self::Gemma4(g) => g.shed(how, overage),",
+            replace: "Self::Gemma4(_) => false, // defect: never asked",
+        }],
+        guards: &[mlx_checkpoint(
+            "tests::the_guard_reaches_gemma_and_shedding_gives_back_what_the_snapshots_held",
+        )],
+        needs_checkpoint: true,
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
         name: "inkling2-vision-tower-runs-in-float32",
         symptom: "the vision tower's adapter used mlx-rs's `nn::gelu`, which writes its constants as float32 arrays and so turns a bfloat16 activation into float32: on the checkpoint's bfloat16 weights the whole tower ran in float32 after the first MLP, the features came out `Float32` and sat farther from the reference's bfloat16 run (cosine 0.99974 against 0.99988); a float32 replica cannot see it",
         revert: &[Mutation {

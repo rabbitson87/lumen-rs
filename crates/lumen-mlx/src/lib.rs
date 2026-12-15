@@ -2628,38 +2628,39 @@ impl MlxBackend {
         }
     }
 
-    /// Effective model max context, when the backend exposes a hard ceiling.
-    /// `Some(n)` means a prompt longer than `n` tokens can never be served
-    /// (the KV can't hold it; on MLX an over-ctx prefill OOM-aborts the
-    /// process), so the engine rejects such prompts up front. Gemma 4 reports
-    /// its `LUMEN_MAX_CTX`-capped value; Qwen3.5 returns `None` (its context is
-    /// not env-capped here, so only the operator prompt cap applies).
-    /// See [`MlxQwen35Backend::prefill_peak`] and `Inkling2Backend::prefill_peak`; `None` for
-    /// Gemma 4, which has no prediction.
+    /// A prefill of `prompt_tokens` against what the GPU keeps resident, as the model's shape
+    /// predicts it (see [`MlxQwen35Backend::prefill_peak`], `Inkling2Backend::prefill_peak` and
+    /// `Gemma4Backend::prefill_peak`); `None` where there is no prediction (the guard is off,
+    /// Flash-Next plans its own memory, the device's memory cannot be read).
     pub fn prefill_peak(&self, prompt_tokens: usize) -> Option<PrefillPeak> {
         match self {
             Self::Qwen35Family(m) => m.prefill_peak(prompt_tokens),
             #[cfg(feature = "mlx-native")]
             Self::Inkling2(b) => b.prefill_peak(prompt_tokens),
             #[cfg(feature = "mlx-native")]
-            Self::Gemma4(_) => None,
+            Self::Gemma4(g) => g.prefill_peak(prompt_tokens),
         }
     }
 
     /// Lets go of one unit of state a prefill of the next request would not have, for the caller
     /// to measure [`Self::prefill_peak`] again; whether anything was let go (see [`Sheddable`]).
-    /// A backend that answers `prefill_peak` needs an arm here; Gemma 4 has no prediction, so the
-    /// guard never asks it.
+    /// A backend that answers `prefill_peak` needs an arm here.
     pub fn shed_retained(&mut self, how: Shed, overage: u64) -> bool {
         match self {
             Self::Qwen35Family(m) => m.shed(how, overage),
             #[cfg(feature = "mlx-native")]
             Self::Inkling2(b) => b.shed(how, overage),
             #[cfg(feature = "mlx-native")]
-            Self::Gemma4(_) => false,
+            Self::Gemma4(g) => g.shed(how, overage),
         }
     }
 
+    /// Effective model max context, when the backend exposes a hard ceiling.
+    /// `Some(n)` means a prompt longer than `n` tokens can never be served
+    /// (the KV can't hold it; on MLX an over-ctx prefill OOM-aborts the
+    /// process), so the engine rejects such prompts up front. Gemma 4 reports
+    /// its `LUMEN_MAX_CTX`-capped value; Qwen3.5 returns `None` (its context is
+    /// not env-capped here, so only the operator prompt cap applies).
     pub fn max_context(&self) -> Option<usize> {
         match self {
             Self::Qwen35Family(m) => m.max_context(),
@@ -10461,6 +10462,110 @@ mod tests {
         );
         assert_eq!(m.session_count(), 1);
         m.drop_session("after");
+    }
+
+    /// What the prefill guard sees and lets go of on a real Gemma 4: the backend answers a
+    /// prediction at all (a `None` there is a guard that never runs), the snapshots a few long
+    /// turns leave behind hold memory, each step gives some back, and the next request still
+    /// answers (from nothing). `LUMEN_GEMMA4_MODEL_DIR` is the checkpoint folder.
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    #[ignore = "needs a real Gemma 4 checkpoint; set LUMEN_GEMMA4_MODEL_DIR"]
+    fn the_guard_reaches_gemma_and_shedding_gives_back_what_the_snapshots_held() {
+        let Ok(dir) = std::env::var("LUMEN_GEMMA4_MODEL_DIR") else {
+            return;
+        };
+        let active = || metal_memory::get_active_memory().expect("active memory") as u64;
+        let mut backend = MlxBackend::load(&dir).expect("load checkpoint");
+        let ask = |b: &mut MlxBackend, key: &str, system: String| {
+            b.as_gemma4_mut()
+                .expect("a Gemma 4 backend")
+                .chat_with_prefix_cache(
+                    &[
+                        ("system".to_string(), system),
+                        (
+                            "user".to_string(),
+                            "Name one primary color. One word.".to_string(),
+                        ),
+                    ],
+                    8,
+                    0.0,
+                    1.0,
+                    &SamplingOverrides::default(),
+                    false,
+                    key,
+                    &[],
+                    &chat_io::ResolvedToolChoice::Auto,
+                )
+                .expect("a Gemma turn")
+        };
+        // Weights map lazily: one short turn first, so what is measured against is the loaded model.
+        ask(&mut backend, "warm", "Be terse.".to_string());
+        backend.as_gemma4_mut().unwrap().drop_prefix_cache("warm");
+        let at_load = active();
+
+        let peak = backend
+            .prefill_peak(4096)
+            .expect("the guard predicts for Gemma 4");
+        assert!(!peak.exceeds(), "a 4K prompt on a quiet machine is refused");
+        assert!(
+            peak.resident >= at_load,
+            "resident {} B is under what is in use {at_load} B",
+            peak.resident
+        );
+
+        // Three keys, each a ~5K-token system prompt of its own: a snapshot (or two) each.
+        for i in 0..3 {
+            let filler = format!(
+                "Document {i}. {}",
+                "The quick brown fox jumps over the lazy dog. ".repeat(500)
+            );
+            ask(&mut backend, &format!("shed-{i}"), filler);
+        }
+        let held_count = backend.as_gemma4().unwrap().prefix_cache_count();
+        let held = active();
+        assert!(held_count >= 3, "snapshots were kept: {held_count}");
+        assert!(held > at_load, "snapshots hold memory: {held} vs {at_load}");
+
+        let mut steps = 0;
+        while backend.shed_retained(Shed::OlderPoints, 0) {
+            steps += 1;
+            assert!(steps <= held_count, "more steps than snapshots");
+        }
+        let after_older = active();
+        assert_eq!(
+            backend.as_gemma4().unwrap().prefix_cache_count(),
+            1,
+            "the newest is the conversation: the older points go, it stays"
+        );
+        assert_eq!(steps, held_count - 1);
+        assert!(
+            after_older < held,
+            "the older snapshots held memory: {after_older} vs {held}"
+        );
+
+        assert!(backend.shed_retained(Shed::Conversation, 0));
+        let last = active();
+        assert_eq!(backend.as_gemma4().unwrap().prefix_cache_count(), 0);
+        assert!(
+            last < after_older,
+            "the last snapshot held memory: {last} vs {after_older}"
+        );
+        eprintln!(
+            "[shed] load {at_load} B, held {held} B ({held_count} snapshots), older shed {after_older} B, \
+             last shed {last} B; predicted resident {} B, 4K peak adds {} B",
+            peak.resident, peak.transient
+        );
+
+        // The next request starts from nothing and answers; with nothing left there is nothing
+        // to let go of, however much would be needed.
+        let reply = ask(&mut backend, "after", "Be terse.".to_string());
+        assert!(
+            !(reply.visible.trim().is_empty() && reply.reasoning.trim().is_empty()),
+            "no reply after the snapshots went"
+        );
+        backend.as_gemma4_mut().unwrap().drop_prefix_cache("after");
+        assert!(!backend.shed_retained(Shed::Conversation, u64::MAX));
     }
 
     /// A conversation state restored from disk must not change a single token.

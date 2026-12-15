@@ -34,6 +34,7 @@ pub(crate) mod imp {
         EndTokens, Gemma4GrammarState, GrammarMode, shared_factory_from_tokenizer,
     };
     use crate::jinja_chat::imp::{JinjaChatTemplate, JinjaRenderOptions};
+    use crate::retained::{self, Shed, Sheddable};
     use llguidance::ParserFactory;
 
     lumen_flags::flag! {
@@ -636,6 +637,256 @@ pub(crate) mod imp {
         /// prefilling everything again, with the tokens a cold run gives.
         /// `None` keeps behaviour byte-identical to the in-memory-only path.
         disk: Option<DiskKvStore>,
+        /// The size of the checkpoint's weight files, the floor the prefill guard takes for what
+        /// is resident (a model's weights may map lazily, so the first request after a load can
+        /// see little in use). A little over what is resident (an unloaded tower is counted).
+        weight_file_bytes: u64,
+    }
+
+    /// Bytes per K or V element the prefill guard assumes: dense bf16. A quantized KV store keeps
+    /// less, so the prediction is never under.
+    const KV_BYTES: u64 = 2;
+
+    /// The shape of `t` as a prefill's peak memory depends on it
+    /// ([`crate::prefill_budget::PrefillPeakModel`]). Each full-attention layer keeps K and V for
+    /// every prompt token, at its own head count and width; a sliding layer's ring stops at its
+    /// window, which the model's fixed part covers.
+    fn peak_model_for(
+        t: &crate::gemma4_config::NativeGemma4TextConfig,
+    ) -> crate::prefill_budget::PrefillPeakModel {
+        let kept: u64 = t
+            .layer_types
+            .iter()
+            .filter(|k| k.is_full())
+            .map(|&k| 2 * t.n_kv_heads_for(k) as u64 * t.head_dim_for(k) as u64 * KV_BYTES)
+            .sum();
+        crate::prefill_budget::PrefillPeakModel {
+            layers: t.num_hidden_layers,
+            heads: t.num_attention_heads,
+            bytes_per_token: kept + 2 * t.hidden_size as u64,
+            fixed_per_layer: crate::prefill_budget::GEMMA4_FIXED_BYTES_PER_LAYER,
+        }
+    }
+
+    /// What is in use before a prefill. The weights map lazily, so until a forward has run little
+    /// is in use and the weight files' size stands in for them; past that what is in use is the
+    /// measure. (`max(active, files)` would stay over it for good: the files hold a vision tower
+    /// a text request does not load, which counts against every prompt as a refusal that is not
+    /// one.)
+    fn resident_bytes(active: u64, weight_file_bytes: u64) -> u64 {
+        if active < weight_file_bytes / 2 {
+            weight_file_bytes
+        } else {
+            active
+        }
+    }
+
+    /// The key of the prefix snapshot used longest ago.
+    fn coldest_snapshot(caches: &HashMap<String, Gemma4PrefixCacheEntry>) -> Option<String> {
+        caches
+            .iter()
+            .min_by_key(|(_, e)| e.last_access)
+            .map(|(k, _)| k.clone())
+    }
+
+    /// One step of letting go of prefix snapshots for the prefill guard (see the [`Sheddable`]
+    /// impl): the coldest one, keeping the newest for [`Shed::OlderPoints`] and letting that go as
+    /// well for [`Shed::Conversation`]. Both need letting go of everything beyond the weights to
+    /// be able to cover `overage` ([`retained::could_cover`]): a prompt too large for the machine
+    /// anyway does not cost the prefix cache anything.
+    fn shed_step(
+        caches: &mut HashMap<String, Gemma4PrefixCacheEntry>,
+        how: Shed,
+        overage: u64,
+        active: Option<u64>,
+        weights: u64,
+    ) -> bool {
+        if !active.is_some_and(|a| retained::could_cover(overage, a, weights)) {
+            return false;
+        }
+        let keep = match how {
+            Shed::OlderPoints => 1,
+            Shed::Conversation => 0,
+        };
+        if caches.len() <= keep {
+            return false;
+        }
+        coldest_snapshot(caches).is_some_and(|key| caches.remove(&key).is_some())
+    }
+
+    impl Sheddable for Gemma4Backend {
+        fn shed(&mut self, how: Shed, overage: u64) -> bool {
+            let active = crate::metal_memory::get_active_memory()
+                .ok()
+                .map(|a| a as u64);
+            shed_step(
+                &mut self.prefix_caches,
+                how,
+                overage,
+                active,
+                self.weight_file_bytes,
+            )
+        }
+    }
+
+    #[cfg(test)]
+    mod guard_tests {
+        use super::*;
+        use crate::gemma4_moe::imp::NativeGemma4PromptCache;
+        use std::time::Duration;
+
+        const GB: u64 = 1_000_000_000;
+
+        /// Gemma 4 26B-A4B's text config: 30 layers, every sixth one full attention (global KV
+        /// heads 2 at width 512), the rest a 1024 window over 8 KV heads at width 256.
+        fn text_config_26b() -> crate::gemma4_config::NativeGemma4TextConfig {
+            let types: Vec<&str> = (0..30)
+                .map(|i| {
+                    if i % 6 == 5 {
+                        "full_attention"
+                    } else {
+                        "sliding_attention"
+                    }
+                })
+                .collect();
+            serde_json::from_value(serde_json::json!({
+                "model_type": "gemma4_text", "hidden_size": 2816, "num_hidden_layers": 30,
+                "num_attention_heads": 16, "num_key_value_heads": 8,
+                "num_global_key_value_heads": 2, "head_dim": 256, "global_head_dim": 512,
+                "vocab_size": 262144, "rms_norm_eps": 1e-6, "layer_types": types,
+                "sliding_window": 1024, "sliding_window_pattern": 6,
+                "max_position_embeddings": 262144,
+                "rope_parameters": {
+                    "full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1000000.0,
+                                       "rope_type": "proportional"},
+                    "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}
+                },
+                "attention_k_eq_v": true, "enable_moe_block": true, "num_experts": 128,
+                "top_k_experts": 8, "moe_intermediate_size": 704, "intermediate_size": 2112,
+                "final_logit_softcapping": 30.0, "tie_word_embeddings": true
+            }))
+            .expect("a Gemma 4 26B-A4B text config")
+        }
+
+        /// `n` snapshots, `snaps[0]` used longest ago and `snaps[n - 1]` last.
+        fn snapshots(n: usize) -> HashMap<String, Gemma4PrefixCacheEntry> {
+            let cfg = text_config_26b();
+            let now = Instant::now();
+            (0..n)
+                .map(|i| {
+                    let age = Duration::from_secs((n - i) as u64);
+                    (
+                        format!("k{i}"),
+                        Gemma4PrefixCacheEntry {
+                            master: NativeGemma4PromptCache::for_config(&cfg),
+                            prefix_tokens: vec![1, 2, 3],
+                            last_access: now.checked_sub(age).expect("an instant in the past"),
+                            hits: 0,
+                        },
+                    )
+                })
+                .collect()
+        }
+
+        fn keys(caches: &HashMap<String, Gemma4PrefixCacheEntry>) -> Vec<String> {
+            let mut k: Vec<String> = caches.keys().cloned().collect();
+            k.sort();
+            k
+        }
+
+        #[test]
+        fn the_kept_bytes_a_token_come_off_the_full_attention_layers_alone() {
+            let m = peak_model_for(&text_config_26b());
+            // 5 full layers x (K and V) x 2 KV heads x 512 wide x 2 B, plus 2 x hidden (2816).
+            assert_eq!(m.bytes_per_token, 5 * 2 * 2 * 512 * 2 + 2 * 2816);
+            assert_eq!((m.layers, m.heads), (30, 16));
+            assert_eq!(
+                m.fixed_per_layer,
+                crate::prefill_budget::GEMMA4_FIXED_BYTES_PER_LAYER
+            );
+        }
+
+        #[test]
+        fn the_older_snapshots_go_coldest_first_and_the_newest_stays() {
+            let mut c = snapshots(3);
+            assert!(shed_step(
+                &mut c,
+                Shed::OlderPoints,
+                0,
+                Some(20 * GB),
+                15 * GB
+            ));
+            assert_eq!(keys(&c), ["k1", "k2"], "the coldest one went");
+            assert!(shed_step(
+                &mut c,
+                Shed::OlderPoints,
+                0,
+                Some(20 * GB),
+                15 * GB
+            ));
+            assert_eq!(keys(&c), ["k2"]);
+            assert!(
+                !shed_step(&mut c, Shed::OlderPoints, 0, Some(20 * GB), 15 * GB),
+                "the newest is the conversation, not an older point"
+            );
+            assert_eq!(keys(&c), ["k2"]);
+        }
+
+        #[test]
+        fn the_conversation_step_lets_go_of_the_last_snapshot() {
+            let mut c = snapshots(1);
+            assert!(shed_step(
+                &mut c,
+                Shed::Conversation,
+                0,
+                Some(20 * GB),
+                15 * GB
+            ));
+            assert!(c.is_empty());
+            assert!(!shed_step(
+                &mut c,
+                Shed::Conversation,
+                0,
+                Some(20 * GB),
+                15 * GB
+            ));
+        }
+
+        #[test]
+        fn a_step_that_could_not_cover_the_overage_lets_go_of_nothing() {
+            // 5 GB are in use beyond the weights; an overage of 6 GB is not worth any snapshot.
+            for how in Shed::IN_ORDER {
+                let mut c = snapshots(3);
+                assert!(!shed_step(&mut c, how, 6 * GB, Some(20 * GB), 15 * GB));
+                assert_eq!(c.len(), 3, "{how:?}");
+                assert!(
+                    !shed_step(&mut c, how, 0, None, 15 * GB),
+                    "unreadable memory"
+                );
+                assert_eq!(c.len(), 3, "{how:?}");
+            }
+            let mut c = snapshots(3);
+            assert!(shed_step(
+                &mut c,
+                Shed::OlderPoints,
+                5 * GB,
+                Some(20 * GB),
+                15 * GB
+            ));
+        }
+
+        #[test]
+        fn what_is_in_use_stands_for_the_weights_once_they_are_mapped() {
+            // Right after a load nothing is mapped: the files' size stands in.
+            assert_eq!(resident_bytes(0, 15_340_000_000), 15_340_000_000);
+            // After a forward the measure (below the files: a tower is never loaded) is used.
+            assert_eq!(
+                resident_bytes(14_210_000_000, 15_340_000_000),
+                14_210_000_000
+            );
+            // And past the files (snapshots, live sequences) it is the measure too.
+            assert_eq!(resident_bytes(17 * GB, 15 * GB), 17 * GB);
+        }
     }
 
     /// Open the L2 disk tier for this model (see
@@ -841,6 +1092,7 @@ pub(crate) mod imp {
                 grammar_factory: OnceLock::new(),
                 correction_table: OnceLock::new(),
                 disk,
+                weight_file_bytes: retained::weight_bytes_in(dir),
             })
         }
 
@@ -2413,12 +2665,7 @@ pub(crate) mod imp {
         fn spill_prefix_cache(&mut self, keep_n: usize) {
             let before = self.prefix_caches.len();
             while self.prefix_caches.len() > keep_n {
-                let Some(lru) = self
-                    .prefix_caches
-                    .iter()
-                    .min_by_key(|(_, e)| e.last_access)
-                    .map(|(k, _)| k.clone())
-                else {
+                let Some(lru) = coldest_snapshot(&self.prefix_caches) else {
                     break;
                 };
                 self.prefix_caches.remove(&lru);
@@ -2473,16 +2720,27 @@ pub(crate) mod imp {
             }
             let max = Self::prefix_cache_max_entries();
             while self.prefix_caches.len() > max {
-                let Some(lru) = self
-                    .prefix_caches
-                    .iter()
-                    .min_by_key(|(_, e)| e.last_access)
-                    .map(|(k, _)| k.clone())
-                else {
+                let Some(lru) = coldest_snapshot(&self.prefix_caches) else {
                     break;
                 };
                 self.prefix_caches.remove(&lru);
             }
+        }
+
+        /// A prefill of `prompt_tokens` against what the GPU keeps resident, as
+        /// [`crate::prefill_budget::PrefillPeakModel`] predicts it for this model; `None` when the
+        /// guard is off or the device's memory cannot be read.
+        pub fn prefill_peak(&self, prompt_tokens: usize) -> Option<crate::PrefillPeak> {
+            if !crate::prefill_memory_guard::get() {
+                return None;
+            }
+            let active = crate::metal_memory::get_active_memory().ok()? as u64;
+            let model = peak_model_for(&self.model.config().text_config);
+            Some(crate::PrefillPeak {
+                resident: resident_bytes(active, self.weight_file_bytes),
+                transient: model.transient_bytes(&self.model.prefill_grid(), prompt_tokens),
+                working_set: crate::metal_memory::working_set_limit()? as u64,
+            })
         }
 
         /// Streaming variant of [`Self::chat_with_prefix_cache_from`]. Mirrors

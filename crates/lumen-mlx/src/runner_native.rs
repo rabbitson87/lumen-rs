@@ -2090,6 +2090,7 @@ mod imp {
                     * t.head_dim as u64
                     * kv_bytes
                     + 2 * t.hidden_size as u64,
+                fixed_per_layer: crate::prefill_budget::PEAK_FIXED_BYTES_PER_LAYER,
             })
         }
 
