@@ -789,6 +789,47 @@ fn tool_markers(tokenizer: Option<&TextTokenizer>) -> crate::qwen3_5_tools::Qwen
     ids
 }
 
+/// What the runner holds whatever is let go of, which the guard counts as resident before it
+/// counts anything else: the native runner's weights (the files' size, a little over), Flash-Next's
+/// trunk and expert pool (the files are mostly experts on the SSD, far more than it ever holds).
+#[cfg(feature = "mlx-native")]
+fn runner_held_bytes(runner: &RunnerImpl, weight_files: u64) -> u64 {
+    match runner {
+        RunnerImpl::Qwen4Exp(r) => r.planned_resident(),
+        _ => weight_files,
+    }
+}
+#[cfg(not(feature = "mlx-native"))]
+fn runner_held_bytes(_runner: &RunnerImpl, weight_files: u64) -> u64 {
+    weight_files
+}
+
+/// [`MlxQwen35Backend::prefill_peak`] for `runner`, given what is in use and the machine's
+/// working set. The native runner counts what is in use once its weights are mapped
+/// ([`retained::resident_bytes`]); Flash-Next never less than what its plan holds.
+#[cfg(feature = "mlx-native")]
+fn runner_prefill_peak(
+    runner: &RunnerImpl,
+    weight_files: u64,
+    active: u64,
+    prompt_tokens: usize,
+    working_set: u64,
+) -> Option<PrefillPeak> {
+    match runner {
+        RunnerImpl::Native(native) => {
+            let (model, grid) = (native.prefill_peak_model()?, native.prefill_grid()?);
+            Some(PrefillPeak {
+                resident: retained::resident_bytes(active, weight_files),
+                transient: model.transient_bytes(&grid, prompt_tokens),
+                working_set,
+            })
+        }
+        RunnerImpl::Qwen4Exp(r) => Some(r.prefill_peak(active, prompt_tokens, working_set)),
+        #[cfg(test)]
+        RunnerImpl::Scripted(_) => None,
+    }
+}
+
 /// The size of a checkpoint's weight files (`*.safetensors`, and an MTP head's under `mtp/`), or
 /// 0 when the directory cannot be resolved (links to blobs, as a Hugging Face snapshot is made of,
 /// count what they point at). A little over what is resident once loaded (a vision tower that is
@@ -5793,22 +5834,22 @@ impl MlxQwen35Backend {
         self.next_seq_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// A prefill of `prompt_tokens` against what the GPU keeps resident, as
-    /// [`crate::prefill_budget::PrefillPeakModel`] predicts it, or `None` where there is no
-    /// prediction (Flash-Next plans its own memory; an unknown working set).
+    /// A prefill of `prompt_tokens` against what the GPU keeps resident: the native runner's by
+    /// [`crate::prefill_budget::PrefillPeakModel`], Flash-Next's by the memory plan it made at
+    /// load. `None` where there is no prediction (the guard is off, an unknown working set).
     #[cfg(feature = "mlx-native")]
     pub fn prefill_peak(&self, prompt_tokens: usize) -> Option<PrefillPeak> {
         if !prefill_memory_guard::get() {
             return None;
         }
-        let native = self.runner.native()?;
-        let (model, grid) = (native.prefill_peak_model()?, native.prefill_grid()?);
         let active = metal_memory::get_active_memory().ok()? as u64;
-        Some(PrefillPeak {
-            resident: active.max(self.weight_file_bytes),
-            transient: model.transient_bytes(&grid, prompt_tokens),
-            working_set: metal_memory::working_set_limit()? as u64,
-        })
+        runner_prefill_peak(
+            &self.runner,
+            self.weight_file_bytes,
+            active,
+            prompt_tokens,
+            metal_memory::working_set_limit()? as u64,
+        )
     }
 
     /// Without the native runner there is no prediction.
@@ -5831,7 +5872,8 @@ impl MlxQwen35Backend {
     /// `overage` ([`retained::could_cover`]): a prompt too large for the machine anyway does not
     /// cost the prefix cache or the sessions anything.
     fn shed_given(&mut self, how: Shed, overage: u64, active: Option<u64>) -> bool {
-        if !active.is_some_and(|a| retained::could_cover(overage, a, self.weight_file_bytes)) {
+        let held = runner_held_bytes(&self.runner, self.weight_file_bytes);
+        if !active.is_some_and(|a| retained::could_cover(overage, a, held)) {
             return false;
         }
         match how {
@@ -10464,6 +10506,47 @@ mod tests {
         m.drop_session("after");
     }
 
+    /// Flash-Next on the shared guard: the backend answers a prediction at all (a `None` there is
+    /// a guard that never runs), it counts what the plan holds as resident rather than the
+    /// checkpoint's files (which are mostly experts on the SSD), and what retained state could
+    /// give back is what is in use beyond that.
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    fn flash_next_is_measured_against_what_its_plan_holds_not_its_files() {
+        const GB: u64 = 1_000_000_000;
+        let runner =
+            RunnerImpl::Qwen4Exp(Box::new(crate::qwen4_exp::runner::tests::planned_to_hold(
+                crate::qwen4_exp::runner::tests::tiny_runner(16),
+                10 * GB,
+            )));
+        let files = 400 * GB;
+        assert_eq!(runner_held_bytes(&runner, files), 10 * GB);
+        let peak = runner_prefill_peak(&runner, files, 4 * GB, 100, 30 * GB)
+            .expect("Flash-Next answers a prediction");
+        assert_eq!(
+            peak.resident,
+            10 * GB,
+            "the plan's trunk and pool, not 400 GB of files"
+        );
+        assert!(!peak.exceeds());
+        // Retained state crowds the plan: in use past what it holds, so the prompt's reserve no
+        // longer fits under the working set. The line is exactly the working set.
+        let reserve = runner_prefill_peak(&runner, files, 0, 5_000, 30 * GB)
+            .expect("a prediction")
+            .transient;
+        let at = |active: u64| runner_prefill_peak(&runner, files, active, 5_000, 30 * GB);
+        assert!(!at(30 * GB - reserve).expect("a prediction").exceeds());
+        assert!(at(30 * GB - reserve + 1).expect("a prediction").exceeds());
+        // What letting go of state could give back is what is in use beyond the plan's figure:
+        // against the files it would never be anything.
+        assert!(retained::could_cover(
+            GB,
+            12 * GB,
+            runner_held_bytes(&runner, files)
+        ));
+        assert!(!retained::could_cover(GB, 12 * GB, files));
+    }
+
     /// What the prefill guard sees and lets go of on a real Gemma 4: the backend answers a
     /// prediction at all (a `None` there is a guard that never runs), the snapshots a few long
     /// turns leave behind hold memory, each step gives some back, and the next request still
@@ -10499,6 +10582,18 @@ mod tests {
                 )
                 .expect("a Gemma turn")
         };
+        // Right after the load the weights are not mapped: little is in use, and the guard counts
+        // the files in their place rather than measure the first request against an empty machine.
+        let before_any_forward = backend
+            .prefill_peak(4096)
+            .expect("the guard predicts for Gemma 4");
+        let files = retained::weight_bytes_in(std::path::Path::new(&dir));
+        assert!(
+            before_any_forward.resident >= files / 2,
+            "resident {} B before the first forward against weight files of {files} B (in use {} B)",
+            before_any_forward.resident,
+            active()
+        );
         // Weights map lazily: one short turn first, so what is measured against is the loaded model.
         ask(&mut backend, "warm", "Be terse.".to_string());
         backend.as_gemma4_mut().unwrap().drop_prefix_cache("warm");

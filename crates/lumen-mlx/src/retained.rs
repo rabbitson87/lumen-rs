@@ -66,6 +66,21 @@ pub fn could_cover(overage: u64, active: u64, weights: u64) -> bool {
     overage <= active.saturating_sub(weights)
 }
 
+/// What is resident before a prefill, as every backend that maps its weights from files counts
+/// it. MLX maps them lazily: nothing is in use right after a load and the first forward reads
+/// them in, so until then the weight files' size stands in for them, and past that what is in
+/// use is the measure. (`max(active, files)` would stay over it for good wherever the files hold
+/// something a request never loads, a vision tower or a draft head, and count that against every
+/// prompt as a refusal that is not one; the measure alone would leave the first request after a
+/// load looking as if the machine were empty.)
+pub fn resident_bytes(active: u64, weight_files: u64) -> u64 {
+    if active < weight_files / 2 {
+        weight_files
+    } else {
+        active
+    }
+}
+
 /// The bytes of the `.safetensors` files directly in `dir`, following symlinks: a model folder
 /// that is a Hugging Face snapshot holds links to the blobs, and the size of a link is its own
 /// few bytes, not what it points at. An unreadable folder counts 0.
@@ -349,6 +364,22 @@ mod tests {
         assert_eq!(reusable_point(std::iter::empty(), &seen, &[1, 2, 3]), None);
         // A point past what was seen is a stale record.
         assert_eq!(reusable_point([9usize].into_iter(), &seen, &[1; 20]), None);
+    }
+
+    #[test]
+    fn what_is_in_use_stands_for_the_weights_once_they_are_mapped() {
+        const GB: u64 = 1_000_000_000;
+        // Right after a load nothing is mapped: the files' size stands in.
+        assert_eq!(resident_bytes(0, 15_340_000_000), 15_340_000_000);
+        // After a forward the measure (below the files: a tower is never loaded) is used.
+        assert_eq!(
+            resident_bytes(14_210_000_000, 15_340_000_000),
+            14_210_000_000
+        );
+        // And past the files (snapshots, live sequences) it is the measure too.
+        assert_eq!(resident_bytes(17 * GB, 15 * GB), 17 * GB);
+        // A backend with no files to count (an unresolved folder) is the measure alone.
+        assert_eq!(resident_bytes(5 * GB, 0), 5 * GB);
     }
 
     #[test]

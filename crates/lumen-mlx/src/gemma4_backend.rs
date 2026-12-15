@@ -668,19 +668,6 @@ pub(crate) mod imp {
         }
     }
 
-    /// What is in use before a prefill. The weights map lazily, so until a forward has run little
-    /// is in use and the weight files' size stands in for them; past that what is in use is the
-    /// measure. (`max(active, files)` would stay over it for good: the files hold a vision tower
-    /// a text request does not load, which counts against every prompt as a refusal that is not
-    /// one.)
-    fn resident_bytes(active: u64, weight_file_bytes: u64) -> u64 {
-        if active < weight_file_bytes / 2 {
-            weight_file_bytes
-        } else {
-            active
-        }
-    }
-
     /// The key of the prefix snapshot used longest ago.
     fn coldest_snapshot(caches: &HashMap<String, Gemma4PrefixCacheEntry>) -> Option<String> {
         caches
@@ -873,19 +860,6 @@ pub(crate) mod imp {
                 Some(20 * GB),
                 15 * GB
             ));
-        }
-
-        #[test]
-        fn what_is_in_use_stands_for_the_weights_once_they_are_mapped() {
-            // Right after a load nothing is mapped: the files' size stands in.
-            assert_eq!(resident_bytes(0, 15_340_000_000), 15_340_000_000);
-            // After a forward the measure (below the files: a tower is never loaded) is used.
-            assert_eq!(
-                resident_bytes(14_210_000_000, 15_340_000_000),
-                14_210_000_000
-            );
-            // And past the files (snapshots, live sequences) it is the measure too.
-            assert_eq!(resident_bytes(17 * GB, 15 * GB), 17 * GB);
         }
     }
 
@@ -2737,7 +2711,7 @@ pub(crate) mod imp {
             let active = crate::metal_memory::get_active_memory().ok()? as u64;
             let model = peak_model_for(&self.model.config().text_config);
             Some(crate::PrefillPeak {
-                resident: resident_bytes(active, self.weight_file_bytes),
+                resident: retained::resident_bytes(active, self.weight_file_bytes),
                 transient: model.transient_bytes(&self.model.prefill_grid(), prompt_tokens),
                 working_set: crate::metal_memory::working_set_limit()? as u64,
             })
