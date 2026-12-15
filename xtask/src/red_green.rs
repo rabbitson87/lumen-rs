@@ -2998,7 +2998,7 @@ static DEFECTS: &[Defect] = &[
         symptom: "the Qwen family let go of its prefix snapshots and sessions when asked whatever the overage: a prompt too large for the machine anyway cost the warm cache and was refused all the same",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/lib.rs",
-            find: "if !active.is_some_and(|a| retained::could_cover(overage, a, self.weight_file_bytes)) {",
+            find: "if !active.is_some_and(|a| retained::could_cover(overage, a, held)) {",
             replace: "if false { // defect: whatever the overage",
         }],
         guards: &[mlx_lib(
