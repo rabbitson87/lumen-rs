@@ -789,6 +789,47 @@ fn tool_markers(tokenizer: Option<&TextTokenizer>) -> crate::qwen3_5_tools::Qwen
     ids
 }
 
+/// What the runner holds whatever is let go of, which the guard counts as resident before it
+/// counts anything else: the native runner's weights (the files' size, a little over), Flash-Next's
+/// trunk and expert pool (the files are mostly experts on the SSD, far more than it ever holds).
+#[cfg(feature = "mlx-native")]
+fn runner_held_bytes(runner: &RunnerImpl, weight_files: u64) -> u64 {
+    match runner {
+        RunnerImpl::Qwen4Exp(r) => r.planned_resident(),
+        _ => weight_files,
+    }
+}
+#[cfg(not(feature = "mlx-native"))]
+fn runner_held_bytes(_runner: &RunnerImpl, weight_files: u64) -> u64 {
+    weight_files
+}
+
+/// [`MlxQwen35Backend::prefill_peak`] for `runner`, given what is in use and the machine's
+/// working set. The native runner counts what is in use once its weights are mapped
+/// ([`retained::resident_bytes`]); Flash-Next never less than what its plan holds.
+#[cfg(feature = "mlx-native")]
+fn runner_prefill_peak(
+    runner: &RunnerImpl,
+    weight_files: u64,
+    active: u64,
+    prompt_tokens: usize,
+    working_set: u64,
+) -> Option<PrefillPeak> {
+    match runner {
+        RunnerImpl::Native(native) => {
+            let (model, grid) = (native.prefill_peak_model()?, native.prefill_grid()?);
+            Some(PrefillPeak {
+                resident: retained::resident_bytes(active, weight_files),
+                transient: model.transient_bytes(&grid, prompt_tokens),
+                working_set,
+            })
+        }
+        RunnerImpl::Qwen4Exp(r) => Some(r.prefill_peak(active, prompt_tokens, working_set)),
+        #[cfg(test)]
+        RunnerImpl::Scripted(_) => None,
+    }
+}
+
 /// The size of a checkpoint's weight files (`*.safetensors`, and an MTP head's under `mtp/`), or
 /// 0 when the directory cannot be resolved (links to blobs, as a Hugging Face snapshot is made of,
 /// count what they point at). A little over what is resident once loaded (a vision tower that is
@@ -2628,38 +2669,39 @@ impl MlxBackend {
         }
     }
 
-    /// Effective model max context, when the backend exposes a hard ceiling.
-    /// `Some(n)` means a prompt longer than `n` tokens can never be served
-    /// (the KV can't hold it; on MLX an over-ctx prefill OOM-aborts the
-    /// process), so the engine rejects such prompts up front. Gemma 4 reports
-    /// its `LUMEN_MAX_CTX`-capped value; Qwen3.5 returns `None` (its context is
-    /// not env-capped here, so only the operator prompt cap applies).
-    /// See [`MlxQwen35Backend::prefill_peak`] and `Inkling2Backend::prefill_peak`; `None` for
-    /// Gemma 4, which has no prediction.
+    /// A prefill of `prompt_tokens` against what the GPU keeps resident, as the model's shape
+    /// predicts it (see [`MlxQwen35Backend::prefill_peak`], `Inkling2Backend::prefill_peak` and
+    /// `Gemma4Backend::prefill_peak`); `None` where there is no prediction (the guard is off,
+    /// Flash-Next plans its own memory, the device's memory cannot be read).
     pub fn prefill_peak(&self, prompt_tokens: usize) -> Option<PrefillPeak> {
         match self {
             Self::Qwen35Family(m) => m.prefill_peak(prompt_tokens),
             #[cfg(feature = "mlx-native")]
             Self::Inkling2(b) => b.prefill_peak(prompt_tokens),
             #[cfg(feature = "mlx-native")]
-            Self::Gemma4(_) => None,
+            Self::Gemma4(g) => g.prefill_peak(prompt_tokens),
         }
     }
 
     /// Lets go of one unit of state a prefill of the next request would not have, for the caller
     /// to measure [`Self::prefill_peak`] again; whether anything was let go (see [`Sheddable`]).
-    /// A backend that answers `prefill_peak` needs an arm here; Gemma 4 has no prediction, so the
-    /// guard never asks it.
+    /// A backend that answers `prefill_peak` needs an arm here.
     pub fn shed_retained(&mut self, how: Shed, overage: u64) -> bool {
         match self {
             Self::Qwen35Family(m) => m.shed(how, overage),
             #[cfg(feature = "mlx-native")]
             Self::Inkling2(b) => b.shed(how, overage),
             #[cfg(feature = "mlx-native")]
-            Self::Gemma4(_) => false,
+            Self::Gemma4(g) => g.shed(how, overage),
         }
     }
 
+    /// Effective model max context, when the backend exposes a hard ceiling.
+    /// `Some(n)` means a prompt longer than `n` tokens can never be served
+    /// (the KV can't hold it; on MLX an over-ctx prefill OOM-aborts the
+    /// process), so the engine rejects such prompts up front. Gemma 4 reports
+    /// its `LUMEN_MAX_CTX`-capped value; Qwen3.5 returns `None` (its context is
+    /// not env-capped here, so only the operator prompt cap applies).
     pub fn max_context(&self) -> Option<usize> {
         match self {
             Self::Qwen35Family(m) => m.max_context(),
@@ -5792,22 +5834,22 @@ impl MlxQwen35Backend {
         self.next_seq_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// A prefill of `prompt_tokens` against what the GPU keeps resident, as
-    /// [`crate::prefill_budget::PrefillPeakModel`] predicts it, or `None` where there is no
-    /// prediction (Flash-Next plans its own memory; an unknown working set).
+    /// A prefill of `prompt_tokens` against what the GPU keeps resident: the native runner's by
+    /// [`crate::prefill_budget::PrefillPeakModel`], Flash-Next's by the memory plan it made at
+    /// load. `None` where there is no prediction (the guard is off, an unknown working set).
     #[cfg(feature = "mlx-native")]
     pub fn prefill_peak(&self, prompt_tokens: usize) -> Option<PrefillPeak> {
         if !prefill_memory_guard::get() {
             return None;
         }
-        let native = self.runner.native()?;
-        let (model, grid) = (native.prefill_peak_model()?, native.prefill_grid()?);
         let active = metal_memory::get_active_memory().ok()? as u64;
-        Some(PrefillPeak {
-            resident: active.max(self.weight_file_bytes),
-            transient: model.transient_bytes(&grid, prompt_tokens),
-            working_set: metal_memory::working_set_limit()? as u64,
-        })
+        runner_prefill_peak(
+            &self.runner,
+            self.weight_file_bytes,
+            active,
+            prompt_tokens,
+            metal_memory::working_set_limit()? as u64,
+        )
     }
 
     /// Without the native runner there is no prediction.
@@ -5830,7 +5872,8 @@ impl MlxQwen35Backend {
     /// `overage` ([`retained::could_cover`]): a prompt too large for the machine anyway does not
     /// cost the prefix cache or the sessions anything.
     fn shed_given(&mut self, how: Shed, overage: u64, active: Option<u64>) -> bool {
-        if !active.is_some_and(|a| retained::could_cover(overage, a, self.weight_file_bytes)) {
+        let held = runner_held_bytes(&self.runner, self.weight_file_bytes);
+        if !active.is_some_and(|a| retained::could_cover(overage, a, held)) {
             return false;
         }
         match how {
@@ -10461,6 +10504,163 @@ mod tests {
         );
         assert_eq!(m.session_count(), 1);
         m.drop_session("after");
+    }
+
+    /// Flash-Next on the shared guard: the backend answers a prediction at all (a `None` there is
+    /// a guard that never runs), it counts what the plan holds as resident rather than the
+    /// checkpoint's files (which are mostly experts on the SSD), and what retained state could
+    /// give back is what is in use beyond that.
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    fn flash_next_is_measured_against_what_its_plan_holds_not_its_files() {
+        const GB: u64 = 1_000_000_000;
+        let runner =
+            RunnerImpl::Qwen4Exp(Box::new(crate::qwen4_exp::runner::tests::planned_to_hold(
+                crate::qwen4_exp::runner::tests::tiny_runner(16),
+                10 * GB,
+            )));
+        let files = 400 * GB;
+        assert_eq!(runner_held_bytes(&runner, files), 10 * GB);
+        let peak = runner_prefill_peak(&runner, files, 4 * GB, 100, 30 * GB)
+            .expect("Flash-Next answers a prediction");
+        assert_eq!(
+            peak.resident,
+            10 * GB,
+            "the plan's trunk and pool, not 400 GB of files"
+        );
+        assert!(!peak.exceeds());
+        // Retained state crowds the plan: in use past what it holds, so the prompt's reserve no
+        // longer fits under the working set. The line is exactly the working set.
+        let reserve = runner_prefill_peak(&runner, files, 0, 5_000, 30 * GB)
+            .expect("a prediction")
+            .transient;
+        let at = |active: u64| runner_prefill_peak(&runner, files, active, 5_000, 30 * GB);
+        assert!(!at(30 * GB - reserve).expect("a prediction").exceeds());
+        assert!(at(30 * GB - reserve + 1).expect("a prediction").exceeds());
+        // What letting go of state could give back is what is in use beyond the plan's figure:
+        // against the files it would never be anything.
+        assert!(retained::could_cover(
+            GB,
+            12 * GB,
+            runner_held_bytes(&runner, files)
+        ));
+        assert!(!retained::could_cover(GB, 12 * GB, files));
+    }
+
+    /// What the prefill guard sees and lets go of on a real Gemma 4: the backend answers a
+    /// prediction at all (a `None` there is a guard that never runs), the snapshots a few long
+    /// turns leave behind hold memory, each step gives some back, and the next request still
+    /// answers (from nothing). `LUMEN_GEMMA4_MODEL_DIR` is the checkpoint folder.
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    #[ignore = "needs a real Gemma 4 checkpoint; set LUMEN_GEMMA4_MODEL_DIR"]
+    fn the_guard_reaches_gemma_and_shedding_gives_back_what_the_snapshots_held() {
+        let Ok(dir) = std::env::var("LUMEN_GEMMA4_MODEL_DIR") else {
+            return;
+        };
+        let active = || metal_memory::get_active_memory().expect("active memory") as u64;
+        let mut backend = MlxBackend::load(&dir).expect("load checkpoint");
+        let ask = |b: &mut MlxBackend, key: &str, system: String| {
+            b.as_gemma4_mut()
+                .expect("a Gemma 4 backend")
+                .chat_with_prefix_cache(
+                    &[
+                        ("system".to_string(), system),
+                        (
+                            "user".to_string(),
+                            "Name one primary color. One word.".to_string(),
+                        ),
+                    ],
+                    8,
+                    0.0,
+                    1.0,
+                    &SamplingOverrides::default(),
+                    false,
+                    key,
+                    &[],
+                    &chat_io::ResolvedToolChoice::Auto,
+                )
+                .expect("a Gemma turn")
+        };
+        // Right after the load the weights are not mapped: little is in use, and the guard counts
+        // the files in their place rather than measure the first request against an empty machine.
+        let before_any_forward = backend
+            .prefill_peak(4096)
+            .expect("the guard predicts for Gemma 4");
+        let files = retained::weight_bytes_in(std::path::Path::new(&dir));
+        assert!(
+            before_any_forward.resident >= files / 2,
+            "resident {} B before the first forward against weight files of {files} B (in use {} B)",
+            before_any_forward.resident,
+            active()
+        );
+        // Weights map lazily: one short turn first, so what is measured against is the loaded model.
+        ask(&mut backend, "warm", "Be terse.".to_string());
+        backend.as_gemma4_mut().unwrap().drop_prefix_cache("warm");
+        let at_load = active();
+
+        let peak = backend
+            .prefill_peak(4096)
+            .expect("the guard predicts for Gemma 4");
+        assert!(!peak.exceeds(), "a 4K prompt on a quiet machine is refused");
+        assert!(
+            peak.resident >= at_load,
+            "resident {} B is under what is in use {at_load} B",
+            peak.resident
+        );
+
+        // Three keys, each a ~5K-token system prompt of its own: a snapshot (or two) each.
+        for i in 0..3 {
+            let filler = format!(
+                "Document {i}. {}",
+                "The quick brown fox jumps over the lazy dog. ".repeat(500)
+            );
+            ask(&mut backend, &format!("shed-{i}"), filler);
+        }
+        let held_count = backend.as_gemma4().unwrap().prefix_cache_count();
+        let held = active();
+        assert!(held_count >= 3, "snapshots were kept: {held_count}");
+        assert!(held > at_load, "snapshots hold memory: {held} vs {at_load}");
+
+        let mut steps = 0;
+        while backend.shed_retained(Shed::OlderPoints, 0) {
+            steps += 1;
+            assert!(steps <= held_count, "more steps than snapshots");
+        }
+        let after_older = active();
+        assert_eq!(
+            backend.as_gemma4().unwrap().prefix_cache_count(),
+            1,
+            "the newest is the conversation: the older points go, it stays"
+        );
+        assert_eq!(steps, held_count - 1);
+        assert!(
+            after_older < held,
+            "the older snapshots held memory: {after_older} vs {held}"
+        );
+
+        assert!(backend.shed_retained(Shed::Conversation, 0));
+        let last = active();
+        assert_eq!(backend.as_gemma4().unwrap().prefix_cache_count(), 0);
+        assert!(
+            last < after_older,
+            "the last snapshot held memory: {last} vs {after_older}"
+        );
+        eprintln!(
+            "[shed] load {at_load} B, held {held} B ({held_count} snapshots), older shed {after_older} B, \
+             last shed {last} B; predicted resident {} B, 4K peak adds {} B",
+            peak.resident, peak.transient
+        );
+
+        // The next request starts from nothing and answers; with nothing left there is nothing
+        // to let go of, however much would be needed.
+        let reply = ask(&mut backend, "after", "Be terse.".to_string());
+        assert!(
+            !(reply.visible.trim().is_empty() && reply.reasoning.trim().is_empty()),
+            "no reply after the snapshots went"
+        );
+        backend.as_gemma4_mut().unwrap().drop_prefix_cache("after");
+        assert!(!backend.shed_retained(Shed::Conversation, u64::MAX));
     }
 
     /// A conversation state restored from disk must not change a single token.

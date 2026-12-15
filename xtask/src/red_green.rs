@@ -819,8 +819,8 @@ static DEFECTS: &[Defect] = &[
                   on was not the figure it reported. Found in task 016",
         revert: &[Mutation {
             path: "crates/lumen-server/src/engine.rs",
-            find: ") + image_tokens;\n            guard_prompt_fits(&self.backend, prompt_tokens)?;",
-            replace: ") + image_tokens;\n            // defect: the guard sees the text alone\n            guard_prompt_fits(&self.backend, prompt_tokens - image_tokens)?;",
+            find: ") + image_tokens;\n            guard_prompt_fits(&mut self.backend, prompt_tokens)?;",
+            replace: ") + image_tokens;\n            // defect: the guard sees the text alone\n            guard_prompt_fits(&mut self.backend, prompt_tokens - image_tokens)?;",
         }],
         guards: &[srv_checkpoint(
             "engine::anthropic_batch_image_admission::the_batch_guard_admits_on_the_count_it_reports",
@@ -878,7 +878,7 @@ static DEFECTS: &[Defect] = &[
                   oversized prompt is a Metal out-of-memory instead of a refusal",
         revert: &[Mutation {
             path: "crates/lumen-server/src/engine.rs",
-            find: "        guard_prompt_fits(&self.backend, prompt_tokens)?;\n\n        let ov = req.sampling_overrides();\n        let output_ids = self.backend.generate(",
+            find: "        guard_prompt_fits(&mut self.backend, prompt_tokens)?;\n\n        let ov = req.sampling_overrides();\n        let output_ids = self.backend.generate(",
             replace: "        // defect: no guard\n\n        let ov = req.sampling_overrides();\n        let output_ids = self.backend.generate(",
         }],
         guards: &[srv_checkpoint(
@@ -2998,7 +2998,7 @@ static DEFECTS: &[Defect] = &[
         symptom: "the Qwen family let go of its prefix snapshots and sessions when asked whatever the overage: a prompt too large for the machine anyway cost the warm cache and was refused all the same",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/lib.rs",
-            find: "if !active.is_some_and(|a| retained::could_cover(overage, a, self.weight_file_bytes)) {",
+            find: "if !active.is_some_and(|a| retained::could_cover(overage, a, held)) {",
             replace: "if false { // defect: whatever the overage",
         }],
         guards: &[mlx_lib(
@@ -3099,6 +3099,194 @@ static DEFECTS: &[Defect] = &[
         }],
         guards: &[srv(
             "engine::prefill_peak_guard::a_backend_that_gives_up_one_unit_at_a_step_is_asked_again_until_the_prefill_fits",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-shed-ignores-the-cover",
+        symptom: "Gemma 4 let go of a prefix snapshot when asked whatever the overage: a prompt too large for the machine anyway cost the warm cache and was refused all the same",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
+            find: "if !active.is_some_and(|a| retained::could_cover(overage, a, weights)) {",
+            replace: "if false { // defect: whatever the overage",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::guard_tests::a_step_that_could_not_cover_the_overage_lets_go_of_nothing",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-shed-takes-the-newest-snapshot",
+        symptom: "Gemma 4 gave up the snapshot used last instead of the one used longest ago, so the conversation the next request continues was the first to go and every older one stayed",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
+            find: ".min_by_key(|(_, e)| e.last_access)",
+            replace: ".max_by_key(|(_, e)| e.last_access) // defect: the newest, not the coldest",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::guard_tests::the_older_snapshots_go_coldest_first_and_the_newest_stays",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-older-points-take-the-newest",
+        symptom: "Gemma 4's first step of letting go gave up every snapshot including the newest, so the cheap step cost the conversation too and the second step had nothing left to be worth its cost",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
+            find: "Shed::OlderPoints => 1,",
+            replace: "Shed::OlderPoints => 0, // defect: the newest goes too",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::guard_tests::the_older_snapshots_go_coldest_first_and_the_newest_stays",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "weight-files-stay-in-the-resident",
+        symptom: "the guard counted the weight files' size as resident for good, though a checkpoint's files can hold what a request never loads (Gemma 4's vision tower, a draft head): every prompt was predicted that much heavier than it is, and one near the limit was refused with room to spare",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/retained.rs",
+            find: "    if active < weight_files / 2 {\n        weight_files\n    } else {\n        active\n    }",
+            replace: "    active.max(weight_files) // defect: the files stand in for good",
+        }],
+        guards: &[mlx_lib(
+            "retained::tests::what_is_in_use_stands_for_the_weights_once_they_are_mapped",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-first-request-measured-on-an-empty-machine",
+        symptom: "Gemma 4's guard measured what is in use alone, and MLX maps the weights lazily (nothing in use right after a load), so the first request after a load was checked against a machine with 14 GB more room than it has",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
+            find: "resident: retained::resident_bytes(active, self.weight_file_bytes),",
+            replace: "resident: active, // defect: nothing is in use before the first forward",
+        }],
+        guards: &[mlx_checkpoint(
+            "tests::the_guard_reaches_gemma_and_shedding_gives_back_what_the_snapshots_held",
+        )],
+        needs_checkpoint: true,
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-peak-model-counts-every-layer",
+        symptom: "the Gemma 4 prediction counted K and V for every prompt token in all 30 layers, though 25 of them keep a window: the kept bytes a token came out six times too large and a long prompt was refused that the machine would have served",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_backend.rs",
+            find: ".filter(|k| k.is_full())",
+            replace: ".filter(|_| true) // defect: sliding layers count too",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::guard_tests::the_kept_bytes_a_token_come_off_the_full_attention_layers_alone",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-fixed-part-borrowed-from-qwen",
+        symptom: "the Gemma 4 prediction used the Qwen checkpoints' 100 MB a layer for one chunk's activations where Gemma 4 measures 34-43 MB: every prediction was 1.7 GB over the high-water mark the real prefill reached",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/prefill_budget.rs",
+            find: "pub const GEMMA4_FIXED_BYTES_PER_LAYER: u64 = 45_000_000;",
+            replace: "pub const GEMMA4_FIXED_BYTES_PER_LAYER: u64 = 100_000_000; // defect: Qwen's constant",
+        }],
+        guards: &[mlx_lib(
+            "prefill_budget::peak_model::the_prediction_covers_the_measured_peaks_closely",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-guard-has-no-prediction",
+        symptom: "the server asked the backend for a prefill's predicted peak and Gemma 4 answered none, so the guard never ran for it: a prompt too large for the machine went to Metal instead of being refused",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "Self::Gemma4(g) => g.prefill_peak(prompt_tokens),",
+            replace: "Self::Gemma4(_) => None, // defect: no prediction",
+        }],
+        guards: &[mlx_checkpoint(
+            "tests::the_guard_reaches_gemma_and_shedding_gives_back_what_the_snapshots_held",
+        )],
+        needs_checkpoint: true,
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-backend-not-asked-to-shed",
+        symptom: "the server asked the backend to let go of retained state and Gemma 4 answered no without looking, so its prefix snapshots were never given up for the guard and a prompt that would have fit was refused",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "Self::Gemma4(g) => g.shed(how, overage),",
+            replace: "Self::Gemma4(_) => false, // defect: never asked",
+        }],
+        guards: &[mlx_checkpoint(
+            "tests::the_guard_reaches_gemma_and_shedding_gives_back_what_the_snapshots_held",
+        )],
+        needs_checkpoint: true,
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "flash-next-guard-has-no-prediction",
+        symptom: "the guard asked the backend for a prefill's predicted peak and Flash-Next answered none (its runner is not the native one), so the guard never ran for it and retained sessions and snapshots could not be let go of to make a prompt fit",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "RunnerImpl::Qwen4Exp(r) => Some(r.prefill_peak(active, prompt_tokens, working_set)),",
+            replace: "RunnerImpl::Qwen4Exp(_) => None, // defect: no prediction",
+        }],
+        guards: &[mlx(
+            "tests::flash_next_is_measured_against_what_its_plan_holds_not_its_files",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "flash-next-held-bytes-are-the-files",
+        symptom: "the guard took what Flash-Next could not give back to be its checkpoint's file size, which is mostly experts on the SSD and many times what it holds: nothing was ever worth letting go of, and the prefill was measured as if hundreds of GB were resident",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "RunnerImpl::Qwen4Exp(r) => r.planned_resident(),",
+            replace: "RunnerImpl::Qwen4Exp(_) => weight_files, // defect: the files, not the plan's trunk and pool",
+        }],
+        guards: &[mlx(
+            "tests::flash_next_is_measured_against_what_its_plan_holds_not_its_files",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "flash-next-resident-is-the-measure-alone",
+        symptom: "Flash-Next's guard counted what is in use and not the pool the plan holds once it is full: a prefill fills the pool as it reads experts, so a prompt was admitted against memory the pool was about to take",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: "resident: active.max(self.planned_resident),",
+            replace: "resident: active, // defect: the pool is not full yet",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::the_runner_is_measured_against_what_its_plan_holds_and_the_prompt_at_hand",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "flash-next-reserve-ignores-the-prompt",
+        symptom: "Flash-Next's guard reserved room for the longest prompt the plan allows whatever the prompt was: a short chat was refused on a crowded machine for memory a long one would have needed",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: "                self.chunk,\n                prompt_tokens,\n                self.scores_budget,",
+            replace: "                self.chunk,\n                self.ctx_tokens, // defect: always the longest\n                self.scores_budget,",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::the_runner_is_measured_against_what_its_plan_holds_and_the_prompt_at_hand",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "flash-next-plan-and-guard-reserve-differ",
+        symptom: "the memory plan and the prompt guard each worked out what a prefill needs beyond the pool, and they drifted: the guard refused a prompt the plan had made room for, or admitted one it had not",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: "    let reserve = prompt_reserve(cfg, chunk, ctx_tokens, scores_budget);",
+            replace: "    let reserve = prefill_reserve(chunk, ctx_tokens, cfg.kv_bytes_per_token(), 0); // defect: no scores",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::the_reserve_for_the_longest_prompt_is_what_the_plan_reserved",
         )],
         ..PLAIN
     },

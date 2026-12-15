@@ -187,11 +187,12 @@ pub const GRID_QUANTUM: usize = 256;
 /// predicts it: a fixed part for one chunk's activations, what every prompt token keeps (the
 /// full-attention K and V, and more), and the largest chunk's attention scores.
 ///
-/// Fitted on three Qwen checkpoints (M3 Max, chunk 2048, prefill high-water mark at 4K-32K):
-/// the per-token part is the architecture's to within 1 % (KV plus the scores, stored bf16), and
-/// the fixed part tracks the layer count (85-98 MB a layer at a 2048-row chunk); against the
-/// measured high-water marks the total is never under and at most 4 % over (the table is in
-/// issue #17 and in this module's tests).
+/// Fitted on three Qwen checkpoints and one Gemma 4 (M3 Max, chunk 2048, prefill high-water mark
+/// at 4K-32K, and to 54K for Gemma): the per-token part is the architecture's to within 1 % (KV
+/// plus the scores, stored bf16), and the fixed part tracks the layer count (85-98 MB a layer for
+/// Qwen, 34-43 MB for Gemma 4, at a 2048-row chunk); against the measured high-water marks the
+/// total is never under and at most 5 % over (the table is in issue #17 and in this module's
+/// tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillPeakModel {
     pub layers: usize,
@@ -199,10 +200,18 @@ pub struct PrefillPeakModel {
     /// What one prompt token keeps resident: the full-attention layers' K and V, plus about
     /// `2 * hidden` the measurements found beyond them.
     pub bytes_per_token: u64,
+    /// The fixed part of the peak, per layer, at a 2048-row chunk (it grows with the chunk): one
+    /// chunk's activations, which depend on how wide the layer is, so each family has its own
+    /// ([`PEAK_FIXED_BYTES_PER_LAYER`], [`GEMMA4_FIXED_BYTES_PER_LAYER`]).
+    pub fixed_per_layer: u64,
 }
 
-/// The fixed part of a prefill's peak, per layer, at a 2048-row chunk (it grows with the chunk).
+/// [`PrefillPeakModel::fixed_per_layer`] fitted on the Qwen 3.5 / 3.6 checkpoints.
 pub const PEAK_FIXED_BYTES_PER_LAYER: u64 = 100_000_000;
+/// [`PrefillPeakModel::fixed_per_layer`] fitted on Gemma 4 26B-A4B: what is left of the measured
+/// high-water mark once the kept K/V and the scores are taken off is 34-43 MB a layer (1.0-1.3 GB
+/// over its 30 layers); this is the smallest round value never under it.
+pub const GEMMA4_FIXED_BYTES_PER_LAYER: u64 = 45_000_000;
 /// Bytes per attention score as the prefill keeps them (bf16), against the f32
 /// [`SCORES_BYTES_PER_ELEM`] the scores budget is projected in.
 pub const SCORES_STORED_BYTES: u64 = 2;
@@ -210,8 +219,7 @@ pub const SCORES_STORED_BYTES: u64 = 2;
 impl PrefillPeakModel {
     /// The peak a prefill of `len` tokens on `grid` adds to what is in use.
     pub fn transient_bytes(&self, grid: &PrefillGrid, len: usize) -> u64 {
-        let fixed =
-            PEAK_FIXED_BYTES_PER_LAYER * self.layers as u64 * grid.requested() as u64 / 2048;
+        let fixed = self.fixed_per_layer * self.layers as u64 * grid.requested() as u64 / 2048;
         let kept = self.bytes_per_token.saturating_mul(len as u64);
         let mut start = 0usize;
         let mut scores = 0u64;
@@ -569,12 +577,15 @@ mod peak_model {
         // Qwen3.6-27B: 64 layers, 24 heads, 16 full-attention layers x 4 x 256, hidden 5120.
         // Qwen3.6-35B-A3B: 40 layers, 16 heads, 10 full-attention layers x 2 x 256, hidden 2048.
         let kv = |full: u64, kv_heads: u64, hidden: u64| full * 2 * kv_heads * 256 * 2 + 2 * hidden;
-        let cases: [(PrefillPeakModel, f64, &[(usize, f64)]); 3] = [
+        // Gemma 4 26B-A4B (4-bit): 30 layers, 16 heads, hidden 2816, 5 full-attention layers x
+        // 2 KV heads x 512 (K = V), the other 25 keep a 1024-token window.
+        let cases: [(PrefillPeakModel, f64, &[(usize, f64)]); 4] = [
             (
                 PrefillPeakModel {
                     layers: 32,
                     heads: 16,
                     bytes_per_token: kv(8, 4, 4096),
+                    fixed_per_layer: PEAK_FIXED_BYTES_PER_LAYER,
                 },
                 7.35,
                 &[
@@ -589,6 +600,7 @@ mod peak_model {
                     layers: 64,
                     heads: 24,
                     bytes_per_token: kv(16, 4, 5120),
+                    fixed_per_layer: PEAK_FIXED_BYTES_PER_LAYER,
                 },
                 15.24,
                 &[
@@ -603,9 +615,28 @@ mod peak_model {
                     layers: 40,
                     heads: 16,
                     bytes_per_token: kv(10, 2, 2048),
+                    fixed_per_layer: PEAK_FIXED_BYTES_PER_LAYER,
                 },
                 18.47,
                 &[(4096, 22.3342), (16384, 23.3068)],
+            ),
+            (
+                PrefillPeakModel {
+                    layers: 30,
+                    heads: 16,
+                    bytes_per_token: 5 * 2 * 2 * 512 * 2 + 2 * 2816,
+                    fixed_per_layer: GEMMA4_FIXED_BYTES_PER_LAYER,
+                },
+                14.21,
+                &[
+                    (4096, 15.87),
+                    (8192, 16.25),
+                    (16384, 16.91),
+                    (24576, 17.62),
+                    (32768, 18.38),
+                    (54000, 20.17),
+                    (65000, 20.74),
+                ],
             ),
         ];
         for (model, resident, points) in cases {
@@ -629,6 +660,7 @@ mod peak_model {
             layers: 64,
             heads: 24,
             bytes_per_token: 75_776,
+            fixed_per_layer: PEAK_FIXED_BYTES_PER_LAYER,
         };
         let g = grid(24);
         let (a, b) = (

@@ -273,6 +273,11 @@ pub(crate) struct Qwen4ExpRunner {
     /// Bytes MLX may hold (live buffers plus its buffer cache) before it stops recycling the
     /// cache: the GPU memory the plan was made for.
     memory_budget: u64,
+    /// Bytes the trunk and the expert pool hold once the pool is full (what the plan counts as
+    /// resident): the floor of what is in use, which no retained state is part of.
+    planned_resident: u64,
+    /// Most bytes of attention scores a chunk holds at once, as the plan was made with.
+    scores_budget: u64,
     /// L2 tier (`LUMEN_KV_DISK`): session states at prefill-grid points, so a
     /// restarted server resumes a conversation without reading the model again.
     disk: Option<DiskKvStore>,
@@ -395,6 +400,15 @@ fn prefill_reserve(chunk: usize, ctx_tokens: usize, kv_per_token: u64, scores: u
     600_000_000 + chunk as u64 * 1_100_000 + ctx_tokens as u64 * kv_per_token + scores / 2
 }
 
+/// [`prefill_reserve`] for a prompt of `tokens` tokens: the scores a chunk holds against the
+/// whole prompt, capped by the budget it is blocked to. The plan reserves this for its longest
+/// prompt ([`MemoryPlan::reserve`]); the prompt guard asks it for the prompt at hand.
+fn prompt_reserve(cfg: &Qwen4ExpConfig, chunk: usize, tokens: usize, scores_budget: u64) -> u64 {
+    let scores =
+        (cfg.num_attention_heads as u64 * chunk as u64 * tokens as u64 * 4).min(scores_budget);
+    prefill_reserve(chunk, tokens, cfg.kv_bytes_per_token(), scores)
+}
+
 /// The chunk, the context and the expert pool for a Mac whose GPU may use `usable` bytes: what
 /// the working set leaves after the trunk (`resident` bytes of weights, the token embedding
 /// included) and a prefill's reserve.
@@ -417,10 +431,7 @@ fn plan_memory(
         CONTEXT_TOKENS
     });
     let scores_budget: u64 = if tight { 800_000_000 } else { 2_000_000_000 };
-    // What a chunk against the whole context would hold, capped by the budget it is blocked to.
-    let scores =
-        (cfg.num_attention_heads as u64 * chunk as u64 * ctx_tokens as u64 * 4).min(scores_budget);
-    let reserve = prefill_reserve(chunk, ctx_tokens, cfg.kv_bytes_per_token(), scores);
+    let reserve = prompt_reserve(cfg, chunk, ctx_tokens, scores_budget);
     let embedding_on_disk = if super::model::embed_from_disk::get() {
         cfg.token_embedding_bytes()
     } else {
@@ -897,6 +908,8 @@ impl Qwen4ExpRunner {
                 chunk,
                 ctx_tokens,
                 memory_budget: choice.usable,
+                planned_resident: plan.trunk + choice.pool,
+                scores_budget: plan.scores_budget,
                 disk,
                 fingerprint,
                 spec,
@@ -925,6 +938,35 @@ impl Qwen4ExpRunner {
             feed_growth(self.model.config(), kv_tokens, states),
             self.memory_budget,
         )
+    }
+
+    /// A prefill of `prompt_tokens` tokens as the prompt guard measures it: what is in use
+    /// (`active`), though never less than the trunk and the pool the plan holds once the pool is
+    /// full, plus what the prompt needs beyond them ([`prompt_reserve`]), against `working_set`.
+    /// The plan sizes the pool so that a prompt up to the context fits beside it, so a prompt
+    /// past `working_set` is one that retained state has crowded.
+    pub(crate) fn prefill_peak(
+        &self,
+        active: u64,
+        prompt_tokens: usize,
+        working_set: u64,
+    ) -> crate::PrefillPeak {
+        crate::PrefillPeak {
+            resident: active.max(self.planned_resident),
+            transient: prompt_reserve(
+                self.model.config(),
+                self.chunk,
+                prompt_tokens,
+                self.scores_budget,
+            ),
+            working_set,
+        }
+    }
+
+    /// The bytes no retained state is part of (see `planned_resident`): what letting go of every
+    /// session and snapshot leaves in use, at the most.
+    pub(crate) fn planned_resident(&self) -> u64 {
+        self.planned_resident
     }
 
     /// One `mem_log` line: the allocator's counters and the bytes the sequences and snapshots
@@ -2135,7 +2177,7 @@ impl Runner for Qwen4ExpRunner {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Resident weights for the plan tests: 3.6 GB, what the plan assumed for every build before
@@ -2634,6 +2676,58 @@ mod tests {
         })
     }
 
+    /// The guard asks for the reserve of the prompt at hand, the plan reserved it for its longest
+    /// prompt: one formula, so the two cannot drift apart.
+    #[test]
+    fn the_reserve_for_the_longest_prompt_is_what_the_plan_reserved() {
+        f32_kv(|| {
+            let cfg = real_config();
+            for usable in [9_400_000_000u64, 14_000_000_000, 30_000_000_000] {
+                let plan = plan_memory(usable, &cfg, TRUNK, None, None);
+                assert_eq!(
+                    prompt_reserve(&cfg, plan.chunk, plan.ctx_tokens, plan.scores_budget),
+                    plan.reserve,
+                    "a {usable} B plan"
+                );
+            }
+        })
+    }
+
+    #[test]
+    fn a_shorter_prompt_needs_less_beyond_the_pool_and_each_token_adds_its_kv() {
+        f32_kv(|| {
+            let cfg = real_config();
+            let plan = plan_memory(14_000_000_000, &cfg, TRUNK, None, None);
+            let reserve = |n: usize| prompt_reserve(&cfg, plan.chunk, n, plan.scores_budget);
+            assert!(reserve(1_000) < reserve(8_000));
+            assert!(reserve(8_000) < reserve(plan.ctx_tokens));
+            assert!(
+                reserve(9_000) - reserve(8_000) >= 1_000 * cfg.kv_bytes_per_token(),
+                "a token adds at least the KV it keeps"
+            );
+        })
+    }
+
+    #[test]
+    fn the_runner_is_measured_against_what_its_plan_holds_and_the_prompt_at_hand() {
+        const GB: u64 = 1_000_000_000;
+        let r = planned_to_hold(tiny_runner(16), 10 * GB);
+        // Less in use than the plan holds (the pool is not full yet): the plan's figure.
+        assert_eq!(r.prefill_peak(4 * GB, 100, 30 * GB).resident, 10 * GB);
+        // More in use (retained sessions and snapshots): what is in use.
+        let p = r.prefill_peak(12 * GB, 100, 30 * GB);
+        assert_eq!((p.resident, p.working_set), (12 * GB, 30 * GB));
+        assert_eq!(
+            p.transient,
+            prompt_reserve(r.model.config(), 16, 100, r.scores_budget)
+        );
+        assert!(
+            r.prefill_peak(0, 5_000, 0).transient > r.prefill_peak(0, 100, 0).transient,
+            "a longer prompt needs more"
+        );
+        assert_eq!(r.planned_resident(), 10 * GB);
+    }
+
     #[test]
     fn a_runner_without_a_budget_never_falls_short_and_a_tiny_one_always_does() {
         let mut r = tiny_runner(16);
@@ -2652,8 +2746,14 @@ mod tests {
         super::super::config::kv_bf16::with(false, f)
     }
 
-    fn tiny_runner(chunk: usize) -> Qwen4ExpRunner {
+    pub(crate) fn tiny_runner(chunk: usize) -> Qwen4ExpRunner {
         tiny_runner_with(chunk, MtpMode::Off, None)
+    }
+
+    /// `r` planned to hold `bytes` once its pool is full, for the guard's tests.
+    pub(crate) fn planned_to_hold(mut r: Qwen4ExpRunner, bytes: u64) -> Qwen4ExpRunner {
+        r.planned_resident = bytes;
+        r
     }
 
     fn tiny_runner_with(chunk: usize, mtp: MtpMode, budget: Option<u64>) -> Qwen4ExpRunner {
@@ -2698,6 +2798,8 @@ mod tests {
             chunk,
             ctx_tokens: 1_000_000,
             memory_budget: u64::MAX,
+            planned_resident: 0,
+            scores_budget: 2_000_000_000,
             disk: None,
             fingerprint: String::new(),
             spec,
