@@ -8,7 +8,9 @@
 //! a next prompt is likely to start from: one token before the end of the prompt (so a repeated
 //! prompt can still be fed its last token and give logits), the end of the prompt, and the end of
 //! the turn the model wrote (so a client that sends the reply back, reasoning included, starts
-//! from the end of it).
+//! from the end of it). Only the newest two requests' points are kept ([`RETENTION`], the
+//! bound [`crate::retained`] gives every backend): each pins a set of window buffers nothing else
+//! holds, so keeping them all grew a long conversation's memory without bound.
 //!
 //! Images ride along. A prompt names each image by a run of image tokens (one per 40-pixel block);
 //! what the run stands for is the image's features, computed by the vision tower only when a token
@@ -40,6 +42,7 @@ use crate::chat_io::{
     BackendStreamEvent, ChatTurn, ParsedResponse, ResolvedToolChoice, StopCause, ToolDef,
     tool_result_order,
 };
+use crate::retained::{Retention, RewindPoints, Shed, Sheddable, could_cover, weight_bytes_in};
 use crate::text_tokenizer::{TextTokenizer, TokenizeStats};
 
 /// Tokens a prefill feeds at a time. The activations of one chunk are bounded by its length, the
@@ -191,18 +194,56 @@ struct Retained {
     /// What the caches have seen.
     keys: Vec<Key>,
     cache: Inkling2Cache,
-    /// Lengths the caches can go back to, ascending, with their convolution states.
-    points: Vec<(usize, RewindPoint)>,
+    /// Lengths the caches can go back to, with their convolution states.
+    points: RewindPoints<RewindPoint>,
     /// The draft head's context taps of the newest positions, when the request that left these
     /// caches speculated; it ends where the caches do.
     taps: Option<TapRing>,
+}
+
+impl Retained {
+    /// What a request leaves for the next one: its caches, what they have seen, the newest
+    /// points it has up to [`RETENTION`], and the taps.
+    fn new(
+        keys: Vec<Key>,
+        cache: Inkling2Cache,
+        mut points: RewindPoints<RewindPoint>,
+        taps: Option<TapRing>,
+    ) -> Self {
+        points.settle();
+        Self {
+            keys,
+            cache,
+            points,
+            taps,
+        }
+    }
+
+    /// The caches taken back to the longest point `prompt` shares with them, with the points that
+    /// are still valid, how many prompt tokens they hold and their taps; `None` when no point is
+    /// shared or the caches cannot go back, and the request starts from fresh ones.
+    fn take_back(mut self, prompt: &[Key]) -> Option<Resume> {
+        let len = self.points.reusable(&self.keys, prompt)?;
+        self.cache.rewind(len, self.points.at(len)?).ok()?;
+        self.points.went_back_to(len);
+        // The taps go back with the caches; if they cannot, the draft starts from what is fed next.
+        let taps = self
+            .taps
+            .and_then(|mut t| t.truncate_to(len).ok().map(|()| t));
+        Some(Resume {
+            cache: self.cache,
+            points: self.points,
+            start: len,
+            taps,
+        })
+    }
 }
 
 /// What a request starts from: caches (retained or fresh), the points they can go back to, how
 /// many prompt tokens they hold, and the taps that go with them.
 struct Resume {
     cache: Inkling2Cache,
-    points: Vec<(usize, RewindPoint)>,
+    points: RewindPoints<RewindPoint>,
     start: usize,
     taps: Option<TapRing>,
 }
@@ -226,20 +267,58 @@ pub struct Inkling2Backend {
     draft: Option<Option<DraftModel>>,
     /// Drafts to check per block; `None` or 0 is the plain loop.
     draft_depth: Option<usize>,
+    /// The size of the checkpoint's weight files, about what the GPU holds for the model (a bit
+    /// more: the draft head is in the files and read on first use), so what is resident beyond it
+    /// is about the most that letting go of the conversation could free.
+    weights_bytes: u64,
 }
 
-/// The longest recorded point the caches can go back to for a prompt `new`: its tokens are a
-/// prefix of `new` and shorter than it (at least one token is left to feed, since the logits of
-/// the next token come from feeding).
-fn reusable_point<T: PartialEq>(
-    lengths: impl Iterator<Item = usize>,
-    seen: &[T],
-    new: &[T],
-) -> Option<usize> {
-    lengths
-        .filter(|&len| len > 0 && len < new.len() && len <= seen.len())
-        .filter(|&len| seen[..len] == new[..len])
-        .max()
+/// Rewind points: three a request (one token before the end of its prompt, the end of its
+/// prompt, and the end of its reply), the newest two requests' kept.
+///
+/// A point holds views of the buffers the sliding-window visits' KV caches had when it was taken,
+/// and the cache has moved on to others since, so every point keeps a buffer set alive that
+/// nothing else holds: about a quarter of a GB each on the 16 GB build (a replica measured it and
+/// the figure is scaled to the real shapes). Three points a turn and no limit grew the
+/// conversation's memory by most of a GB a turn, until a prompt that would have fit was refused for
+/// the memory the retained state held. The newest request's points cover a repeated prompt, a
+/// regenerated reply, and the next turn; the request before it covers an edit of the last message.
+const RETENTION: Retention = Retention::new(3, 2);
+
+/// What this backend keeps between requests is one conversation, and its rewind points are the
+/// cheap part of it ([`crate::retained`]); [`shed_step`] decides.
+impl Sheddable for Inkling2Backend {
+    fn shed(&mut self, how: Shed, overage: u64) -> bool {
+        let active = crate::metal_memory::get_active_memory()
+            .ok()
+            .map(|a| a as u64);
+        shed_step(&mut self.retained, how, overage, active, self.weights_bytes)
+    }
+}
+
+/// One step of letting go of `retained`, with the memory the GPU has in use (`active`, `None`
+/// when it could not be read) and the size of the checkpoint's weight files.
+///
+/// The older points go unconditionally: after the bound there are few of them, and nothing else
+/// holds what they pin. The conversation is only let go of when that could be enough: the GPU holds
+/// the weights whatever happens, so what is resident beyond them is the most it can free, and a
+/// prompt that is too large for the machine anyway does not cost the conversation its caches.
+fn shed_step(
+    retained: &mut Option<Retained>,
+    how: Shed,
+    overage: u64,
+    active: Option<u64>,
+    weights: u64,
+) -> bool {
+    match how {
+        Shed::OlderPoints => retained
+            .as_mut()
+            .is_some_and(|kept| kept.points.shed_older()),
+        Shed::Conversation => {
+            active.is_some_and(|active| could_cover(overage, active, weights))
+                && retained.take().is_some()
+        }
+    }
 }
 
 impl Inkling2Backend {
@@ -303,6 +382,7 @@ impl Inkling2Backend {
             tower: None,
             draft: None,
             draft_depth: inkling2_draft::get().then_some(DEFAULT_DRAFT_DEPTH),
+            weights_bytes: weight_bytes_in(dir),
         })
     }
 
@@ -738,7 +818,7 @@ impl Inkling2Backend {
                 on_token,
             )?;
         }
-        points.push((cache.len(), cache.rewind_point()?));
+        points.push(cache.len(), cache.rewind_point()?);
         self.last_run = RunStats {
             prompt_tokens: prompt.ids.len(),
             reused_tokens: start,
@@ -754,12 +834,12 @@ impl Inkling2Backend {
         if speculate {
             ring.eval()?;
         }
-        self.retained = Some(Retained {
+        self.retained = Some(Retained::new(
             keys,
             cache,
             points,
-            taps: speculate.then_some(ring),
-        });
+            speculate.then_some(ring),
+        ));
         Ok(generated)
     }
 
@@ -831,47 +911,22 @@ impl Inkling2Backend {
     fn reusable_start(&self, keys: &[Key]) -> usize {
         self.retained
             .as_ref()
-            .and_then(|kept| {
-                reusable_point(kept.points.iter().map(|(len, _)| *len), &kept.keys, keys)
-            })
+            .and_then(|kept| kept.points.reusable(&kept.keys, keys))
             .unwrap_or(0)
     }
 
     /// The retained caches taken back to the longest point `prompt` shares with them, or fresh
     /// caches, with the points still valid, how many prompt tokens they hold and their taps.
     fn take_reusable(&mut self, prompt: &[Key]) -> Resume {
-        let fresh = |model: &Inkling2Model| Resume {
-            cache: model.make_cache(),
-            points: Vec::new(),
-            start: 0,
-            taps: None,
-        };
-        let Some(mut kept) = self.retained.take() else {
-            return fresh(&self.model);
-        };
-        let Some(len) = reusable_point(kept.points.iter().map(|(len, _)| *len), &kept.keys, prompt)
-        else {
-            return fresh(&self.model);
-        };
-        let at = kept
-            .points
-            .iter()
-            .position(|(l, _)| *l == len)
-            .expect("the point was found in this list");
-        if kept.cache.rewind(len, &kept.points[at].1).is_err() {
-            return fresh(&self.model);
-        }
-        kept.points.truncate(at + 1);
-        // The taps go back with the caches; if they cannot, the draft starts from what is fed next.
-        let taps = kept
-            .taps
-            .and_then(|mut t| t.truncate_to(len).ok().map(|()| t));
-        Resume {
-            cache: kept.cache,
-            points: kept.points,
-            start: len,
-            taps,
-        }
+        self.retained
+            .take()
+            .and_then(|kept| kept.take_back(prompt))
+            .unwrap_or_else(|| Resume {
+                cache: self.model.make_cache(),
+                points: RewindPoints::new(RETENTION),
+                start: 0,
+                taps: None,
+            })
     }
 
     /// Feeds `prompt[start..]` and returns the logits of its last token. Records the points a
@@ -881,7 +936,7 @@ impl Inkling2Backend {
         prompt: &[u32],
         start: usize,
         cache: &mut Inkling2Cache,
-        points: &mut Vec<(usize, RewindPoint)>,
+        points: &mut RewindPoints<RewindPoint>,
         images: Option<&ImageRows>,
     ) -> Result<Array> {
         let last = prompt.len() - 1;
@@ -889,14 +944,14 @@ impl Inkling2Backend {
             for chunk in prompt[start..last].chunks(PREFILL_CHUNK) {
                 self.model.advance_with(chunk, cache, images)?;
             }
-            points.push((last, cache.rewind_point()?));
+            points.push(last, cache.rewind_point()?);
         }
         let logits = self
             .model
             .forward_with(&prompt[last..], cache, true, images)?;
         logits.eval()?;
         cache.eval_state()?;
-        points.push((prompt.len(), cache.rewind_point()?));
+        points.push(prompt.len(), cache.rewind_point()?);
         Ok(logits)
     }
 }
@@ -908,7 +963,7 @@ impl Inkling2Backend {
         prompt: &[u32],
         start: usize,
         cache: &mut Inkling2Cache,
-        points: &mut Vec<(usize, RewindPoint)>,
+        points: &mut RewindPoints<RewindPoint>,
         images: Option<&ImageRows>,
         ring: &mut TapRing,
     ) -> Result<Array> {
@@ -924,7 +979,7 @@ impl Inkling2Backend {
                 let taps = self.model.advance_taps(chunk, cache, tap_ids, images)?;
                 ring.push(&taps, keep)?;
             }
-            points.push((last, cache.rewind_point()?));
+            points.push(last, cache.rewind_point()?);
         }
         let (logits, taps) =
             self.model
@@ -933,7 +988,7 @@ impl Inkling2Backend {
         taps.eval()?;
         cache.eval_state()?;
         ring.push(&taps, keep)?;
-        points.push((prompt.len(), cache.rewind_point()?));
+        points.push(prompt.len(), cache.rewind_point()?);
         Ok(logits)
     }
 }
@@ -1351,6 +1406,7 @@ pub fn turns_from_pairs(messages: &[(String, String)]) -> Result<Vec<ChatTurn<'_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::retained::reusable_point;
 
     /// RED before: a `max_tokens` of 0 (the server's "until the model ends its turn") gave an empty
     /// reply, and a large one was bounded by nothing but the memory the caches could grow into.
@@ -1435,31 +1491,6 @@ mod tests {
         let (same, same_images) = in_call_order(&turns[..2], &images[..2]);
         assert!(matches!(same, std::borrow::Cow::Borrowed(_)));
         assert!(matches!(same_images, std::borrow::Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn a_point_is_reusable_when_its_tokens_are_a_proper_prefix_of_the_new_prompt() {
-        let seen = [1, 2, 3, 4, 5, 6];
-        let lens = || [2usize, 4, 6].into_iter();
-        // The longest shared point below the new prompt's length.
-        assert_eq!(
-            reusable_point(lens(), &seen, &[1, 2, 3, 4, 9, 9, 9]),
-            Some(4)
-        );
-        assert_eq!(
-            reusable_point(lens(), &seen, &[1, 2, 3, 4, 5, 6, 7]),
-            Some(6)
-        );
-        // A prompt that is exactly a point leaves nothing to feed: the point before it is used.
-        assert_eq!(reusable_point(lens(), &seen, &[1, 2, 3, 4, 5, 6]), Some(4));
-        // A point whose tokens differ is not reusable, however long.
-        assert_eq!(reusable_point(lens(), &seen, &[1, 9, 3, 4, 5, 6, 7]), None);
-        assert_eq!(reusable_point(lens(), &seen, &[1, 2, 9, 9, 9]), Some(2));
-        // A prompt shorter than every point, or nothing recorded.
-        assert_eq!(reusable_point(lens(), &seen, &[1, 2]), None);
-        assert_eq!(reusable_point(std::iter::empty(), &seen, &[1, 2, 3]), None);
-        // A point past what was seen is a stale record.
-        assert_eq!(reusable_point([9usize].into_iter(), &seen, &[1; 20]), None);
     }
 
     #[test]
@@ -1751,6 +1782,159 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(sampling_config(0.3, 0.9, &ov).unwrap().top_k, 5);
+    }
+}
+
+/// What a request leaves for the next, on the tiny replica: the points a conversation keeps, which
+/// of them a prompt can go back to, and what can be let go of when the machine is short.
+#[cfg(test)]
+mod retained_tests {
+    use super::*;
+    use crate::inkling2::tests::load_replica;
+
+    /// A sequence that does not repeat within the lengths these tests feed.
+    fn ids(n: usize) -> Vec<u32> {
+        (0..n)
+            .map(|i| ((i * 31 + i / 5 * 17 + 3) % 250) as u32)
+            .collect()
+    }
+
+    fn keys(ids: &[u32]) -> Vec<Key> {
+        ids.iter().map(|&t| (t, 0)).collect()
+    }
+
+    /// A conversation of 200 tokens with a point every 20: the ten a client that kept asking
+    /// follow-ups would have left behind.
+    fn conversation() -> (Vec<u32>, Retained) {
+        let model = load_replica();
+        let ids = ids(260);
+        let mut cache = model.make_cache();
+        let mut points = RewindPoints::new(RETENTION);
+        for at in (20..=200).step_by(20) {
+            model.advance(&ids[at - 20..at], &mut cache).unwrap();
+            points.push(at, cache.rewind_point().unwrap());
+        }
+        let kept = Retained::new(keys(&ids[..200]), cache, points, None);
+        (ids, kept)
+    }
+
+    fn lengths(points: &RewindPoints<RewindPoint>) -> Vec<usize> {
+        points.lengths().collect()
+    }
+
+    /// RED before the limit: a request kept every point it was given, so each turn left three
+    /// more holding buffers the cache had moved on from, and the conversation's memory grew
+    /// until a prompt that would have fit was refused for it.
+    #[test]
+    fn a_conversation_keeps_the_newest_points_and_no_more() {
+        let (_, kept) = conversation();
+        assert_eq!(
+            lengths(&kept.points),
+            vec![100, 120, 140, 160, 180, 200],
+            "the newest two requests' of ten"
+        );
+    }
+
+    /// RED before the limit on going back: the points before the one a prompt goes back to all
+    /// stayed, so what a request held while it prefilled grew with the turns before it.
+    #[test]
+    fn going_back_to_a_point_keeps_room_for_the_requests_own_and_no_more() {
+        let (ids, kept) = conversation();
+        let resume = kept.take_back(&keys(&ids[..250])).expect("a shared point");
+        assert_eq!(resume.start, 200);
+        assert_eq!(resume.cache.len(), 200);
+        assert_eq!(
+            lengths(&resume.points),
+            vec![160, 180, 200],
+            "the newest of the points before it that leave room for the request's own three"
+        );
+
+        // A prompt that shares 130 tokens goes back to 120 and drops what is past it.
+        let (ids, kept) = conversation();
+        let mut other = ids[..250].to_vec();
+        other[130] = other[130].wrapping_add(1) % 250;
+        let resume = kept.take_back(&keys(&other)).expect("a shared point");
+        assert_eq!((resume.start, resume.cache.len()), (120, 120));
+        assert_eq!(lengths(&resume.points), vec![100, 120]);
+    }
+
+    /// A point that was let go of is not gone back to: a prompt that shares only what an evicted
+    /// point held starts from nothing, as one that shares no point does.
+    #[test]
+    fn a_prompt_that_shares_only_what_an_evicted_point_held_starts_cold() {
+        let (ids, kept) = conversation();
+        let mut other = ids[..250].to_vec();
+        other[70] = other[70].wrapping_add(1) % 250;
+        assert!(kept.take_back(&keys(&other)).is_none());
+    }
+
+    const GB: u64 = 1_000_000_000;
+
+    /// The older points go whatever the machine holds, and only the newest request's stay; with no
+    /// conversation, or nothing older, there is nothing to say yes about.
+    #[test]
+    fn shedding_older_points_leaves_the_newest_requests_and_says_whether_it_did() {
+        let (_, kept) = conversation();
+        let mut retained = Some(kept);
+        assert!(shed_step(&mut retained, Shed::OlderPoints, 0, None, 0));
+        assert_eq!(
+            lengths(&retained.as_ref().unwrap().points),
+            vec![160, 180, 200]
+        );
+        assert!(
+            !shed_step(&mut retained, Shed::OlderPoints, 0, None, 0),
+            "nothing older was left"
+        );
+        assert!(!shed_step(&mut None, Shed::OlderPoints, 0, None, 0));
+    }
+
+    /// RED when the conversation went whenever it was asked for: a prompt too large for the
+    /// machine anyway lost the caches and was refused all the same.
+    #[test]
+    fn the_conversation_is_only_let_go_of_when_what_is_beyond_the_weights_could_cover_it() {
+        // 27 GB resident on 16 GB of weights: 11 GB of state, so a 12 GB overage cannot be covered
+        // and the conversation stays...
+        let (_, kept) = conversation();
+        let mut retained = Some(kept);
+        assert!(!shed_step(
+            &mut retained,
+            Shed::Conversation,
+            12 * GB,
+            Some(27 * GB),
+            16 * GB
+        ));
+        assert!(
+            retained.is_some(),
+            "the caches are not worth losing for a refusal"
+        );
+        // ...nor when the machine could not be read...
+        assert!(!shed_step(
+            &mut retained,
+            Shed::Conversation,
+            1,
+            None,
+            16 * GB
+        ));
+        assert!(retained.is_some());
+        // ...and a 3 GB one can: the conversation goes, once.
+        assert!(shed_step(
+            &mut retained,
+            Shed::Conversation,
+            3 * GB,
+            Some(27 * GB),
+            16 * GB
+        ));
+        assert!(retained.is_none());
+        assert!(
+            !shed_step(
+                &mut retained,
+                Shed::Conversation,
+                3 * GB,
+                Some(27 * GB),
+                16 * GB
+            ),
+            "nothing was left to let go of"
+        );
     }
 }
 
@@ -2311,6 +2495,100 @@ mod real_checkpoint_tests {
             &mut |_| Ok(()),
         )
         .expect("chat")
+    }
+
+    /// A conversation of `turns` turns of about 600 tokens each, each answered with what the model
+    /// said (so the next prompt starts from the end of the last reply), kept by the backend; the
+    /// window buffers of the sliding-window visits are cut and grown again on the way.
+    fn converse(b: &mut Inkling2Backend, turns: usize) {
+        let mut asked: Vec<String> = Vec::new();
+        let mut answered: Vec<String> = Vec::new();
+        for turn in 0..turns {
+            let words: String = (0..300)
+                .map(|i| format!("lantern{} ", (turn * 977 + i * 13) % 997))
+                .collect();
+            asked.push(format!(
+                "Turn {turn}: note these words, then say ok. {words}"
+            ));
+            let mut messages: Vec<ChatTurn<'_>> = Vec::new();
+            for (i, text) in asked.iter().enumerate() {
+                messages.push(ChatTurn::User(text));
+                if let Some(said) = answered.get(i) {
+                    messages.push(ChatTurn::Assistant {
+                        text: said,
+                        tool_calls: &[],
+                    });
+                }
+            }
+            let reply = greedy(b, &messages, 8);
+            answered.push(reply.visible);
+        }
+    }
+
+    fn active() -> u64 {
+        crate::metal_memory::get_active_memory().expect("active memory") as u64
+    }
+
+    /// What the guard's shedding does on the real checkpoint: the conversation's points are cut to
+    /// the newest request's and the memory they held comes back; letting go of the conversation
+    /// gives back the rest, down to what the weights and the model's own state hold; the next
+    /// request starts from nothing and works; and the weights' file size is a floor the GPU's
+    /// resident memory stays above, which is what makes `could_cover` an upper bound.
+    #[test]
+    #[ignore = "needs the real checkpoint; set LUMEN_INKLING2_MODEL_DIR"]
+    fn shedding_gives_back_what_the_conversation_held() {
+        let mut b = backend();
+        let at_load = active();
+        assert!(
+            at_load >= b.weights_bytes * 9 / 10,
+            "resident {at_load} B after the load against weight files of {} B",
+            b.weights_bytes
+        );
+        converse(&mut b, 8);
+        let kept = b.retained.as_ref().expect("a retained conversation");
+        assert_eq!(
+            kept.points.len(),
+            RETENTION.kept(),
+            "the newest two requests'"
+        );
+        let held = active();
+        assert!(
+            held > at_load,
+            "the conversation holds memory: {held} vs {at_load}"
+        );
+
+        assert!(b.shed(Shed::OlderPoints, 0));
+        let after_points = active();
+        assert_eq!(
+            b.retained.as_ref().unwrap().points.len(),
+            RETENTION.per_request()
+        );
+        assert!(
+            after_points < held,
+            "the older points held buffers: {after_points} vs {held}"
+        );
+        assert!(!b.shed(Shed::OlderPoints, 0), "nothing older is left");
+
+        // More than the conversation can give back is not let go of; what it can give back is.
+        assert!(!b.shed(Shed::Conversation, u64::MAX));
+        assert!(b.retained.is_some());
+        assert!(b.shed(Shed::Conversation, 1));
+        assert!(b.retained.is_none());
+        let after_conversation = active();
+        assert!(
+            after_conversation < after_points,
+            "the caches held memory: {after_conversation} vs {after_points}"
+        );
+        eprintln!(
+            "[shed] load {at_load} B, conversation {held} B, points shed {after_points} B, \
+             conversation shed {after_conversation} B, weight files {} B",
+            b.weights_bytes
+        );
+
+        // And the next request starts from nothing and answers.
+        let turns = [ChatTurn::User("Name one primary color. One word.")];
+        greedy(&mut b, &turns, 8);
+        assert_eq!(b.last_run().reused_tokens, 0);
     }
 
     #[test]

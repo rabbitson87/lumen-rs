@@ -711,6 +711,30 @@ impl Sessions {
         }
     }
 
+    /// Drop the least recently used session, whichever it is, for the prefill guard: it sees a
+    /// prompt's size and not which conversation the prompt continues, so it cannot spare one, and
+    /// a prompt that would have continued it prefills from nothing. Whether there was one.
+    pub(crate) fn shed_least_recent<R: SessionRunner + ?Sized>(&mut self, runner: &mut R) -> bool {
+        let Some(victim) = self
+            .map
+            .iter()
+            .min_by_key(|(_, s)| s.last_access)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        let Some(state) = self.map.remove(&victim) else {
+            return false;
+        };
+        let _ = runner.remove_seq(state.seq_id);
+        eprintln!(
+            "[mlx] session={victim:?} let go of for the prefill guard; freed seq {} ({} tokens)",
+            state.seq_id,
+            state.tokens.len()
+        );
+        true
+    }
+
     /// Persist the turn: `tokens` (prompt + everything generated) behind
     /// `seq_id`, with its rollback point. The sequence is kept, not removed —
     /// its KV is what the next turn reuses.
@@ -1122,6 +1146,26 @@ mod tests {
         let mut k: Vec<String> = sessions.map.keys().cloned().collect();
         k.sort();
         k
+    }
+
+    /// The prefill guard lets go of one session a step, the least recently used whichever it is
+    /// (it cannot know which conversation the prompt continues), freeing its sequence, and says no
+    /// once none is left. RED when a step was a no-op, and when it left the sequence behind.
+    #[test]
+    fn letting_go_for_the_prefill_guard_drops_the_least_recently_used_session_a_step() {
+        let (mut sessions, mut runner) = three_sessions(10_000);
+        assert!(sessions.shed_least_recent(&mut runner));
+        assert_eq!(keys(&sessions), vec!["b", "c"]);
+        assert_eq!(runner.dropped, vec![1], "its sequence went with it");
+        assert!(sessions.shed_least_recent(&mut runner));
+        assert!(sessions.shed_least_recent(&mut runner));
+        assert_eq!(runner.dropped, vec![1, 2, 3]);
+        assert!(keys(&sessions).is_empty());
+        assert!(
+            !sessions.shed_least_recent(&mut runner),
+            "nothing left to let go of"
+        );
+        assert_eq!(runner.dropped, vec![1, 2, 3]);
     }
 
     /// A prompt for a new conversation drops the sessions that do not fit beside it, the least

@@ -92,6 +92,12 @@ const fn guard(
 const fn mlx(filter: &'static str) -> Guard {
     guard("lumen-mlx", "mlx-native", true, "", filter)
 }
+/// `lumen-mlx` lib guard with no feature and no GPU: the modules that compile under
+/// `default = []` (`retained`, `session`, `prefix_cache`, the ungated half of `lib.rs`), so the
+/// build takes seconds where an `mlx-native` one takes minutes.
+const fn mlx_lib(filter: &'static str) -> Guard {
+    guard("lumen-mlx", "", true, "", filter)
+}
 const fn dif(filter: &'static str) -> Guard {
     guard("lumen-diffusion", "mlx-native", false, "", filter)
 }
@@ -2874,12 +2880,225 @@ static DEFECTS: &[Defect] = &[
         name: "inkling2-reuse-takes-the-whole-prompt",
         symptom: "a retained conversation could be reused up to the whole of a repeated prompt, leaving no token to feed, so there were no logits for the next token and the request had nothing to sample from",
         revert: &[Mutation {
-            path: "crates/lumen-mlx/src/inkling2/backend.rs",
+            path: "crates/lumen-mlx/src/retained.rs",
             find: ".filter(|&len| len > 0 && len < new.len() && len <= seen.len())",
             replace: ".filter(|&len| len > 0 && len <= new.len() && len <= seen.len()) // defect: may take the whole prompt",
         }],
+        guards: &[mlx_lib(
+            "retained::tests::a_point_is_reusable_when_its_tokens_are_a_proper_prefix_of_the_new_prompt",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "retained-points-unbounded",
+        symptom: "a request left every rewind point it had for the next one: three a turn, each holding the window buffers the cache had since moved on from, so a conversation's resident memory grew by most of a GB a turn until the guard refused a prompt that would have fit for the memory the retained state held",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/retained.rs",
+            find: "keep_newest(&mut self.points, self.retention.kept());",
+            replace: "keep_newest(&mut self.points, usize::MAX); // defect: no limit on the points a request leaves",
+        }],
+        guards: &[mlx_lib(
+            "retained::tests::a_request_leaves_the_newest_points_up_to_the_bound_and_no_more",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-retained-does-not-settle-its-points",
+        symptom: "the Inkling 2 backend stored the conversation without bounding its points, though the bound is there to be asked for: the memory the retained state held grew by a turn's worth of points every turn",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/backend.rs",
+            find: "points.settle();",
+            replace: "// defect: the points a request leaves are not bounded",
+        }],
         guards: &[mlx(
-            "inkling2::backend::tests::a_point_is_reusable_when_its_tokens_are_a_proper_prefix_of_the_new_prompt",
+            "inkling2::backend::retained_tests::a_conversation_keeps_the_newest_points_and_no_more",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "retained-going-back-keeps-every-older-point",
+        symptom: "a request that went back to a point kept every point before it too, so what a prefill held while it ran grew with the turns before it, and the buffers of the old points were let go of only after the prefill",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/retained.rs",
+            find: "keep_newest(&mut self.points, self.retention.before_a_request());",
+            replace: "// defect: every older point stays",
+        }],
+        guards: &[mlx_lib(
+            "retained::tests::going_back_keeps_room_for_the_requests_own_points_and_the_one_it_went_back_to",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-taking-back-keeps-the-points-past-it",
+        symptom: "the caches went back to a point and the points past it stayed: a later prompt could go back to a length the caches no longer hold",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/backend.rs",
+            find: "self.points.went_back_to(len);",
+            replace: "// defect: the points past the one it went back to stay",
+        }],
+        guards: &[mlx(
+            "inkling2::backend::retained_tests::going_back_to_a_point_keeps_room_for_the_requests_own_and_no_more",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "retained-shed-keeps-one-point",
+        symptom: "letting go of the older points kept only the newest one, so the next turn of a conversation, which starts from the point before the reply, found none and prefilled from nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/retained.rs",
+            find: "keep_newest(&mut self.points, self.retention.per_request);",
+            replace: "keep_newest(&mut self.points, 1); // defect: only the newest point",
+        }],
+        guards: &[mlx_lib(
+            "retained::tests::shedding_older_points_leaves_the_newest_requests_and_says_whether_it_did",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "retained-shed-conversation-without-cover",
+        symptom: "a prompt too large for the machine whatever the conversation held cost the conversation its caches: the guard let go of them even where they could not have made it fit, and the next request prefilled from nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/retained.rs",
+            find: "overage <= active.saturating_sub(weights)",
+            replace: "true // defect: lets go whatever the overage",
+        }],
+        guards: &[mlx_lib(
+            "retained::tests::what_could_cover_is_what_is_resident_beyond_the_weights",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-shed-step-ignores-the-cover",
+        symptom: "the Inkling 2 backend let go of the conversation when asked whatever the overage, though the rule that says when that could be enough exists: a prompt too large for the machine cost the conversation its caches and was refused all the same",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/backend.rs",
+            find: "active.is_some_and(|active| could_cover(overage, active, weights))",
+            replace: "active.is_some() // defect: whatever the overage",
+        }],
+        guards: &[mlx(
+            "inkling2::backend::retained_tests::the_conversation_is_only_let_go_of_when_what_is_beyond_the_weights_could_cover_it",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "retained-weights-read-a-link-as-its-own-size",
+        symptom: "a model folder that is a Hugging Face snapshot (links to blobs) counted a few hundred bytes of weights, so everything resident looked freeable and the conversation was let go of for a prompt that could not fit anyway",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/retained.rs",
+            find: ".filter_map(|p| std::fs::metadata(p).ok())",
+            replace: ".filter_map(|p| p.symlink_metadata().ok()) // defect: the link's own size",
+        }],
+        guards: &[mlx_lib(
+            "retained::tests::weights_are_counted_through_the_links_that_a_hub_snapshot_is_made_of",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen35-shed-ignores-the-cover",
+        symptom: "the Qwen family let go of its prefix snapshots and sessions when asked whatever the overage: a prompt too large for the machine anyway cost the warm cache and was refused all the same",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "if !active.is_some_and(|a| retained::could_cover(overage, a, self.weight_file_bytes)) {",
+            replace: "if false { // defect: whatever the overage",
+        }],
+        guards: &[mlx_lib(
+            "tests::the_prefill_guard_lets_go_of_a_snapshot_a_step_and_only_when_it_could_cover_the_overage",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen35-shed-sessions-takes-the-snapshots",
+        symptom: "the Qwen family's second step let go of prefix snapshots instead of sessions, so sessions were never given up and a prompt that only a session's memory would have let through was refused",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "Shed::Conversation => self.sessions.shed_least_recent(&mut self.runner),",
+            replace: "Shed::Conversation => self.prefix_store.shed_coldest(&mut self.runner), // defect: the wrong store",
+        }],
+        guards: &[mlx_lib(
+            "tests::the_prefill_guard_lets_go_of_a_session_a_step_and_only_when_it_could_cover_the_overage",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen35-backend-not-asked-to-shed",
+        symptom: "the server asked the backend to let go of retained state and the Qwen family answered no without looking, so its prefix snapshots and sessions were never given up for the guard and a prompt that would have fit was refused",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "Self::Qwen35Family(m) => m.shed(how, overage),",
+            replace: "Self::Qwen35Family(_) => false, // defect: never asked",
+        }],
+        guards: &[mlx(
+            "tests::the_server_reaches_the_qwen_snapshots_through_the_backend",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "prefix-shed-leaves-the-snapshot-with-the-runner",
+        symptom: "the store forgot a snapshot it let go of without telling the runner, so the runner kept the memory of a snapshot nothing could reach and the guard measured it again as resident",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/prefix_cache.rs",
+            find: "let _ = runner.release_snapshot(e.master_snapshot_id);\n        if cands.is_empty() {",
+            replace: "if cands.is_empty() { // defect: the runner keeps it",
+        }],
+        guards: &[mlx_lib(
+            "prefix_cache::tests::letting_go_for_the_prefill_guard_releases_the_coldest_snapshot_a_step_and_never_one_in_use",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "session-shed-drops-the-newest",
+        symptom: "the guard let go of the most recently used session instead of the least, so the conversation a client was in the middle of lost its cache first",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/session.rs",
+            find: "            .min_by_key(|(_, s)| s.last_access)\n            .map(|(k, _)| k.clone())\n        else {\n            return false;\n        };\n        let Some(state)",
+            replace: "            .max_by_key(|(_, s)| s.last_access) // defect: the newest\n            .map(|(k, _)| k.clone())\n        else {\n            return false;\n        };\n        let Some(state)",
+        }],
+        guards: &[mlx_lib(
+            "session::tests::letting_go_for_the_prefill_guard_drops_the_least_recently_used_session_a_step",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "prefill-guard-refuses-without-shedding",
+        symptom: "the guard refused a prefill by what was resident, counting the retained conversation's points that the request lets go of, and left them in place, so the same prompt was refused on every retry (a 54K prompt at 30.7 GB against a 30.2 GB working set, on 16 GB of weights)",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/engine.rs",
+            find: "for how in lumen_mlx::Shed::IN_ORDER {",
+            replace: "for how in lumen_mlx::Shed::IN_ORDER.into_iter().take(0) { // defect: lets go of nothing",
+        }],
+        guards: &[
+            srv(
+                "engine::prefill_peak_guard::a_prefill_that_fits_once_the_backend_lets_go_of_state_is_not_refused",
+            ),
+            srv(
+                "engine::prefill_peak_guard::the_conversation_is_let_go_of_only_when_the_older_points_were_not_enough",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "prefill-guard-sheds-the-conversation-first",
+        symptom: "the guard let go of the whole retained conversation before the older points, so a prompt that the points alone would have let through cost the conversation its caches",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/retained.rs",
+            find: "pub const IN_ORDER: [Shed; 2] = [Shed::OlderPoints, Shed::Conversation];",
+            replace: "pub const IN_ORDER: [Shed; 2] = [Shed::Conversation, Shed::OlderPoints]; // defect: the conversation first",
+        }],
+        guards: &[srv(
+            "engine::prefill_peak_guard::a_prefill_that_fits_once_the_backend_lets_go_of_state_is_not_refused",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "prefill-guard-asks-for-one-step-only",
+        symptom: "the guard asked the backend to let go of one unit and measured once, though a backend that holds many snapshots or sessions gives up one a step: a prompt that three snapshots would have let through was refused after the first",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/engine.rs",
+            find: "while peak.exceeds() && steps < MAX_SHED_STEPS {",
+            replace: "while peak.exceeds() && steps < 1 { // defect: one step in all",
+        }],
+        guards: &[srv(
+            "engine::prefill_peak_guard::a_backend_that_gives_up_one_unit_at_a_step_is_asked_again_until_the_prefill_fits",
         )],
         ..PLAIN
     },
