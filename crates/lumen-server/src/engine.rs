@@ -244,6 +244,14 @@ impl ModelBackend {
         }
     }
 
+    /// Lets go of retained state, for [`Self::prefill_peak`] to be measured again; whether
+    /// anything was let go.
+    fn shed_retained(&mut self, how: lumen_mlx::Shed, overage: u64) -> bool {
+        match self {
+            Self::Mlx(m) => m.shed_retained(how, overage),
+        }
+    }
+
     /// End-of-turn tokens, for deciding why a [`Self::generate`] call stopped.
     fn eos_tokens(&self) -> &[u32] {
         match self {
@@ -693,7 +701,7 @@ impl InferenceEngine {
                 structured_output,
             ),
         } + image_tokens;
-        guard_prompt_fits(&self.backend, prompt_tokens_guard)?;
+        guard_prompt_fits(&mut self.backend, prompt_tokens_guard)?;
         // Wall-clock around the full generation for the `/v1/loads` last
         // tok/s gauge. Backend `GenerateStats` carries a finer decode-only
         // rate, but it is not threaded back here; this end-to-end rate is the
@@ -855,7 +863,7 @@ impl InferenceEngine {
         let prompt_tokens = input_ids.len() as u32;
         // The same pre-prefill reject every chat surface makes. This one never
         // had it, so a raw prompt of any size went straight to prefill.
-        guard_prompt_fits(&self.backend, prompt_tokens)?;
+        guard_prompt_fits(&mut self.backend, prompt_tokens)?;
 
         let ov = req.sampling_overrides();
         let output_ids = self.backend.generate(
@@ -970,7 +978,7 @@ impl InferenceEngine {
                 &tool_choice,
                 false,
             ) + image_tokens;
-            guard_prompt_fits(&self.backend, prompt_tokens)?;
+            guard_prompt_fits(&mut self.backend, prompt_tokens)?;
             self.backend.chat_from_history_with_images(
                 &turns,
                 &turn_images,
@@ -994,7 +1002,7 @@ impl InferenceEngine {
                 &tool_choice,
                 false,
             ) + image_tokens;
-            guard_prompt_fits(&self.backend, prompt_tokens)?;
+            guard_prompt_fits(&mut self.backend, prompt_tokens)?;
             // With no image attached this is the plain text path over the
             // flat messages built above.
             self.backend.chat_with_images(
@@ -1168,7 +1176,7 @@ impl InferenceEngine {
         // old turns to fit (true context-shift) needs token access inside the
         // backend (the engine only has a token *count* here) — tracked
         // separately; for now an over-cap prompt is rejected with guidance.
-        if let Err(e) = guard_prompt_fits(&self.backend, prompt_tokens) {
+        if let Err(e) = guard_prompt_fits(&mut self.backend, prompt_tokens) {
             let _ = token_tx.deliver(StreamEvent::Error(e.to_string()));
             return;
         }
@@ -1410,10 +1418,10 @@ impl InferenceEngine {
     /// travel ahead of decode rather than with `Done` — and after the guard, so
     /// a rejected request emits `error` and no `message_start` at all. `false`
     /// means rejected (the error is already sent).
-    fn admit_anthropic_stream(&self, prompt_tokens: u32, token_tx: &StreamTx) -> bool {
+    fn admit_anthropic_stream(&mut self, prompt_tokens: u32, token_tx: &StreamTx) -> bool {
         // Prompt-size reject cap — guard the prefill from an uncaught Metal
         // OOM that would crash the server process.
-        if let Err(e) = guard_prompt_fits(&self.backend, prompt_tokens) {
+        if let Err(e) = guard_prompt_fits(&mut self.backend, prompt_tokens) {
             let _ = token_tx.deliver(StreamEvent::Error(e.to_string()));
             return false;
         }
@@ -1785,13 +1793,63 @@ fn effective_prompt_cap_for(backend: &ModelBackend) -> (u32, u32, Option<u32>) {
 /// emits a single parseable `[mlx-guard] PROMPT_REJECTED ...` stderr line that
 /// the desktop app watches for to pop the "prompt too large" modal, and returns
 /// an `Err` whose message explains the cause + the fix.
-fn guard_prompt_fits(backend: &ModelBackend, prompt_tokens: u32) -> Result<()> {
+fn guard_prompt_fits(backend: &mut ModelBackend, prompt_tokens: u32) -> Result<()> {
     let (effective, operator_cap, max_ctx) = effective_prompt_cap_for(backend);
     refuse_oversized_prompt(prompt_tokens, effective, operator_cap, max_ctx)?;
-    match backend.prefill_peak(prompt_tokens) {
-        Some(peak) => refuse_prefill_past_working_set(prompt_tokens, peak),
-        None => Ok(()),
+    let Some(peak) = backend.prefill_peak(prompt_tokens) else {
+        return Ok(());
+    };
+    let peak = measured_after_shedding(peak, |how, overage| {
+        backend
+            .shed_retained(how, overage)
+            .then(|| backend.prefill_peak(prompt_tokens))
+            .flatten()
+    });
+    refuse_prefill_past_working_set(prompt_tokens, peak)
+}
+
+/// Most steps one prompt may let go of before it is refused: a backend holds a handful of
+/// snapshots or sessions, and a backend that said yes without letting go of anything must not
+/// hold the engine in this loop.
+const MAX_SHED_STEPS: usize = 64;
+
+/// What is resident counts state this prefill may not have: rewind points, prefix snapshots,
+/// sessions, and the retained conversation's caches when the prompt shares nothing with them,
+/// which the request lets go of before it feeds a token. The prompt is not known here, so a
+/// prefill that does not fit is measured again after the backend lets go of what it can, one
+/// unit at a time and cheapest first ([`lumen_mlx::Sheddable`]; `shed` does a step and returns
+/// the new measure, `None` when it had nothing more to let go of), and refused only if it still
+/// does not fit. A refusal that left the state in place would refuse the same prompt on every
+/// retry.
+///
+/// This is not a pure check: a prompt that would have been refused may cost the next request
+/// the state that was let go of. It is the price of a prompt that fits, and a prompt that could
+/// not fit even without any of it is not let near it (the backends step only when letting go of
+/// everything beyond the weights could cover the overage).
+fn measured_after_shedding(
+    mut peak: lumen_mlx::PrefillPeak,
+    mut shed: impl FnMut(lumen_mlx::Shed, u64) -> Option<lumen_mlx::PrefillPeak>,
+) -> lumen_mlx::PrefillPeak {
+    let gb = |b: u64| b as f64 / 1e9;
+    let mut steps = 0;
+    for how in lumen_mlx::Shed::IN_ORDER {
+        while peak.exceeds() && steps < MAX_SHED_STEPS {
+            let Some(after) = shed(how, peak.overage()) else {
+                break;
+            };
+            steps += 1;
+            eprintln!(
+                "[mlx-guard] SHED_RETAINED how={how:?} resident_gb={:.1}->{:.1} \
+                 transient_gb={:.1} working_set_gb={:.1}",
+                gb(peak.resident),
+                gb(after.resident),
+                gb(after.transient),
+                gb(after.working_set)
+            );
+            peak = after;
+        }
     }
+    peak
 }
 
 /// A count says nothing about the machine: a prompt under the cap can still need more memory
@@ -1874,8 +1932,10 @@ fn refuse_oversized_prompt(
 
 #[cfg(test)]
 mod prefill_peak_guard {
-    use super::{PromptTooLarge, refuse_prefill_past_working_set};
-    use lumen_mlx::PrefillPeak;
+    use super::{
+        MAX_SHED_STEPS, PromptTooLarge, measured_after_shedding, refuse_prefill_past_working_set,
+    };
+    use lumen_mlx::{PrefillPeak, Shed};
 
     const GB: u64 = 1_000_000_000;
 
@@ -1899,6 +1959,159 @@ mod prefill_peak_guard {
         );
         let msg = format!("{err:#}");
         assert!(msg.contains("31.0 GB") && msg.contains("30.0 GB"), "{msg}");
+    }
+
+    fn peak(resident_gb: u64) -> PrefillPeak {
+        PrefillPeak {
+            resident: resident_gb * GB,
+            transient: 4 * GB,
+            working_set: 30 * GB,
+        }
+    }
+
+    /// RED before the shedding: a conversation's retained state counted against a prefill that
+    /// lets go of it, so a prompt that fit was refused, and refused again on every retry because
+    /// the refusal left the state where it was.
+    #[test]
+    fn a_prefill_that_fits_once_the_backend_lets_go_of_state_is_not_refused() {
+        // 27 GB resident and 4 GB for the prefill is 31 GB on a 30 GB working set; the older
+        // points are 2 GB of it, and letting go of them is enough.
+        let mut asked = Vec::new();
+        let measured = measured_after_shedding(peak(27), |how, overage| {
+            asked.push((how, overage));
+            Some(peak(25))
+        });
+        assert!(!measured.exceeds());
+        assert_eq!(
+            asked,
+            [(Shed::OlderPoints, GB)],
+            "the cheaper let-go was enough"
+        );
+    }
+
+    #[test]
+    fn the_conversation_is_let_go_of_only_when_the_older_points_were_not_enough() {
+        let mut asked = Vec::new();
+        let mut older_given = false;
+        // 28 GB and 4 for the prefill: 2 GB past the working set. The older points are 1 GB of it.
+        let measured = measured_after_shedding(peak(28), |how, overage| {
+            asked.push((how, overage));
+            match how {
+                Shed::OlderPoints if !older_given => {
+                    older_given = true;
+                    Some(peak(27))
+                }
+                Shed::OlderPoints => None,
+                Shed::Conversation => Some(peak(19)),
+            }
+        });
+        assert!(!measured.exceeds());
+        assert_eq!(
+            asked,
+            [
+                (Shed::OlderPoints, 2 * GB),
+                (Shed::OlderPoints, GB),
+                (Shed::Conversation, GB)
+            ],
+            "the cheaper let-go first, until it had nothing more, and the second told how far past \
+             it still was"
+        );
+    }
+
+    /// RED when each stage was asked once: a backend that holds many small units (snapshots,
+    /// sessions) gives up one a step, and one step is rarely enough.
+    #[test]
+    fn a_backend_that_gives_up_one_unit_at_a_step_is_asked_again_until_the_prefill_fits() {
+        // 33 GB resident and 4 for the prefill is 7 GB past a 30 GB working set; a unit is 2 GB.
+        let mut resident = 33;
+        let mut asked = Vec::new();
+        let measured = measured_after_shedding(peak(resident), |how, overage| {
+            asked.push((how, overage));
+            resident -= 2;
+            Some(peak(resident))
+        });
+        assert!(!measured.exceeds());
+        assert_eq!(
+            asked,
+            [
+                (Shed::OlderPoints, 7 * GB),
+                (Shed::OlderPoints, 5 * GB),
+                (Shed::OlderPoints, 3 * GB),
+                (Shed::OlderPoints, GB),
+            ],
+            "the cheaper kind until it fits, each told how far past it still was"
+        );
+    }
+
+    #[test]
+    fn the_conversation_is_asked_for_once_the_cheaper_units_have_run_out() {
+        let mut older_left = 2;
+        let mut resident = 33;
+        let mut asked = Vec::new();
+        let measured = measured_after_shedding(peak(resident), |how, overage| {
+            asked.push((how, overage));
+            match how {
+                Shed::OlderPoints if older_left > 0 => {
+                    older_left -= 1;
+                    resident -= 1;
+                    Some(peak(resident))
+                }
+                Shed::OlderPoints => None,
+                Shed::Conversation => Some(peak(12)),
+            }
+        });
+        assert!(!measured.exceeds());
+        assert_eq!(
+            asked,
+            [
+                (Shed::OlderPoints, 7 * GB),
+                (Shed::OlderPoints, 6 * GB),
+                (Shed::OlderPoints, 5 * GB),
+                (Shed::Conversation, 5 * GB),
+            ]
+        );
+    }
+
+    /// What the backend cannot let go of is refused with what is resident, as before: the measure
+    /// stands when it has nothing to give up.
+    #[test]
+    fn a_prefill_that_still_does_not_fit_is_refused_with_the_last_measure() {
+        let measured = measured_after_shedding(peak(29), |_, _| None);
+        assert_eq!(measured, peak(29));
+        assert!(measured.exceeds());
+
+        // It gave something up and it was not enough: the measure is the one it gave last.
+        let mut gave = 0;
+        let measured = measured_after_shedding(peak(29), |how, _| {
+            if how == Shed::Conversation || gave == 1 {
+                return None;
+            }
+            gave += 1;
+            Some(peak(28))
+        });
+        assert!(measured.exceeds());
+        assert_eq!(measured.resident, 28 * GB);
+    }
+
+    /// A backend that says yes and gives nothing up does not hold the engine: the steps are
+    /// bounded, and the prompt is refused with the measure it has.
+    #[test]
+    fn a_backend_that_always_says_yes_is_asked_a_bounded_number_of_times() {
+        let mut asked = 0;
+        let measured = measured_after_shedding(peak(29), |_, _| {
+            asked += 1;
+            Some(peak(29))
+        });
+        assert!(measured.exceeds());
+        assert_eq!(asked, MAX_SHED_STEPS);
+    }
+
+    #[test]
+    fn a_prefill_that_fits_asks_for_nothing_to_be_let_go_of() {
+        let measured = measured_after_shedding(peak(20), |_, _| {
+            panic!("a prefill inside the working set sheds nothing")
+        });
+        assert_eq!(measured, peak(20));
     }
 }
 
@@ -3797,7 +4010,7 @@ impl InferenceEngine {
         let prompt_tokens = prompt_ids.len() as u32;
         // The sequential path's context guard and admission. Without the guard
         // an over-cap prompt went straight into prefill here.
-        guard_prompt_fits(&self.backend, prompt_tokens)?;
+        guard_prompt_fits(&mut self.backend, prompt_tokens)?;
         let _ = token_tx.deliver(StreamEvent::Start { prompt_tokens });
         let qb = self.mlx_batched_driver().ok_or_else(driver_missing)?;
         let max_new = if max_tokens == 0 { 256 } else { max_tokens };

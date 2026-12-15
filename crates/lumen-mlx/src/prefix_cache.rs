@@ -1305,30 +1305,64 @@ impl PrefixCacheStore {
             .map(|(k, i, _, _)| (k, i))
     }
 
+    /// Release one entry; the snapshot it held, how many tokens it covered, and whether it was a
+    /// pinned head.
+    fn release<R: SnapshotRunner>(
+        &mut self,
+        runner: &mut R,
+        (key, idx): (String, usize),
+    ) -> Option<(u64, usize, bool)> {
+        let cands = self.entries.get_mut(&key)?;
+        let e = cands.remove(idx);
+        let _ = runner.release_snapshot(e.master_snapshot_id);
+        if cands.is_empty() {
+            self.entries.remove(&key);
+        }
+        Some((
+            e.master_snapshot_id,
+            e.prefix_tokens.len(),
+            e.pinned_boundary,
+        ))
+    }
+
     /// Release one entry because a feed of `kv_tokens` KV tokens would go `short` bytes past the
     /// planned memory.
     fn release_for_memory<R: SnapshotRunner>(
         &mut self,
         runner: &mut R,
-        (key, idx): (String, usize),
+        victim: (String, usize),
         kv_tokens: usize,
         short: u64,
     ) {
-        if let Some(cands) = self.entries.get_mut(&key) {
-            let e = cands.remove(idx);
-            let _ = runner.release_snapshot(e.master_snapshot_id);
+        let key = victim.0.clone();
+        if let Some((snapshot, tokens, head)) = self.release(runner, victim) {
             eprintln!(
                 "[mlx] prefix-cache key={key:?} branch evicted (memory: a feed of {kv_tokens} KV \
-                 tokens would go {:.2} GB past what is planned); freed snapshot {} ({} tokens{})",
+                 tokens would go {:.2} GB past what is planned); freed snapshot {snapshot} \
+                 ({tokens} tokens{})",
                 short as f64 / 1e9,
-                e.master_snapshot_id,
-                e.prefix_tokens.len(),
-                if e.pinned_boundary { ", a head" } else { "" }
+                if head { ", a head" } else { "" }
             );
-            if cands.is_empty() {
-                self.entries.remove(&key);
-            }
         }
+    }
+
+    /// Release the coldest snapshot (see [`Self::coldest`]; never one in use) for the prefill
+    /// guard, which sees a prompt's size and not which snapshot it would fork, so it cannot spare
+    /// one: a prompt that would have forked it prefills more. Whether there was one to release.
+    pub fn shed_coldest<R: SnapshotRunner>(&mut self, runner: &mut R) -> bool {
+        let Some(victim) = self.coldest(None, false) else {
+            return false;
+        };
+        let key = victim.0.clone();
+        let Some((snapshot, tokens, head)) = self.release(runner, victim) else {
+            return false;
+        };
+        eprintln!(
+            "[mlx] prefix-cache key={key:?} branch let go of for the prefill guard; freed \
+             snapshot {snapshot} ({tokens} tokens{})",
+            if head { ", a head" } else { "" }
+        );
+        true
     }
 
     /// Release the coldest snapshots (see [`Self::coldest`]) for as long as the runner says a feed
@@ -2893,6 +2927,43 @@ mod tests {
         make_room(&mut store, &mut runner, Some("a"), &prompt);
         assert_eq!(runner.released, vec![3]);
         assert_eq!(cached_keys(&store), vec!["a", "b"]);
+    }
+
+    /// The prefill guard lets go of one snapshot a step, the coldest first (a head before any full
+    /// prompt, as when memory is short), never one in use, and says no once none is left to give.
+    /// RED when a step was a no-op, and when it took the one in use.
+    #[test]
+    fn letting_go_for_the_prefill_guard_releases_the_coldest_snapshot_a_step_and_never_one_in_use()
+    {
+        let (mut store, mut runner) = three_snapshots(10_000, 4);
+        assert!(store.shed_coldest(&mut runner));
+        assert_eq!(runner.released, vec![1], "the least recently used");
+        assert_eq!(cached_keys(&store), vec!["b", "c"]);
+
+        // "b" is in use: it is skipped, "c" goes, and then only what is in use is left.
+        store.set_in_use("b", 0, true);
+        assert!(store.shed_coldest(&mut runner));
+        assert_eq!(runner.released, vec![1, 3]);
+        assert!(
+            !store.shed_coldest(&mut runner),
+            "nothing but what is in use"
+        );
+        assert_eq!(cached_keys(&store), vec!["b"]);
+        assert_eq!(
+            runner.released,
+            vec![1, 3],
+            "and nothing was released by the no"
+        );
+
+        // A head goes before a full prompt that is older than it.
+        let (mut store, mut runner) = a_head_between_two_prompts(10_000);
+        assert!(store.shed_coldest(&mut runner));
+        assert_eq!(runner.released, vec![2]);
+        assert_eq!(cached_keys(&store), vec!["a", "c"]);
+
+        // An empty store has nothing to give.
+        let mut empty = PrefixCacheStore::with_policy(true, None, None);
+        assert!(!empty.shed_coldest(&mut runner));
     }
 
     /// RED before: a feed the runner computed ahead was counted again on top of the memory that

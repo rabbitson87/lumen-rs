@@ -62,6 +62,10 @@ pub mod prefill_budget;
 pub mod prompt_text;
 /// Qwen 3.5/3.6 `config.json` parsing. Ungated on purpose — see the module docs.
 pub mod qwen35_config;
+/// What a backend keeps between requests and how it is held to the machine: the bound on rewind
+/// points, and letting go of retained state for the prefill guard. Ungated: no GPU in it.
+pub mod retained;
+pub use retained::{Shed, Sheddable};
 pub mod qwen36_vision;
 pub mod stream_detok;
 pub mod text_tokenizer;
@@ -786,22 +790,13 @@ fn tool_markers(tokenizer: Option<&TextTokenizer>) -> crate::qwen3_5_tools::Qwen
 }
 
 /// The size of a checkpoint's weight files (`*.safetensors`, and an MTP head's under `mtp/`), or
-/// 0 when the directory cannot be resolved. A little over what is resident once loaded (a
-/// vision tower that is not loaded is counted), never under.
+/// 0 when the directory cannot be resolved (links to blobs, as a Hugging Face snapshot is made of,
+/// count what they point at). A little over what is resident once loaded (a vision tower that is
+/// not loaded is counted), never under.
 fn weight_file_bytes(model_id: &str) -> u64 {
     #[cfg(feature = "mlx-native")]
     if let Ok(dir) = crate::runner_native::resolve_model_dir(model_id) {
-        let size = |d: &std::path::Path| -> u64 {
-            std::fs::read_dir(d)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
-                .filter_map(|e| e.metadata().ok())
-                .map(|m| m.len())
-                .sum()
-        };
-        return size(&dir) + size(&dir.join("mtp"));
+        return retained::weight_bytes_in(&dir) + retained::weight_bytes_in(&dir.join("mtp"));
     }
     let _ = model_id;
     0
@@ -2343,6 +2338,20 @@ struct DecodedTokens {
     pos: usize,
 }
 
+/// What this family keeps between requests: prefix snapshots, then sessions. The prefill guard
+/// sees a prompt's size and not which snapshot or session it would continue, so it cannot spare
+/// one; the prompt that would have continued what is let go of prefills more instead of being
+/// refused ([`MlxQwen35Backend::shed_given`] says when).
+///
+/// Requests are served one at a time here, and the batched scheduler's sequences are not kept
+/// in either store, so nothing a running request holds is let go of; a snapshot a fork uses is
+/// never chosen ([`prefix_cache::PrefixCacheStore::shed_coldest`]).
+impl Sheddable for MlxQwen35Backend {
+    fn shed(&mut self, how: Shed, overage: u64) -> bool {
+        self.shed_given(how, overage, Self::active_memory())
+    }
+}
+
 impl MlxBatchedSeqDriver for MlxQwen35Backend {
     fn build_chat_input(
         &self,
@@ -2634,6 +2643,20 @@ impl MlxBackend {
             Self::Inkling2(b) => b.prefill_peak(prompt_tokens),
             #[cfg(feature = "mlx-native")]
             Self::Gemma4(_) => None,
+        }
+    }
+
+    /// Lets go of one unit of state a prefill of the next request would not have, for the caller
+    /// to measure [`Self::prefill_peak`] again; whether anything was let go (see [`Sheddable`]).
+    /// A backend that answers `prefill_peak` needs an arm here; Gemma 4 has no prediction, so the
+    /// guard never asks it.
+    pub fn shed_retained(&mut self, how: Shed, overage: u64) -> bool {
+        match self {
+            Self::Qwen35Family(m) => m.shed(how, overage),
+            #[cfg(feature = "mlx-native")]
+            Self::Inkling2(b) => b.shed(how, overage),
+            #[cfg(feature = "mlx-native")]
+            Self::Gemma4(_) => false,
         }
     }
 
@@ -5793,6 +5816,29 @@ impl MlxQwen35Backend {
         None
     }
 
+    /// What the GPU has in use, `None` when it cannot be read (and without the native runner, where
+    /// nothing is measured and so nothing is let go of).
+    fn active_memory() -> Option<u64> {
+        #[cfg(feature = "mlx-native")]
+        return metal_memory::get_active_memory().ok().map(|a| a as u64);
+        #[cfg(not(feature = "mlx-native"))]
+        None
+    }
+
+    /// One step of letting go of retained state (see the [`Sheddable`] impl), given what the GPU
+    /// has in use. Both steps need letting go of everything beyond the weights to be able to cover
+    /// `overage` ([`retained::could_cover`]): a prompt too large for the machine anyway does not
+    /// cost the prefix cache or the sessions anything.
+    fn shed_given(&mut self, how: Shed, overage: u64, active: Option<u64>) -> bool {
+        if !active.is_some_and(|a| retained::could_cover(overage, a, self.weight_file_bytes)) {
+            return false;
+        }
+        match how {
+            Shed::OlderPoints => self.prefix_store.shed_coldest(&mut self.runner),
+            Shed::Conversation => self.sessions.shed_least_recent(&mut self.runner),
+        }
+    }
+
     /// The longest prompt the loaded runner's memory is planned for, when it plans for one
     /// (Flash-Next sizes its expert pool around it); `None` leaves only the operator's cap.
     pub fn max_context(&self) -> Option<usize> {
@@ -8410,6 +8456,13 @@ impl PrefillPeak {
     pub fn exceeds(&self) -> bool {
         prefill_budget::exceeds_working_set(self.resident, self.transient, self.working_set)
     }
+
+    /// How far past the working set the prefill would go; 0 when it does not.
+    pub fn overage(&self) -> u64 {
+        self.resident
+            .saturating_add(self.transient)
+            .saturating_sub(self.working_set)
+    }
 }
 
 /// Feed `parser` what the newest token of `generated` adds.
@@ -10251,6 +10304,165 @@ mod tests {
         }
     }
 
+    /// What the prefill guard lets go of on the real checkpoint: the sessions and prefix snapshots
+    /// a few long turns leave behind hold memory, each step gives some back, and the next request
+    /// still answers (from nothing). `LUMEN_QWEN35_MODEL_DIR` is the checkpoint folder (a Hub
+    /// snapshot of links counts: the weights are read through them).
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    #[ignore = "needs a real Qwen checkpoint; set LUMEN_QWEN35_MODEL_DIR"]
+    fn shedding_gives_back_what_the_sessions_and_snapshots_held() {
+        let Ok(dir) = std::env::var("LUMEN_QWEN35_MODEL_DIR") else {
+            return;
+        };
+        let active = || metal_memory::get_active_memory().expect("active memory") as u64;
+        let mut backend = MlxBackend::load(&dir).expect("load checkpoint");
+        let MlxBackend::Qwen35Family(m) = &mut backend else {
+            panic!("this concerns the Qwen path");
+        };
+        m.prefix_store = prefix_cache::PrefixCacheStore::with_incremental(true, 4, false);
+        // MLX maps the weights lazily: active memory reads ~0 until the first forward, which is
+        // why the guard takes the larger of it and the weight files. One short turn first, so
+        // what is measured against is the loaded model.
+        let warm = vec![("user".to_string(), "Hi".to_string())];
+        session_rollback_enabled::with(true, || {
+            m.chat_streaming_session(
+                &warm,
+                4,
+                false,
+                Some("warm"),
+                |_| ControlFlow::Continue(()),
+                None,
+            )
+        })
+        .expect("a warm-up turn");
+        m.drop_session("warm");
+        let at_load = active();
+        assert!(
+            at_load > m.weight_file_bytes / 2,
+            "resident {at_load} B after a forward against weight files of {} B",
+            m.weight_file_bytes
+        );
+
+        // Three conversations of about two thousand tokens, each its own session.
+        let words = |seed: usize| -> String {
+            (0..1400)
+                .map(|i| format!("w{}", (i * 31 + seed * 7919) % 997))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for (i, sid) in ["g1", "g2", "g3"].into_iter().enumerate() {
+            let msgs = vec![(
+                "user".to_string(),
+                format!("Count the words you are given, then say OK. {}", words(i)),
+            )];
+            session_rollback_enabled::with(true, || {
+                m.chat_streaming_session(
+                    &msgs,
+                    8,
+                    false,
+                    Some(sid),
+                    |_| ControlFlow::Continue(()),
+                    None,
+                )
+            })
+            .expect("a turn");
+        }
+        // And two through the prefix cache: a snapshot each.
+        for (i, user) in ["U one", "U two"].into_iter().enumerate() {
+            let messages = vec![
+                ("system".to_string(), format!("Be brief. {}", words(10 + i))),
+                ("user".to_string(), user.to_string()),
+            ];
+            let seq = m.alloc_seq_id();
+            m.chat_streaming_with_images(
+                &messages,
+                &[Vec::new(), Vec::new()],
+                8,
+                false,
+                seq,
+                |_| ControlFlow::Continue(()),
+                None,
+            )
+            .expect("a prefix-cached turn");
+        }
+        let held = active();
+        let (sessions, snapshots) = (m.session_count(), m.prefix_cache_count());
+        assert!(
+            sessions >= 1 && snapshots >= 1,
+            "{sessions} sessions, {snapshots} snapshots"
+        );
+        assert!(
+            held > at_load,
+            "the retained state holds memory: {held} vs {at_load}"
+        );
+
+        // An overage of 0 is covered by whatever is in use: this is the steps, not the rule.
+        let mut gave = Vec::new();
+        let mut last = held;
+        while m.shed(Shed::OlderPoints, 0) {
+            let now = active();
+            gave.push(("snapshot", last.saturating_sub(now)));
+            last = now;
+        }
+        assert_eq!(
+            m.prefix_cache_count(),
+            0,
+            "every snapshot was let go of, one a step"
+        );
+        let after_snapshots = last;
+        assert!(
+            after_snapshots < held,
+            "the snapshots held memory: {after_snapshots} vs {held}"
+        );
+        while m.shed(Shed::Conversation, 0) {
+            let now = active();
+            gave.push(("session", last.saturating_sub(now)));
+            last = now;
+        }
+        assert_eq!(
+            m.session_count(),
+            0,
+            "every session was let go of, one a step"
+        );
+        assert!(
+            last < after_snapshots,
+            "the sessions held memory: {last} vs {after_snapshots}"
+        );
+        eprintln!(
+            "[shed] load {at_load} B, held {held} B ({sessions} sessions, {snapshots} snapshots), \
+             snapshots shed {after_snapshots} B, sessions shed {last} B, weight files {} B; \
+             steps {gave:?}",
+            m.weight_file_bytes
+        );
+
+        // More than all of it could cover is not let go of (there is nothing left here, so ask
+        // again with state), and the next request starts from nothing and answers.
+        let msgs = vec![(
+            "user".to_string(),
+            "Name one primary color. One word.".to_string(),
+        )];
+        let reply = session_rollback_enabled::with(true, || {
+            m.chat_streaming_session(
+                &msgs,
+                8,
+                false,
+                Some("after"),
+                |_| ControlFlow::Continue(()),
+                None,
+            )
+        })
+        .expect("a turn after");
+        assert!(!reply.trim().is_empty(), "no reply after the sessions went");
+        assert_eq!(m.session_count(), 1);
+        assert!(
+            !m.shed(Shed::Conversation, u64::MAX),
+            "an overage the weights-excluded memory cannot cover is not worth a session"
+        );
+        assert_eq!(m.session_count(), 1);
+        m.drop_session("after");
+    }
+
     /// A conversation state restored from disk must not change a single token.
     ///
     /// The disk tier stores a turn's rollback point — a state at a cut of the
@@ -11672,6 +11884,92 @@ mod tests {
             .expect("text chat");
         assert_eq!(visible, "BlueBlueBlueBlue");
         assert_eq!(q.prefix_cache_count(), 1);
+    }
+
+    /// One text chat through the prefix-cache path: leaves a snapshot behind.
+    fn chat_into_the_prefix_cache(b: &mut MlxBackend) {
+        let q = qwen(b);
+        let messages = vec![
+            ("system".to_string(), "S".to_string()),
+            ("user".to_string(), "U1".to_string()),
+        ];
+        let seq = q.alloc_seq_id();
+        q.chat_streaming_with_images(
+            &messages,
+            &[Vec::new(), Vec::new()],
+            4,
+            false,
+            seq,
+            |_| ControlFlow::Continue(()),
+            None,
+        )
+        .expect("text chat");
+    }
+
+    /// The prefill guard's first step on this family is a prefix snapshot, and only when letting go
+    /// of everything beyond the weights could cover the overage (here the weights count as 0, so
+    /// that is what is in use): a prompt too large for the machine anyway costs the cache nothing.
+    #[test]
+    fn the_prefill_guard_lets_go_of_a_snapshot_a_step_and_only_when_it_could_cover_the_overage() {
+        let mut b = qwen_with_prefix_cache();
+        chat_into_the_prefix_cache(&mut b);
+        let q = qwen(&mut b);
+        assert_eq!((q.prefix_cache_count(), q.session_count()), (1, 0));
+
+        assert!(!q.shed_given(Shed::OlderPoints, 0, None), "not measured");
+        assert!(
+            !q.shed_given(Shed::OlderPoints, 5, Some(4)),
+            "4 in use cannot cover 5"
+        );
+        assert_eq!(q.prefix_cache_count(), 1);
+        assert!(
+            !q.shed_given(Shed::Conversation, 4, Some(4)),
+            "the snapshot is not a session, and there is none"
+        );
+        assert_eq!(q.prefix_cache_count(), 1);
+
+        assert!(q.shed_given(Shed::OlderPoints, 4, Some(4)));
+        assert_eq!(q.prefix_cache_count(), 0);
+        assert!(!q.shed_given(Shed::OlderPoints, 4, Some(4)), "none left");
+    }
+
+    /// And its second is a session, the least recently used, one a step.
+    #[test]
+    fn the_prefill_guard_lets_go_of_a_session_a_step_and_only_when_it_could_cover_the_overage() {
+        let mut b = chat_backend(false);
+        chat_turn(&mut b, &[("user", "U1")]);
+        chat_turn(&mut b, &[("user", "U2")]);
+        assert_eq!((b.session_count(), b.prefix_cache_count()), (2, 0));
+
+        assert!(!b.shed_given(Shed::Conversation, 0, None), "not measured");
+        assert!(
+            !b.shed_given(Shed::Conversation, 5, Some(4)),
+            "4 in use cannot cover 5"
+        );
+        assert_eq!(b.session_count(), 2);
+        assert!(
+            !b.shed_given(Shed::OlderPoints, 4, Some(4)),
+            "a session is not a snapshot, and there is none"
+        );
+        assert_eq!(b.session_count(), 2);
+
+        assert!(b.shed_given(Shed::Conversation, 4, Some(4)));
+        assert_eq!(b.session_count(), 1);
+        assert!(b.shed_given(Shed::Conversation, 4, Some(4)));
+        assert_eq!(b.session_count(), 0);
+        assert!(!b.shed_given(Shed::Conversation, 4, Some(4)), "none left");
+    }
+
+    /// The server asks through [`MlxBackend::shed_retained`], and the Qwen family answers it.
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    fn the_server_reaches_the_qwen_snapshots_through_the_backend() {
+        let mut b = qwen_with_prefix_cache();
+        chat_into_the_prefix_cache(&mut b);
+        assert_eq!(qwen(&mut b).prefix_cache_count(), 1);
+        // A zero overage is covered by whatever is in use, so this is the reach, not the rule.
+        assert!(b.shed_retained(Shed::OlderPoints, 0));
+        assert_eq!(qwen(&mut b).prefix_cache_count(), 0);
     }
 
     #[derive(Default)]
