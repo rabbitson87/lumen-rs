@@ -1795,7 +1795,19 @@ fn effective_prompt_cap_for(backend: &ModelBackend) -> (u32, u32, Option<u32>) {
 /// an `Err` whose message explains the cause + the fix.
 fn guard_prompt_fits(backend: &mut ModelBackend, prompt_tokens: u32) -> Result<()> {
     let (effective, operator_cap, max_ctx) = effective_prompt_cap_for(backend);
-    refuse_oversized_prompt(prompt_tokens, effective, operator_cap, max_ctx)?;
+    if prompt_tokens > effective {
+        // The count guard would refuse without ever asking the memory side.
+        // Ask it anyway: the hint tells the operator what the machine can
+        // actually hold, not just that the cap was hit.
+        let memory_max = memory_max_tokens(backend, prompt_tokens);
+        return refuse_oversized_prompt(
+            prompt_tokens,
+            effective,
+            operator_cap,
+            max_ctx,
+            memory_max,
+        );
+    }
     let Some(peak) = backend.prefill_peak(prompt_tokens) else {
         return Ok(());
     };
@@ -1882,12 +1894,44 @@ fn refuse_prefill_past_working_set(prompt_tokens: u32, peak: lumen_mlx::PrefillP
     .into())
 }
 
+/// The largest prompt the machine can hold right now, from the prefill-peak
+/// prediction: the largest `n` in `[0, prompt_tokens]` whose predicted peak
+/// (resident + transient) stays under the working set. `None` when the backend
+/// has no prediction to make.
+fn memory_max_tokens(backend: &ModelBackend, prompt_tokens: u32) -> Option<u32> {
+    let at_prompt = backend.prefill_peak(prompt_tokens)?;
+    if !at_prompt.exceeds() {
+        // Memory fits the prompt: only the cap is binding. At least this many
+        // tokens are safe (more may fit; we do not invent a number).
+        return Some(prompt_tokens);
+    }
+    let at_zero = backend.prefill_peak(0)?;
+    if at_zero.exceeds() {
+        // Resident + fixed cost alone exceeds the working set: nothing fits.
+        return Some(0);
+    }
+    // Binary search the largest fitting `n` (transient grows with `n`).
+    let mut lo = 0u32; // fits (the zero-token case above)
+    let mut hi = prompt_tokens; // known not to fit
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let fits = backend.prefill_peak(mid).is_some_and(|p| !p.exceeds());
+        if fits {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo - 1)
+}
+
 /// The decision [`guard_prompt_fits`] makes once the limits are known.
 fn refuse_oversized_prompt(
     prompt_tokens: u32,
     effective: u32,
     operator_cap: u32,
     max_ctx: Option<u32>,
+    memory_max: Option<u32>,
 ) -> Result<()> {
     if prompt_tokens <= effective {
         return Ok(());
@@ -1924,8 +1968,18 @@ fn refuse_oversized_prompt(
              longer prefill."
         ),
     };
+    let memory_hint = match memory_max {
+        None => String::new(),
+        Some(0) => " The machine has no headroom left for any further prefill: free memory \
+                    (or restart the server) before raising the cap."
+            .to_string(),
+        Some(n) => format!(
+            " The machine can hold about {n} tokens right now (resident + prefill vs the \
+             working set): raise the cap to at most {n}."
+        ),
+    };
     Err(PromptTooLarge(format!(
-        "prompt too large: {prompt_tokens} tokens > limit {effective}.{hint}"
+        "prompt too large: {prompt_tokens} tokens > limit {effective}.{hint}{memory_hint}"
     ))
     .into())
 }
@@ -5310,7 +5364,7 @@ mod prompt_refusal_status {
 
     #[test]
     fn a_refused_prompt_goes_out_as_a_client_error() {
-        let refused = refuse_oversized_prompt(9, 8, 8, None).expect_err("over the cap");
+        let refused = refuse_oversized_prompt(9, 8, 8, None, None).expect_err("over the cap");
         assert!(
             refused
                 .to_string()
@@ -5323,23 +5377,36 @@ mod prompt_refusal_status {
 
     #[test]
     fn an_equal_context_and_cap_name_both_knobs() {
-        let refused = refuse_oversized_prompt(9, 8, 8, Some(8)).expect_err("over the cap");
+        let refused = refuse_oversized_prompt(9, 8, 8, Some(8), None).expect_err("over the cap");
         let text = refused.to_string();
         assert!(text.contains("LUMEN_MAX_CTX") && text.contains("LUMEN_MAX_PROMPT_TOKENS"));
         // Only one of them binds otherwise: that one is named.
-        let ctx = refuse_oversized_prompt(9, 8, 16, Some(8))
+        let ctx = refuse_oversized_prompt(9, 8, 16, Some(8), None)
             .unwrap_err()
             .to_string();
         assert!(ctx.contains("LUMEN_MAX_CTX") && !ctx.contains("LUMEN_MAX_PROMPT_TOKENS"));
-        let cap = refuse_oversized_prompt(9, 8, 8, Some(16))
+        let cap = refuse_oversized_prompt(9, 8, 8, Some(16), None)
             .unwrap_err()
             .to_string();
         assert!(cap.contains("LUMEN_MAX_PROMPT_TOKENS") && !cap.contains("LUMEN_MAX_CTX"));
     }
 
     #[test]
+    fn the_refusal_names_the_machine_s_real_ceiling_when_known() {
+        // A memory-backed hint: the operator can raise the cap to at most the
+        // number of tokens the machine can hold right now.
+        let refused =
+            refuse_oversized_prompt(9, 8, 8, None, Some(4_096)).expect_err("over the cap");
+        let text = refused.to_string();
+        assert!(text.contains("4096 tokens"), "{text}");
+        // No prediction (None) → no memory sentence at all.
+        let refused = refuse_oversized_prompt(9, 8, 8, None, None).expect_err("over the cap");
+        assert!(!refused.to_string().contains("right now"));
+    }
+
+    #[test]
     fn everything_else_stays_a_server_error() {
-        refuse_oversized_prompt(8, 8, 8, None).expect("at the cap is admitted");
+        refuse_oversized_prompt(8, 8, 8, None, None).expect("at the cap is admitted");
         let failed = anyhow::anyhow!("prefill forward (seq_id=3)");
         assert_eq!(inference_error_status(&failed), 500);
     }
