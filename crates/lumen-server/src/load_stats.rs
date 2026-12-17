@@ -23,6 +23,7 @@ pub struct ServerLoadStats {
     start_instant: Instant,
     /// Active model id (set once at startup).
     model_id: String,
+    active_seqs: AtomicU64,
     requests_total: AtomicU64,
     lifetime_prompt_tokens: AtomicU64,
     lifetime_gen_tokens: AtomicU64,
@@ -39,12 +40,19 @@ impl ServerLoadStats {
         Arc::new(Self {
             start_instant: Instant::now(),
             model_id: model_id.into(),
+            active_seqs: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             lifetime_prompt_tokens: AtomicU64::new(0),
             lifetime_gen_tokens: AtomicU64::new(0),
             last_tok_per_sec_milli: AtomicU64::new(0),
             kv_cache_bytes: AtomicU64::new(u64::MAX),
         })
+    }
+
+    /// Number of streams currently admitted to the batch scheduler.
+    #[cfg(feature = "mlx-native")]
+    pub(crate) fn set_active_seqs(&self, count: usize) {
+        self.active_seqs.store(count as u64, Ordering::Relaxed);
     }
 
     /// Record one completed chat generation. Cheap (relaxed atomics) so it
@@ -82,11 +90,7 @@ impl ServerLoadStats {
             lifetime_prompt_tokens: self.lifetime_prompt_tokens.load(Ordering::Relaxed),
             lifetime_gen_tokens: self.lifetime_gen_tokens.load(Ordering::Relaxed),
             last_tok_per_sec: self.last_tok_per_sec_milli.load(Ordering::Relaxed) as f64 / 1000.0,
-            // Single-tenant sequential engine: at most one generation runs at
-            // a time, and counters are read between requests. `0` is the
-            // honest steady-state value; live concurrency tracking would need
-            // an in-flight gauge the sequential engine does not maintain.
-            active_seqs: Some(0),
+            active_seqs: Some(self.active_seqs.load(Ordering::Relaxed)),
             kv_cache_mb: match self.kv_cache_bytes.load(Ordering::Relaxed) {
                 u64::MAX => None,
                 n => Some(n as f64 / 1_048_576.0),

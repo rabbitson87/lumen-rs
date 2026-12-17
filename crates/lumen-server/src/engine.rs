@@ -3700,6 +3700,7 @@ impl InferenceEngine {
         #[cfg(feature = "mlx-native")]
         if mlx_batched {
             self.run_batched_mlx(&mut rx).await;
+            self.load_stats.set_active_seqs(0);
             return;
         }
         self.run_sequential(&mut rx).await;
@@ -3933,7 +3934,7 @@ impl InferenceEngine {
     /// loop and serialize the whole burst onto the sequential path.
     ///
     /// On success the seq is inserted into `active` (or finalized in place if its
-    /// first token already hit EOS / the cap) and `next_seq_id` is bumped.
+    /// first token already hit EOS / the cap).
     /// Ineligible requests (tools, response_format, stop, non-zero temperature,
     /// or thinking enabled) fall through to `chat_completion_streaming`.
     #[cfg(feature = "mlx-native")]
@@ -3951,7 +3952,13 @@ impl InferenceEngine {
             self.publish_kv();
             return;
         }
-        let sid = *next_seq_id;
+        // Warmup and sequential fallbacks also allocate Qwen sequence IDs.
+        // Reserve before prefill so even a failed admission owns its cleanup.
+        let ModelBackend::Mlx(backend) = &self.backend;
+        let sid = backend
+            .as_qwen35()
+            .map_or(*next_seq_id, |m| m.alloc_seq_id());
+        *next_seq_id += 1;
         match self.start_streaming_seq_mlx(
             sid,
             &req.messages,
@@ -3961,20 +3968,14 @@ impl InferenceEngine {
         ) {
             Ok((seq, done)) => {
                 if done {
-                    let _ = seq.token_tx.deliver(StreamEvent::Done {
-                        prompt_tokens: seq.prompt_tokens,
-                        completion_tokens: seq.generated.len() as u32,
-                        finish_reason: seq.finish_reason(),
-                        // Requests with `stop` are not batch-eligible.
-                        stop_sequence: None,
-                    });
+                    seq.finish(sid, &self.load_stats);
                     if let Some(qb) = self.mlx_batched_driver() {
                         let _ = qb.remove_seq(sid);
                     }
                 } else {
                     active.insert(sid, seq);
+                    self.load_stats.set_active_seqs(active.len());
                 }
-                *next_seq_id += 1;
             }
             Err(e) => {
                 if let Some(qb) = self.mlx_batched_driver() {
@@ -4061,6 +4062,7 @@ impl InferenceEngine {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("[mlx batched] decode_step_batch failed: {e}");
+                    self.load_stats.set_active_seqs(0);
                     for (id, seq) in active.drain() {
                         if let Some(qb) = self.mlx_batched_driver() {
                             let _ = qb.remove_seq(id);
@@ -4097,13 +4099,7 @@ impl InferenceEngine {
                     eprintln!("[mlx batched] seq {id}: client disconnected — dropped");
                     to_remove.push(id);
                 } else if last {
-                    let n_gen = seq.generated.len();
-                    let _ = seq.token_tx.deliver(StreamEvent::Done {
-                        prompt_tokens: seq.prompt_tokens,
-                        completion_tokens: n_gen as u32,
-                        finish_reason: seq.finish_reason(),
-                        stop_sequence: None,
-                    });
+                    seq.finish(id, &self.load_stats);
                     to_remove.push(id);
                 }
             }
@@ -4125,6 +4121,7 @@ impl InferenceEngine {
                         let _ = qb.remove_seq(id);
                     }
                 }
+                self.load_stats.set_active_seqs(active.len());
                 self.publish_kv();
             }
         }
@@ -4213,6 +4210,7 @@ impl InferenceEngine {
         let done = eos_tokens.contains(&first_tok) || generated.len() >= max_new;
 
         let state = ActiveSeqState {
+            started_at: t_prefill,
             token_tx,
             generated,
             max_new,
@@ -4414,6 +4412,7 @@ mod tool_name_resolve_tests {
 /// temperature, tools, `response_format` or stop strings is routed to the
 /// sequential path — so the sampling fields were constants it never consulted.
 pub(crate) struct ActiveSeqState {
+    started_at: Instant,
     pub token_tx: StreamTx,
     pub generated: Vec<u32>,
     pub max_new: usize,
@@ -4431,6 +4430,34 @@ pub(crate) struct ActiveSeqState {
 
 #[cfg(feature = "mlx-native")]
 impl ActiveSeqState {
+    /// End-to-end throughput includes this stream's prefill and time sharing
+    /// the scheduler. Only a delivered terminal event counts as a completion.
+    fn finish(&self, id: u64, stats: &ServerLoadStats) {
+        let tokens = self.generated.len();
+        if !self.token_tx.deliver(StreamEvent::Done {
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: tokens as u32,
+            finish_reason: self.finish_reason(),
+            stop_sequence: None,
+        }) {
+            return;
+        }
+        let seconds = self.started_at.elapsed().as_secs_f64();
+        let rate = if seconds > 0.0 {
+            tokens as f64 / seconds
+        } else {
+            0.0
+        };
+        stats.record(self.prompt_tokens.into(), tokens as u64, rate);
+        // The desktop counts either this line or the optional SSE timing.
+        if std::env::var("LUMEN_STREAM_TIMING").is_err() {
+            eprintln!(
+                "[mlx batched] seq {id} done: {tokens} tokens in {:.1} ms ({rate:.2} tok/s)",
+                seconds * 1000.0
+            );
+        }
+    }
+
     /// The finish reason of a sequence the scheduler is retiring. Batched
     /// requests carry no tools and no stop strings (both route to the
     /// sequential path), so only the budget can change it from `Stop`.
@@ -5680,6 +5707,7 @@ mod finish_reason_mapping {
     #[test]
     fn the_batched_scheduler_reports_a_budget_cut() {
         let seq = |generated: Vec<u32>| super::ActiveSeqState {
+            started_at: std::time::Instant::now(),
             token_tx: crate::engine::stream_channel().0,
             generated,
             max_new: 3,
@@ -5695,6 +5723,40 @@ mod finish_reason_mapping {
         assert_eq!(seq(vec![2]).finish_reason(), FinishReason::Stop);
     }
 
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    fn batch_counts_only_delivered_completions_including_first_token_caps() {
+        let stats = super::ServerLoadStats::new_arc("test");
+        let (tx, rx) = super::stream_channel();
+        let mut seq = super::ActiveSeqState {
+            started_at: std::time::Instant::now() - std::time::Duration::from_secs(1),
+            token_tx: tx,
+            generated: vec![3],
+            max_new: 1,
+            last_token: 3,
+            position: 4,
+            visible: lumen_mlx::stream_detok::StreamDetok::whole(),
+            reasoning: lumen_mlx::stream_detok::StreamDetok::whole(),
+            prompt_tokens: 4,
+            eos_tokens: vec![2],
+        };
+        seq.finish(1, &stats);
+        stats.set_active_seqs(1);
+        assert_eq!(stats.snapshot().active_seqs, Some(1));
+        seq.max_new = 8;
+        seq.generated.push(2);
+        seq.finish(2, &stats);
+        drop(rx);
+        seq.finish(3, &stats);
+        stats.set_active_seqs(0);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.active_seqs, Some(0));
+        assert_eq!(snapshot.requests_total, 2);
+        assert_eq!(snapshot.lifetime_prompt_tokens, 8);
+        assert_eq!(snapshot.lifetime_gen_tokens, 3);
+        assert!(snapshot.last_tok_per_sec > 0.0 && snapshot.last_tok_per_sec <= 2.0);
+    }
+
     /// What the batched scheduler's per-token emit sends for a channel whose
     /// text so far is, step by step, `steps`; the last one ends the sequence
     /// when `last` is set.
@@ -5702,6 +5764,7 @@ mod finish_reason_mapping {
     fn batched_stream(steps: &[&str], last: bool) -> String {
         let (tx, mut rx) = crate::engine::stream_channel();
         let mut seq = super::ActiveSeqState {
+            started_at: std::time::Instant::now(),
             token_tx: tx,
             generated: Vec::new(),
             max_new: 100,
@@ -5733,6 +5796,7 @@ mod finish_reason_mapping {
     fn the_batched_scheduler_notices_a_client_that_left() {
         let (tx, rx) = crate::engine::stream_channel();
         let mut seq = super::ActiveSeqState {
+            started_at: std::time::Instant::now(),
             token_tx: tx,
             generated: vec![1],
             max_new: 100,
