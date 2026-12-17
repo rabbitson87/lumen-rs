@@ -8,6 +8,7 @@ export const ko: Record<string, string> = {
   "memory.contextHint": "동시 응답 하나당 입력과 출력을 합한 예상 토큰 수입니다.",
   "memory.overhead": "작업 메모리",
   "memory.prompt": "대화당 입력 최대 {count} 토큰",
+  "memory.flexibleReply": "입력 후 남은 토큰만큼 응답할 수 있어요.",
   "memory.warning": "메모리가 부족합니다. 아래에서 메모리 허용량이나 동시 응답 수를 조절하세요.",
   "memory.auto": "컨텍스트 자동 조절",
   "memory.tokens": "대화당 예상 컨텍스트 · {count} 토큰",

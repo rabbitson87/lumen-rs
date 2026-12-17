@@ -235,6 +235,14 @@ fn plan(cfg: &PersistentConfig, g: Geometry, budget_gb: usize, ram: u64) -> Memo
         }
     }
     let output = u64::from(cfg.context.default_max_tokens).max(1);
+    // Inkling's reply_budget clamps the requested output to the space after
+    // the prompt. A saved whole-window ceiling leaves one token at maximum
+    // input, provided the window meets the UI's minimum usable context.
+    let output = if g.inkling && low >= 512 && output >= low {
+        1
+    } else {
+        output
+    };
     let context = if low > output { low } else { 0 };
     let prompt = context.saturating_sub(output);
     MemoryPlan {
@@ -462,6 +470,32 @@ mod tests {
         assert_eq!(cfg.server.wired_limit_gb, Some(11));
         assert_eq!(cfg.server.memory_limit_gb, Some(12));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inkling_whole_window_output_is_a_ceiling_not_a_reservation() {
+        let mut cfg = PersistentConfig::default();
+        cfg.context.max = 781_000;
+        cfg.context.prefill = 781_000;
+        cfg.context.default_max_tokens = 781_000;
+        cfg.server.memory_limit_gb = Some(113);
+        let root: Value = serde_json::from_str(include_str!(
+            "../../lumen-mlx/tests/fixtures/inkling2_loop/config.json"
+        ))
+        .unwrap();
+        let make = || geometry(&cfg, "inkling2", &root["text_config"], 16 * GIB).unwrap();
+        assert_eq!(plan(&cfg, make(), 18, 36 * GIB).context_tokens, 0);
+        let mut tiny = make();
+        tiny.limit = 511;
+        assert_eq!(plan(&cfg, tiny, 113, 36 * GIB).context_tokens, 0);
+        let p = plan(&cfg, make(), 113, 36 * GIB);
+        assert!((512..781_000).contains(&p.context_tokens));
+        assert_eq!(p.prompt_tokens + 1, p.context_tokens);
+        apply(&mut cfg, Some(p));
+        assert_eq!(cfg.context.default_max_tokens, 781_000);
+        apply(&mut cfg, None);
+        assert_eq!(cfg.context.max, 781_000);
+        assert_eq!(cfg.context.prefill, 781_000);
     }
 
     #[test]

@@ -13,6 +13,7 @@ export const en: Record<string, string> = {
   "memory.contextHint": "Estimated input and output tokens together, per simultaneous reply.",
   "memory.overhead": "Working memory",
   "memory.prompt": "Up to {count} input tokens per chat",
+  "memory.flexibleReply": "Replies use the space left after your input.",
   "memory.warning": "Not enough memory. Adjust the allowance or reply count below.",
   "memory.auto": "Auto context",
   "memory.tokens": "Est. context per chat · {count} tokens",

@@ -744,6 +744,8 @@
   let planSaveError = $state("");
   let savingPlan = $state(false);
   const automatic = $derived(!!config?.context.auto_memory && (!!plan || planPending || !!planError));
+  const flexibleReply = $derived(!planPending && plan && plan.context_tokens > 0 &&
+    (config?.context.default_max_tokens ?? 0) >= plan.context_tokens);
   const insufficient = $derived(automatic && plan?.context_tokens === 0);
   const blockedByPlan = $derived(savingPlan || (config?.context.auto_memory &&
     (planPending || insufficient || draftBudget != null)));
@@ -1392,6 +1394,7 @@
               <span class="text-accent">{t("memory.kv")} {(plan.kv_bytes / gib).toFixed(2)} GiB</span>
               {#if plan.prompt_tokens > 0}
                 <span class="dim">{fill(t("memory.prompt"), { count: plan.prompt_tokens.toLocaleString() })}</span>
+                {#if flexibleReply}<span class="dim">{t("memory.flexibleReply")}</span>{/if}
               {/if}
               {#if plan.effective_budget_bytes < plan.budget_gb * gib}
                 <span class="text-warn">{t("memory.gpu")} {(plan.effective_budget_bytes / gib).toFixed(1)} GiB</span>
@@ -1941,6 +1944,7 @@
           <span class="dim">{t("context.prefill")}</span>
           <output>{planPending ? "…" : plan?.prompt_tokens.toLocaleString() ?? "—"}</output>
         </div>
+        {#if flexibleReply}<div class={ctxHint}>{t("memory.flexibleReply")}</div>{/if}
       {/if}
       <div class={kvRow}>
         <span class="dim">{t("context.sliding")}</span>
