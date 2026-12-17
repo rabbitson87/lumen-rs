@@ -134,6 +134,8 @@ impl QuantMap {
 
 #[derive(Debug, Clone)]
 pub struct Qwen4ExpConfig {
+    /// Validated Qwen4 MoE checkpoints use their own text chat template.
+    pub(crate) qwen4_moe: bool,
     pub hidden_size: usize,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
@@ -351,6 +353,7 @@ impl Qwen4ExpConfig {
         )?;
 
         let mut cfg = Self {
+            qwen4_moe: root["model_type"] == "qwen4_moe",
             hidden_size: usize_of("hidden_size")?,
             num_hidden_layers,
             num_attention_heads: usize_of("num_attention_heads")?,

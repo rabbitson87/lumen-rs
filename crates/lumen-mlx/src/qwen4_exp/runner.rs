@@ -791,6 +791,10 @@ fn plan_line(device: u64, choice: &PoolChoice, plan: &MemoryPlan, use_head: bool
 }
 
 impl Qwen4ExpRunner {
+    pub(crate) fn uses_qwen4_chat(&self) -> bool {
+        self.model.config().qwen4_moe
+    }
+
     pub(crate) fn load(dir: &Path) -> Result<(Self, LoadInfo)> {
         let ws = crate::metal_memory::working_set_limit().unwrap_or(16_000_000_000);
         let mut device = crate::metal_memory::clamp_memory_limit(usize::MAX, Some(ws)) as u64;
@@ -2016,7 +2020,11 @@ impl crate::prefix_cache::SnapshotRunner for Qwen4ExpRunner {
 
 impl Runner for Qwen4ExpRunner {
     fn name(&self) -> &'static str {
-        "qwen4_exp"
+        if self.uses_qwen4_chat() {
+            "qwen4_moe"
+        } else {
+            "qwen4_exp"
+        }
     }
 
     fn prefill_with_images(
