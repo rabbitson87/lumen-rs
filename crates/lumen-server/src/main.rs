@@ -455,6 +455,7 @@ async fn main() -> Result<(), SendableError> {
         let handle = engine
             .start()
             .map_err(|e| SendableError::from(format!("engine thread: {e}")))?;
+        handle.load_stats().spawn_sampler();
         Some(handle)
     } else {
         None

@@ -536,15 +536,18 @@ impl InferenceEngine {
     /// writers go through the shared queue and write while the engine works.
     pub fn start(self) -> std::io::Result<EngineHandle> {
         let load_stats = self.load_stats();
+        let output = Arc::clone(&load_stats.output);
         let (tx, rx) = mpsc::channel(32);
         std::thread::Builder::new()
             .name("lumen-engine".into())
             .spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("engine runtime")
-                    .block_on(self.run(rx))
+                lumen_mlx::with_output_counter(output, || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("engine runtime")
+                        .block_on(self.run(rx))
+                })
             })?;
         Ok(EngineHandle::new(tx, load_stats))
     }
@@ -3530,7 +3533,20 @@ pub enum EngineRequest {
     },
 }
 
-/// Client-side handle to the engine (clone-friendly, no Mutex).
+impl EngineRequest {
+    fn generates(&self) -> bool {
+        matches!(
+            self,
+            Self::ChatCompletion { .. }
+                | Self::StreamingChatCompletion { .. }
+                | Self::Completion { .. }
+                | Self::AnthropicMessages { .. }
+                | Self::StreamingAnthropicMessages { .. }
+        )
+    }
+}
+
+/// Client-side handle to the engine.
 #[derive(Clone)]
 pub struct EngineHandle {
     tx: mpsc::Sender<EngineRequest>,
@@ -3550,18 +3566,28 @@ impl EngineHandle {
         &self.load_stats
     }
 
-    /// [`request_reply`] to the engine thread.
+    async fn enqueue(&self, req: EngineRequest) -> Result<()> {
+        let permit = self
+            .tx
+            .reserve()
+            .await
+            .map_err(|_| anyhow::anyhow!("engine channel closed"))?;
+        // No cancellation point between counting this request and sending it.
+        if req.generates() {
+            self.load_stats.enqueue();
+        }
+        permit.send(req);
+        Ok(())
+    }
+
     async fn request<T>(
         &self,
         make: impl FnOnce(oneshot::Sender<T>) -> EngineRequest,
     ) -> Result<T> {
-        request_reply(
-            &self.tx,
-            make,
-            "engine channel closed",
-            "engine dropped reply",
-        )
-        .await
+        let (reply, rx) = oneshot::channel();
+        self.enqueue(make(reply)).await?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("engine dropped reply"))
     }
 
     pub async fn chat_completion(
@@ -3584,19 +3610,15 @@ impl EngineHandle {
 
     pub async fn chat_completion_streaming(&self, req: ChatCompletionRequest) -> Result<StreamRx> {
         let (token_tx, token_rx) = stream_channel();
-        self.tx
-            .send(EngineRequest::StreamingChatCompletion { req, token_tx })
-            .await
-            .map_err(|_| anyhow::anyhow!("engine channel closed"))?;
+        self.enqueue(EngineRequest::StreamingChatCompletion { req, token_tx })
+            .await?;
         Ok(token_rx)
     }
 
     pub async fn anthropic_messages_streaming(&self, req: AnthropicRequest) -> Result<StreamRx> {
         let (token_tx, token_rx) = stream_channel();
-        self.tx
-            .send(EngineRequest::StreamingAnthropicMessages { req, token_tx })
-            .await
-            .map_err(|_| anyhow::anyhow!("engine channel closed"))?;
+        self.enqueue(EngineRequest::StreamingAnthropicMessages { req, token_tx })
+            .await?;
         Ok(token_rx)
     }
 
@@ -3701,7 +3723,6 @@ impl InferenceEngine {
         #[cfg(feature = "mlx-native")]
         if mlx_batched {
             self.run_batched_mlx(&mut rx).await;
-            self.load_stats.set_active_seqs(0);
             return;
         }
         self.run_sequential(&mut rx).await;
@@ -3724,9 +3745,10 @@ impl InferenceEngine {
                     None => return,
                 },
             };
+            let _reply = req.generates().then(|| self.load_stats.admit());
             #[cfg(feature = "mlx-native")]
             self.prefeed_with_waiting(&req, rx, &mut waiting);
-            self.dispatch_request_sequential(req);
+            self.dispatch_admitted(req);
             #[cfg(feature = "mlx-native")]
             if waiting.is_empty() {
                 // Every request a feed was computed for has been served now.
@@ -3882,7 +3904,13 @@ impl InferenceEngine {
         }
     }
 
+    #[cfg(feature = "mlx-native")]
     fn dispatch_request_sequential(&mut self, req: EngineRequest) {
+        let _reply = req.generates().then(|| self.load_stats.admit());
+        self.dispatch_admitted(req);
+    }
+
+    fn dispatch_admitted(&mut self, req: EngineRequest) {
         match req {
             EngineRequest::ChatCompletion { req, reply } => {
                 let _ = reply.send(self.chat_completion(&req));
@@ -3943,9 +3971,13 @@ impl InferenceEngine {
         &mut self,
         req: ChatCompletionRequest,
         token_tx: StreamTx,
-        active: &mut std::collections::HashMap<u64, ActiveSeqState>,
+        active: &mut std::collections::HashMap<
+            u64,
+            (ActiveSeqState, crate::load_stats::ActiveReply),
+        >,
         next_seq_id: &mut u64,
     ) {
+        let reply = self.load_stats.admit();
         let thinking =
             req.enable_thinking_with_backend_default(self.backend.is_reasoning_first_family());
         if !Self::mlx_batch_eligible(&req) || thinking {
@@ -3974,8 +4006,7 @@ impl InferenceEngine {
                         let _ = qb.remove_seq(sid);
                     }
                 } else {
-                    active.insert(sid, seq);
-                    self.load_stats.set_active_seqs(active.len());
+                    active.insert(sid, (seq, reply));
                 }
             }
             Err(e) => {
@@ -4000,9 +4031,10 @@ impl InferenceEngine {
             .or_else(|_| std::env::var("PAGED_MAX_BATCH"))
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(8);
-
-        let mut active: HashMap<u64, ActiveSeqState> = HashMap::new();
+            .unwrap_or(8)
+            .max(1);
+        self.load_stats.set_capacity(max_batch);
+        let mut active = HashMap::new();
         let mut next_seq_id: u64 = 1;
 
         eprintln!("[mlx batched] active scheduler (max_batch={max_batch})");
@@ -4045,8 +4077,8 @@ impl InferenceEngine {
 
             // 2. One greedy decode step across all active seqs.
             let ids: Vec<u64> = active.keys().copied().collect();
-            let last_tokens: Vec<u32> = ids.iter().map(|id| active[id].last_token).collect();
-            let positions: Vec<usize> = ids.iter().map(|id| active[id].position).collect();
+            let last_tokens: Vec<u32> = ids.iter().map(|id| active[id].0.last_token).collect();
+            let positions: Vec<usize> = ids.iter().map(|id| active[id].0.position).collect();
 
             let t_step = std::time::Instant::now();
             let results = {
@@ -4063,8 +4095,7 @@ impl InferenceEngine {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("[mlx batched] decode_step_batch failed: {e}");
-                    self.load_stats.set_active_seqs(0);
-                    for (id, seq) in active.drain() {
+                    for (id, (seq, _reply)) in active.drain() {
                         if let Some(qb) = self.mlx_batched_driver() {
                             let _ = qb.remove_seq(id);
                         }
@@ -4076,16 +4107,19 @@ impl InferenceEngine {
             };
 
             // 3. Per-seq emit + EOS / max-tokens check.
+            self.load_stats
+                .output
+                .fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let mut to_remove: Vec<u64> = Vec::new();
             for (row, &id) in ids.iter().enumerate() {
                 let (next_tok, new_pos) = results[row];
                 let channels = self.mlx_batched_driver().and_then(|qb| {
-                    let seq = active.get(&id)?;
+                    let (seq, _) = active.get(&id)?;
                     let mut g = seq.generated.clone();
                     g.push(next_tok);
                     qb.stream_channels(&g).ok()
                 });
-                let seq = active.get_mut(&id).unwrap();
+                let (seq, _) = active.get_mut(&id).unwrap();
                 seq.generated.push(next_tok);
                 seq.last_token = next_tok;
                 seq.position = new_pos;
@@ -4122,7 +4156,6 @@ impl InferenceEngine {
                         let _ = qb.remove_seq(id);
                     }
                 }
-                self.load_stats.set_active_seqs(active.len());
                 self.publish_kv();
             }
         }
@@ -4180,6 +4213,7 @@ impl InferenceEngine {
         // an over-cap prompt went straight into prefill here.
         let limit = guard_prompt_fits(&mut self.backend, prompt_tokens, max_tokens)?;
         let _ = token_tx.deliver(StreamEvent::Start { prompt_tokens });
+        let output = Arc::clone(&self.load_stats.output);
         let qb = self.mlx_batched_driver().ok_or_else(driver_missing)?;
         // Only a backend with no declared context can return the unlimited sentinel.
         let max_new = if limit == 0 { 256 } else { limit };
@@ -4188,6 +4222,7 @@ impl InferenceEngine {
         let (first_tok, position) = qb
             .prefill(seq_id, &prompt_ids)
             .map_err(|e| anyhow::anyhow!("prefill seq {seq_id}: {e}"))?;
+        output.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
             "[mlx batched] seq {seq_id} prefill: {} tokens in {prefill_ms:.0}ms ({:.1} tok/s)",
@@ -5746,14 +5781,14 @@ mod finish_reason_mapping {
             eos_tokens: vec![2],
         };
         seq.finish(&stats);
-        stats.set_active_seqs(1);
+        let active = stats.admit();
         assert_eq!(stats.snapshot().active_seqs, Some(1));
         seq.max_new = 8;
         seq.generated.push(2);
         seq.finish(&stats);
         drop(rx);
         seq.finish(&stats);
-        stats.set_active_seqs(0);
+        drop(active);
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.active_seqs, Some(0));
         assert_eq!(snapshot.requests_total, 2);
