@@ -116,6 +116,7 @@
     last_error: null,
   });
   const emptyMetrics: ServerMetrics = {
+    live: null,
     tokens_per_sec: null,
     ms_per_step: null,
     kv_cache_mb: null,
@@ -123,6 +124,25 @@
   };
   let latestMetrics = $state<ServerMetrics>(emptyMetrics);
   const metrics = $derived(status.state === "running" ? latestMetrics : emptyMetrics);
+  const live = $derived(metrics.live);
+  const throughput = $derived(live ? (live.active ? live.tps.toFixed(1) : "0") : "—");
+  const average = $derived(live?.active && live.tps > 0 ? (live.tps / live.active).toFixed(1) : null);
+  const lastRate = $derived(live && live.last > 0 ? live.last.toFixed(1) : null);
+  const speedHint = $derived.by(() => {
+    if (!live) return metrics.tokens_per_sec == null ? "" : t("metrics.legacy");
+    if (live.active) return average ? fill(t("metrics.each"), { rate: average }) : t("metrics.preparing");
+    if (live.queued) return fill(t("metrics.waiting"), { count: live.queued.toLocaleString() });
+    return lastRate ? fill(t("metrics.previous"), { rate: lastRate }) : "";
+  });
+
+  function showMetrics() {
+    showTab("tuning");
+    requestAnimationFrame(() => {
+      const panel = document.getElementById("generation-metrics");
+      panel?.focus({ preventScroll: true });
+      panel?.scrollIntoView({ block: "center" });
+    });
+  }
 
   function formatKv(mib: number | null): string {
     if (mib == null) return "—";
@@ -548,6 +568,7 @@
   let unlistenPack: (() => void) | undefined;
   let unlistenMeasure: (() => void) | undefined;
   let pollHandle: ReturnType<typeof setInterval> | undefined;
+  let memoryPollHandle: ReturnType<typeof setInterval> | undefined;
   let polling = false;
   let statusRevision = 0;
 
@@ -575,6 +596,7 @@
         if (statusRevision === revision) latestMetrics = sample;
       }
     } catch (e) {
+      latestMetrics = emptyMetrics;
       console.error("Server status refresh failed", e);
     } finally {
       polling = false;
@@ -715,8 +737,8 @@
       console.error("get_memory_usage failed:", e);
     }
 
-    pollHandle = setInterval(async () => {
-      void pollServer();
+    pollHandle = setInterval(pollServer, 500);
+    memoryPollHandle = setInterval(async () => {
       try {
         memoryUsage = await api.getMemoryUsage();
       } catch {}
@@ -730,6 +752,7 @@
     unlistenPack?.();
     unlistenMeasure?.();
     if (pollHandle) clearInterval(pollHandle);
+    if (memoryPollHandle) clearInterval(memoryPollHandle);
   });
 
   // Track scroll position so auto-scroll only fires when the user is
@@ -1777,8 +1800,25 @@
       </section>
 
       <section class="{cardBase} col-span-full grid grid-cols-4 divide-x divide-border">
+        <button type="button" class="speed-card" onclick={showMetrics} title={t("metrics.details")}>
+          <span class="flex items-center gap-2 text-text-dim text-[13px]">
+            <svg width="18" height="18" class="text-accent" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none" aria-hidden="true">
+              <path d="M3 17a9 9 0 0 1 18 0M12 16l5-6"/>
+            </svg>
+            {t("home.speed")} <span aria-hidden="true">›</span>
+          </span>
+          <span class="flex items-baseline gap-2 tabular-nums">
+            <strong class="text-2xl font-semibold">{live ? throughput : metrics.tokens_per_sec?.toFixed(1) ?? "—"}</strong>
+            <span class="dim text-[12px]">{t("metrics.tokensPerSec")}</span>
+            {#if live}
+              <span class="text-[12px]" class:text-ok={live.active > 0}>
+                {live.active ? fill(t("metrics.activeCount"), { count: live.active.toLocaleString() }) : live.queued ? t("metrics.queued") : t("metrics.idle")}
+              </span>
+            {/if}
+          </span>
+          {#if speedHint}<span class="block text-text-dim text-[12px] tabular-nums">{speedHint}</span>{/if}
+        </button>
         {#each [
-          ["speed", running ? metrics.tokens_per_sec?.toFixed(1) : null, "metrics.tokensPerSec", "M3 17a9 9 0 0 1 18 0M12 16l5-6"],
           ["requests", running ? metrics.requests_per_min : null, "metrics.requestsPerMin", "M2 12h5l3-8 4 16 3-8h5"],
           ["uptime", running && status.uptime_secs != null ? duration(status.uptime_secs) : null, "", "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2"],
           ["memory", ram ? pct + "%" : null, "", "M3 6h18v11H3zM7 10v3m5-3v3m5-3v3M6 17v2m6-2v2m6-2v2"]
@@ -1950,12 +1990,27 @@
   </section>
 
   <!-- METRICS -->
-  <section class="{cardBase} col-span-3">
-    <h2 class={cardH2}>{t("metrics.title")}</h2>
-    <div class={kvRow}>
-      <span class="dim">{t("metrics.tokensPerSec")}</span>
-      <span class="mono">{metrics.tokens_per_sec?.toFixed(1) ?? "—"}</span>
-    </div>
+  <section class="{cardBase} col-span-3 scroll-mt-32" id="generation-metrics" tabindex="-1" aria-labelledby="generation-metrics-title">
+    <h2 class={cardH2} id="generation-metrics-title">{t("metrics.title")}</h2>
+    {#each [
+      ["throughput", live ? throughput + " tok/s" : "—"],
+      ["active", live ? live.active + " / " + live.capacity : "—"],
+      ["average", average ? average + " tok/s" : "—"],
+      ["queued", live?.queued.toLocaleString() ?? "—"],
+      ["generated", live?.generated.toLocaleString() ?? "—"],
+      ["last", lastRate ? lastRate + " tok/s" : "—"],
+    ] as [key, value]}
+      <div class="flex items-center justify-between gap-3 py-1">
+        <span class="dim">{t("metrics." + key)}</span>
+        <span class="mono">{value}</span>
+      </div>
+    {/each}
+    {#if !live && metrics.tokens_per_sec != null}
+      <div class="flex justify-between gap-3 py-1">
+        <span class="dim">{t("metrics.legacy")}</span>
+        <span class="mono">{metrics.tokens_per_sec.toFixed(1)} tok/s</span>
+      </div>
+    {/if}
     <div class={kvRow}>
       <span class="dim">{t("metrics.msPerStep")}</span>
       <span class="mono">{metrics.ms_per_step?.toFixed(2) ?? "—"}</span>
@@ -1971,6 +2026,7 @@
       <span class="dim">{t("metrics.requestsPerMin")}</span>
       <span class="mono">{metrics.requests_per_min ?? "—"}</span>
     </div>
+    <p class="text-xs text-text-dim mt-2">{t("metrics.generatedHint")}</p>
   </section>
 
   <!-- FLASH-NEXT: always listed, operable only while the Flash-Next model is the selected one -->
@@ -2969,6 +3025,16 @@
 {/if}
 
 <style>
+  .dashboard .speed-card {
+    background: transparent;
+    padding: 0 8px 0 0;
+    text-align: left;
+    border: 0;
+    border-right: 1px solid var(--border);
+    border-radius: 0;
+  }
+  .speed-card:hover strong { color: var(--accent); }
+  .speed-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   @media (max-height: 800px) {
     main.simple { padding-block: 12px; }
     .dashboard { gap: 12px; }

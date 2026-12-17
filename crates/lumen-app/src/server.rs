@@ -81,10 +81,44 @@ struct Inner {
 #[derive(Debug, Default)]
 struct MetricsAccumulator {
     canonical: bool,
+    live: Option<LiveMetrics>,
     kv_cache_bytes: Option<u64>,
     tok_per_sec_ema: Option<f64>,
     ms_per_step_ema: Option<f64>,
     request_times: std::collections::VecDeque<Instant>,
+}
+
+const LIVE_PREFIX: &str = "[lumen-metrics] live ";
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct LiveMetrics {
+    pub active: u64,
+    pub capacity: u64,
+    pub queued: u64,
+    pub generated: u64,
+    pub tps: f64,
+    pub last: f64,
+}
+
+impl LiveMetrics {
+    fn parse(raw: &str) -> Option<Self> {
+        let mut fields = raw.split_ascii_whitespace();
+        let mut field = |key: &str| fields.next()?.strip_prefix(key);
+        let sample = Self {
+            active: field("active=")?.parse().ok()?,
+            capacity: field("capacity=")?.parse().ok()?,
+            queued: field("queued=")?.parse().ok()?,
+            generated: field("generated=")?.parse().ok()?,
+            tps: field("tps=")?.parse().ok()?,
+            last: field("last=")?.parse().ok()?,
+        };
+        (fields.next().is_none()
+            && sample.capacity > 0
+            && [sample.tps, sample.last]
+                .iter()
+                .all(|n| n.is_finite() && *n >= 0.0))
+        .then_some(sample)
+    }
 }
 
 impl MetricsAccumulator {
@@ -92,6 +126,13 @@ impl MetricsAccumulator {
     const EMA_ALPHA: f64 = 0.3;
 
     fn observe(&mut self, line: &str) {
+        if let Some(raw) = line.strip_prefix(LIVE_PREFIX) {
+            // Only replace a complete snapshot. A sampling tick is not a request.
+            if let Some(sample) = LiveMetrics::parse(raw) {
+                self.live = Some(sample);
+            }
+            return;
+        }
         if let Some(raw) = line.strip_prefix("[kv-cache] bytes=") {
             if raw == "unknown" {
                 self.kv_cache_bytes = None;
@@ -159,6 +200,7 @@ impl MetricsAccumulator {
     fn snapshot(&mut self) -> ServerMetricsSnapshot {
         self.evict_old(Instant::now());
         ServerMetricsSnapshot {
+            live: self.live,
             kv_cache_mb: self.kv_cache_bytes.map(|n| n as f64 / 1_048_576.0),
             tokens_per_sec: self.tok_per_sec_ema,
             ms_per_step: self.ms_per_step_ema,
@@ -169,6 +211,7 @@ impl MetricsAccumulator {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ServerMetricsSnapshot {
+    pub live: Option<LiveMetrics>,
     pub kv_cache_mb: Option<f64>,
     pub tokens_per_sec: Option<f64>,
     pub ms_per_step: Option<f64>,
@@ -227,6 +270,43 @@ fn parse_tok_per_sec(line: &str) -> Option<f64> {
 #[cfg(test)]
 mod parse_tests {
     use super::{MetricsAccumulator, parse_tok_per_sec};
+
+    #[test]
+    fn live_samples_are_atomic_and_do_not_count_as_completions() {
+        let mut metrics = MetricsAccumulator::default();
+        assert_eq!(metrics.snapshot().live, None);
+        metrics.observe("[kv-cache] bytes=1048576");
+        metrics.observe("[lumen-metrics] completion_tps=14");
+        metrics.observe(
+            "[lumen-metrics] live active=2 capacity=4 queued=1 generated=155 tps=30.5 last=27",
+        );
+        let sample = metrics.snapshot().live.unwrap();
+        assert_eq!(
+            (
+                sample.active,
+                sample.capacity,
+                sample.queued,
+                sample.generated
+            ),
+            (2, 4, 1, 155)
+        );
+        assert_eq!((sample.tps, sample.last), (30.5, 27.0));
+        for suffix in ["", "NaN last=3", "-1 last=4", "2 last=inf", "2 last=3 junk"] {
+            metrics.observe(&format!(
+                "[lumen-metrics] live active=1 capacity=8 queued=0 generated=4 tps={suffix}"
+            ));
+            assert_eq!(metrics.snapshot().live, Some(sample));
+        }
+        metrics.observe(
+            "[lumen-metrics] live active=0 capacity=4 queued=0 generated=201 tps=0 last=33.5",
+        );
+        let idle = metrics.snapshot();
+        assert_eq!(idle.live.unwrap().last, 33.5);
+        assert_eq!(idle.live.unwrap().active, 0);
+        assert_eq!(idle.requests_per_min, Some(1));
+        assert_eq!(idle.tokens_per_sec, Some(14.0));
+        assert_eq!(idle.kv_cache_mb, Some(1.0));
+    }
 
     #[test]
     fn engine_events_replace_legacy_timings_without_losing_kv_or_double_counting() {
@@ -753,10 +833,12 @@ async fn pipe_to_event<R: tokio::io::AsyncRead + Unpin>(
     let is_stderr = stream == "stderr";
     let mut batch: Vec<LogLine> = Vec::with_capacity(LOG_BATCH_MAX);
     loop {
-        let mut flush = false;
+        let mut flush;
         tokio::select! {
             res = lines.next_line() => match res {
                 Ok(Some(line)) => {
+                    // A continuous stream of logs can starve the idle flush.
+                    flush = is_stderr && line.starts_with(LIVE_PREFIX);
                     batch.push(LogLine {
                         stream: stream.into(),
                         line,

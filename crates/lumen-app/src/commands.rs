@@ -601,6 +601,7 @@ pub async fn server_status(state: State<'_, AppState>) -> CmdResult<ServerStatus
 
 #[derive(Debug, Serialize)]
 pub struct ServerMetrics {
+    pub live: Option<server::LiveMetrics>,
     pub tokens_per_sec: Option<f64>,
     pub ms_per_step: Option<f64>,
     pub kv_cache_mb: Option<f64>,
@@ -614,6 +615,7 @@ pub struct ServerMetrics {
 pub async fn server_metrics(state: State<'_, AppState>) -> CmdResult<ServerMetrics> {
     let snap = state.supervisor.metrics().await;
     Ok(ServerMetrics {
+        live: snap.live,
         tokens_per_sec: snap.tokens_per_sec,
         ms_per_step: snap.ms_per_step,
         kv_cache_mb: snap.kv_cache_mb,

@@ -282,6 +282,14 @@ export interface ServerStatus {
 }
 
 export interface ServerMetrics {
+  live: {
+    active: number;
+    capacity: number;
+    queued: number;
+    generated: number;
+    tps: number;
+    last: number;
+  } | null;
   tokens_per_sec: number | null;
   ms_per_step: number | null;
   kv_cache_mb: number | null;
