@@ -1732,7 +1732,7 @@
 </div>
 
 <!-- ── Card grid ───────────────────────────────────────────────── -->
-<main class={`grid gap-4 p-4.5 ${activeTab === "tuning" ? "grid-cols-6" : "grid-cols-3"}`}>
+<main class:simple class={`grid gap-4 p-4.5 ${activeTab === "tuning" ? "grid-cols-6" : "grid-cols-3"}`}>
   {#if simple}
     {@const setup = !running && !transitioning && needsModel}
     {@const canPick = noModelSelected && readyModels.length > 0}
@@ -1746,7 +1746,7 @@
           <path d="M40 24v16M31 29a15 15 0 1 0 18 0" stroke-width="3" stroke-linecap="round"/>
         </svg>
         <div class="min-w-0 flex-1">
-          <h1 class="text-[26px] font-semibold tracking-tight" aria-live="polite">{t("home." + status.state)}</h1>
+          <h1 class="text-[26px] font-semibold tracking-tight" data-state={status.state} aria-live="polite">{t("home." + status.state)}</h1>
           <p class="mt-1 text-text-dim truncate" title={status.last_error ?? status.model_id ?? ""}>
             {#if running}
               {status.model_id ?? "—"} · {status.host}:{status.port}
@@ -2973,11 +2973,51 @@
 {/if}
 
 <style>
-  @media (max-height: 700px) {
+  @media (max-height: 800px) {
+    main.simple { padding-block: 12px; }
+    .dashboard { gap: 12px; }
+    .dashboard > section { padding-block: 12px; }
+    .dashboard > section:first-child { min-height: 0; }
+  }
+  @media (max-height: 720px) {
+    main.simple { padding-block: 8px; }
     .dashboard { gap: 8px; }
     .dashboard > section { padding-block: 8px; }
-    .dashboard > section:first-child { min-height: 0; }
     .dashboard > section:first-child svg { width: 64px; height: 64px; }
+    .dashboard > section:last-child > label { padding-block: 4px; }
+    .dashboard > section:nth-last-child(2) > div:first-child { margin-bottom: 4px; }
+    .dashboard .gpu-row { margin-top: 4px; padding-top: 4px; }
+    .dashboard .gpu-row + p { margin-top: 4px; }
+  }
+
+  @media (max-height: 639px) {
+    main.simple { padding-block: 4px; }
+  }
+
+  h1[data-state="running"] { --status-color: var(--ok); }
+  h1[data-state="starting"] { --status-color: var(--accent); }
+  h1:is([data-state="running"], [data-state="starting"]) {
+    width: fit-content;
+    color: var(--status-color);
+  }
+  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+    @supports (background-clip: text) and (color: color-mix(in srgb, currentColor, white)) {
+      h1:is([data-state="running"], [data-state="starting"]) {
+        background-image: linear-gradient(90deg,
+          var(--status-color) 0%,
+          color-mix(in srgb, var(--status-color) 80%, var(--text)) 28%,
+          color-mix(in srgb, var(--status-color) 25%, var(--text)) 46%,
+          var(--status-color) 72%,
+          var(--status-color) 100%);
+        background-size: 200% 100%;
+        background-clip: text;
+        color: transparent;
+        animation: status-flow 4s linear infinite;
+      }
+    }
+  }
+  @keyframes status-flow {
+    to { background-position: -200% 0; }
   }
   .mode-switch {
     display: inline-flex;

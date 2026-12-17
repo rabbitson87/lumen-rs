@@ -62,8 +62,10 @@ body {
   display: flex;
   flex-direction: column;
   min-height: 100vh;
-  /* Reserve space for the fixed footer-tabs bar (36 px) so the last card row
-     isn't hidden behind it. */
+}
+
+/* The fixed footer is absent from the normal Simple dashboard. */
+#app:has(> footer) {
   padding-bottom: 36px;
 }
 
