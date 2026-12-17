@@ -43,7 +43,21 @@ export interface QuantConfig {
   kv_auto_threshold_tokens: number;
 }
 
+export interface MemoryPlan {
+  budget_gb: number;
+  effective_budget_bytes: number;
+  weights_bytes: number;
+  cache_bytes: number;
+  overhead_bytes: number;
+  kv_bytes: number;
+  bytes_per_token: number;
+  sessions: number;
+  context_tokens: number;
+  prompt_tokens: number;
+}
+
 export interface ContextConfig {
+  auto_memory: boolean;
   max: number;
   sliding: number;
   prefill: number;
@@ -400,6 +414,8 @@ export interface UpdateProgress {
 
 export const api = {
   getConfig: () => invoke<PersistentConfig>("get_config"),
+  previewMemoryPlan: (memoryGb: number) =>
+    invoke<MemoryPlan | null>("preview_memory_plan", { memoryGb }),
   updateServerConfig: (server: ServerConfig) =>
     invoke<PersistentConfig>("update_server_config", { server }),
   updateQuantConfig: (quant: QuantConfig) =>

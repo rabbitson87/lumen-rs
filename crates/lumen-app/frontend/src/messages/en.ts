@@ -9,6 +9,33 @@
  */
 export const en: Record<string, string> = {
   // ── Tab bar ─────────────────────────────────────────────────────
+  "memory.title": "Memory allowance",
+  "memory.contextHint": "Estimated input and output tokens together, per simultaneous reply.",
+  "memory.overhead": "Working memory",
+  "memory.prompt": "Up to {count} input tokens per chat",
+  "memory.warning": "Not enough memory. Adjust the allowance or reply count below.",
+  "memory.auto": "Auto context",
+  "memory.tokens": "Est. context per chat · {count} tokens",
+  "memory.weights": "Model",
+  "memory.cache": "Cache",
+  "memory.kv": "KV available",
+  "memory.gpu": "Est. GPU cap",
+  "memory.checking": "Estimating capacity…",
+  "memory.low": "Raise the allowance, reduce simultaneous replies or choose a smaller model.",
+  "memory.custom": "Auto sizing is unavailable for this setup. Use the model or server settings.",
+  "memory.manual": "Memory and context are set manually.",
+  "memory.settings": "Memory settings",
+  "memory.parallel": "Simultaneous replies",
+  "memory.width": "Maximum simultaneous replies (1–32, default 8)",
+  "memory.inkling": "Inkling2 processes one reply at a time.",
+  "memory.split": "Up to {count} chats at once. More replies leave less context for each.",
+  "memory.serial": "One reply at a time. You can still keep multiple chats.",
+  "memory.override": "Environment settings control this option.",
+  "memory.eligible": "Which chats can run together?",
+  "memory.rules": "Only streaming chats with temperature 0 and no thinking, images, tools, response format or stop sequences run together. Other requests run one at a time. The estimate includes input and output tokens per reply.",
+  "memory.restart": "Changes apply after restarting the server.",
+  "memory.range": "Enter a whole number within the memory range.",
+  "memory.widthRange": "Enter 1–32 replies, or clear the field for 8.",
   "mode.label": "Interface mode",
   "mode.simple": "Simple",
   "mode.advanced": "Advanced",
@@ -132,7 +159,6 @@ export const en: Record<string, string> = {
   "server.autoStart.hint": "start the server whenever Lumen opens",
   "server.memory.title": "Metal memory",
   "server.memory.titleHint": "(mlx-native)",
-  "server.memory.tunedFor": "tuned for",
   "server.memory.systemDefault": "system default for",
   "server.memory.wired": "Wired GB",
   "server.memory.cache": "Cache GB",
@@ -159,16 +185,6 @@ export const en: Record<string, string> = {
   "spec.draftK": "Draft tokens per step",
   "spec.hint.draftK":
     "How many tokens to draft before verifying. Higher drafts more per step but wastes more work when the draft is rejected; 1\u20132 is usually best, and past ~3 acceptance falls faster than the saving grows. Sets",
-  "batch.title": "BATCHING",
-  "batch.titleHint": "(serve several requests per step)",
-  "batch.enable": "Continuous batching",
-  "batch.off": "Off",
-  "batch.on": "On",
-  "batch.hint.enable":
-    "Decode several sequences in one forward pass. Raises total throughput and lowers per-sequence speed. Only greedy requests are admitted \u2014 anything with temperature or top-p falls back to single-sequence decode. Sets",
-  "batch.max": "Max sequences per step",
-  "batch.hint.max":
-    "Upper bound on sequences decoded together. Each concurrent sequence holds its own KV cache, so this is a memory knob as much as a throughput one. Sets",
   "diskkv.title": "DISK KV CACHE",
   "diskkv.titleHint": "(persist prefix KV across restarts)",
   "diskkv.enable": "Enable",
@@ -277,7 +293,7 @@ export const en: Record<string, string> = {
   "server.memory.explainer.cache":
     "Cache GB — MLX's transient buffer reuse pool (activations, scratch). A small fixed budget (2 GB) is enough; scaling it with system RAM just reserves memory you'd rather give back to the OS.",
   "server.memory.explainer.memory":
-    "Memory GB — Soft total ceiling for Metal allocations. Hitting it triggers cache eviction before the hard wired limit. Set to model size + 2 GB + KV cache budget (≈ ctx ÷ 8K).",
+    "Memory GB limits Metal allocations. Leave room for the model, temporary buffers and attention cache.",
   "server.memory.wired.titleHint":
     "LUMEN_WIRED_LIMIT_BYTES — exact safetensors size",
   "server.host.title.pin": "Pin to a specific IP",

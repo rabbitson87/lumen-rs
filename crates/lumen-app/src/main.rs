@@ -10,7 +10,7 @@ mod updater;
 // The library half of the crate, imported under the same names so the
 // bin-only modules reach it as `crate::config` and friends.
 use lumen_app::{
-    catalog, config, doctor, flash_next, hardware, models, pack_build, server, sysinfo,
+    catalog, config, doctor, flash_next, hardware, memory_plan, models, pack_build, server, sysinfo,
 };
 use state::AppState;
 use tauri::Manager;
@@ -60,6 +60,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
+            commands::preview_memory_plan,
             commands::update_server_config,
             commands::update_quant_config,
             commands::update_context_config,

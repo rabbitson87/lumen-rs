@@ -39,7 +39,8 @@ pub struct AppState {
 
 impl AppState {
     pub fn load(_app: &AppHandle) -> Result<Self> {
-        let cfg = PersistentConfig::load_or_default()?;
+        let mut cfg = PersistentConfig::load_or_default()?;
+        crate::memory_plan::sync(&mut cfg);
         // Best-effort initial fetch — the server binary may not be on disk
         // yet on a fresh install, and the Doctor panel surfaces that case.
         let catalog = match server::resolve_binary_public(cfg.server_binary_path.as_deref()) {

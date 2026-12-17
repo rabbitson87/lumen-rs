@@ -25,6 +25,7 @@
     type BuildKind,
     type PackProgress,
     type MemoryUsage,
+    type MemoryPlan,
     type CorsMode,
   } from "./lib/api";
   import { open as openExternal } from "@tauri-apps/plugin-shell";
@@ -47,7 +48,7 @@
   import UpdatePanel from "./lib/UpdatePanel.svelte";
   import ApiTabs from "./lib/ApiTabs.svelte";
   import ImagePanel from "./lib/ImagePanel.svelte";
-  import { bytes, duration } from "./lib/format";
+  import { bytes, duration, fill } from "./lib/format";
   import { i18n, t, LOCALE_LABELS, type Locale } from "./lib/i18n.svelte";
 
   // Tooltip action: portals tooltip into <body> on hover so it escapes any
@@ -155,6 +156,7 @@
   const simple = $derived(activeTab === "dashboard");
 
   function showTab(tab: TopTab) {
+    if (!savingPlan) draftBudget = null;
     if (tab === "dashboard") {
       logsOpen = false;
       envOpen = false;
@@ -378,7 +380,7 @@
     return flashStatus?.dir ?? null;
   });
 
-  // Active model + derived hints (bits, recommended memory caps).
+  // Selected chat model and its on-disk size.
   let activeModel = $derived.by(() => {
     if (!config?.active_model) return null;
     return models.find((m) => m.id === config!.active_model) ?? null;
@@ -441,12 +443,6 @@
     return "16 (fp16)";
   });
 
-  // Conservative KV-cache estimate: ~1 GB per 8K tokens (most decoder-only LLMs
-  // with GQA + f16 cache fall in that range).
-  function kvEstimateGb(ctxMax: number): number {
-    return Math.max(0, ctxMax / 8192);
-  }
-
   // KV compression ratio under the current simple-Q4 config. bf16=16 bits,
   // quantized = `bits` bits/scalar (group_size=64 has negligible overhead
   // for this ratio estimate). Off → 1.0 (no compression).
@@ -476,9 +472,7 @@
     return config.server.disable_wired_limit ? null : (config.server.memory_limit_gb ?? 32);
   });
 
-  // Realistic max-context budget. Assumes ~2 GB free for KV after model +
-  // overhead on the host Mac, scaled by the TurboQuant compression ratio.
-  // Returns rounded K-tokens (e.g. 32 for 32 768 tokens).
+  // Only Flash-Next uses the dedicated streaming-expert planner.
   let realisticMaxCtxK = $derived.by(() => {
     if (!systemInfo || !activeModel) return null;
     if (isFlashNextModelId(activeModel.id)) {
@@ -495,42 +489,12 @@
       const build = flashNextLaunchBuild(activeModel.id, launchEnv);
       return Math.round(flashNextMaxContext(build, usable, chunk) / 1024);
     }
-    const modelGb = activeModel.size_bytes / 1024 ** 3;
-    const overheadGb = 3; // server + tokenizer + activations
-    const freeForKv = Math.max(0.5, systemInfo.ram_gb - modelGb - overheadGb);
-    const bf16TokensPerGb = 8192; // baseline: ~1 GB / 8K tokens at bf16
-    const realisticTokens = freeForKv * bf16TokensPerGb * kvCompressRatio;
-    return Math.round(realisticTokens / 1024);
-  });
-  // Precise float used for display (3 decimal places); the persisted
-  // `memory_limit_gb` ServerConfig field is still usize so we ceil() at save.
-  let recommendedMemoryGbExact = $derived.by(() => {
-    if (!activeModel || !config) return null;
-    // Flash-Next is not resident, so "model + 2 + KV" would ask for 100+ GB. The server lowers
-    // any limit to its share of the GPU working set anyway; 85% of RAM is the app's usual
-    // ceiling (`ram_defaults`) and leaves that clamp to decide.
-    if (isFlashNextModelId(activeModel.id) && systemInfo) return systemInfo.ram_gb * 0.85;
-    const modelGb = activeModel.size_bytes / 1024 ** 3;
-    const ctx = config.context.max ?? 81920;
-    return modelGb + 2 + kvEstimateGb(ctx);
-  });
-  let recommendedMemoryGb = $derived.by(() =>
-    recommendedMemoryGbExact != null ? Math.ceil(recommendedMemoryGbExact) : null,
-  );
-  // Wired = exact model size (byte precision via LUMEN_WIRED_LIMIT_BYTES on
-  // the server side; the UI surfaces the float-GB label).
-  let recommendedWiredGb = $derived.by(() => {
-    if (!activeModel) return null;
-    return activeModel.size_bytes / 1024 ** 3;
+    return null;
   });
   let recommendedWiredLabel = $derived.by(() => {
     if (!activeModel) return null;
     return `${(activeModel.size_bytes / 1024 ** 3).toFixed(3)} GB (exact)`;
   });
-  // Cache pool is for transient activations — a flat 2 GB is enough on every
-  // Apple Silicon machine we've measured.
-  let recommendedCacheGb = $derived.by(() => (recommendedMemoryGb ? 2 : null));
-
   // Whether this Mac can run a catalog entry. Flash-Next's 97 or 106 GB is mostly streamed from
   // the SSD, so it is the trunk of its build + smallest pool + one prefill chunk that must fit the
   // GPU's share of RAM, not the file size (the catalog's `min_ram_gb` stays the other families'
@@ -610,12 +574,6 @@
     } catch (e) {
       console.error("doctor run failed:", e);
     }
-
-    // Heal any stale memory caps left over from a previous session that
-    // pre-dates the auto-tune feature (e.g. system-default 16/2/20 saved
-    // before an active model existed). No-op if caps already match the
-    // tuned recommendation or no model is active.
-    await syncTunedMemoryCaps();
 
     unlistenLog = await onLog((lines) => {
       // One reactive update per batch (not per line): trim once after appending.
@@ -775,6 +733,111 @@
 
   // ── Mutators ─────────────────────────────────────────────────────
   const running = $derived(status.state === "running");
+  const gib = 1024 ** 3;
+  const savedBudget = $derived(config?.server.memory_limit_gb ?? systemInfo?.recommended.memory_limit_gb ?? 32);
+  const maxBudget = $derived(Math.max(savedBudget, systemInfo?.ram_gb ?? 512));
+  let draftBudget = $state<number | null>(null);
+  const budget = $derived(draftBudget ?? savedBudget);
+  let plan = $state<MemoryPlan | null>(null);
+  let planPending = $state(false);
+  let planError = $state("");
+  let planSaveError = $state("");
+  let savingPlan = $state(false);
+  const automatic = $derived(!!config?.context.auto_memory && (!!plan || planPending || !!planError));
+  const insufficient = $derived(automatic && plan?.context_tokens === 0);
+  const blockedByPlan = $derived(savingPlan || (config?.context.auto_memory &&
+    (planPending || insufficient || draftBudget != null)));
+  const inkling = $derived(/inkling[-_ ]?2/i.test(config?.active_model ?? "") ||
+    catalog.recommended.some(m => m.id === config?.active_model && m.family === "inkling2"));
+  const overrides = $derived(config?.env_overrides ?? {});
+  const batchOverride = $derived(overrides.LUMEN_MLX_BATCH_DECODE ??
+    (/^(1|on|yes|true)$/i.test(overrides.LUMEN_MLX_SERVER_MODE?.trim() ?? "") ? "1" : undefined));
+  const widthOverride = $derived(overrides.LUMEN_MLX_BATCH_MAX ??
+    (config?.advanced.mlx_batch_max == null ? overrides.PAGED_MAX_BATCH : undefined));
+  const parallel = $derived(!inkling && (batchOverride != null
+    ? /^(1|on|yes|true)$/i.test(batchOverride.trim()) : !!config?.advanced.batched_engine));
+
+  // Each save returns a fresh config, including quantization and scheduler changes.
+  // Ignore obsolete responses from earlier slider positions or model selections.
+  $effect(() => {
+    const selected = config?.active_model;
+    const amount = budget;
+    let stale = false;
+    planError = "";
+    if (!selected) {
+      plan = null;
+      draftBudget = null;
+      planPending = false;
+      return;
+    }
+    planPending = true;
+    api.previewMemoryPlan(amount).then((result) => {
+      if (!stale) {
+        plan = result;
+        if (!result) draftBudget = null;
+      }
+    }).catch((error) => {
+      if (!stale) {
+        plan = null;
+        draftBudget = null;
+        planError = String(error);
+      }
+    }).finally(() => {
+      if (!stale) planPending = false;
+    });
+    return () => { stale = true; };
+  });
+
+  async function savePlan(update: (current: PersistentConfig) => Promise<PersistentConfig>) {
+    if (!config || savingPlan) return;
+    const previous = config;
+    savingPlan = true;
+    planSaveError = "";
+    try {
+      const next = await update(previous);
+      config = previous === config ? next : await api.getConfig();
+      savedToast();
+    } catch (error) {
+      planSaveError = String(error);
+    } finally {
+      draftBudget = null;
+      savingPlan = false;
+    }
+  }
+
+  function commitBudget(input: HTMLInputElement) {
+    planSaveError = "";
+    if (!input.checkValidity() || !Number.isSafeInteger(input.valueAsNumber)) {
+      draftBudget = null;
+      input.value = String(savedBudget);
+      planSaveError = t("memory.range");
+      return;
+    }
+    const amount = input.valueAsNumber;
+    if (amount === savedBudget) {
+      draftBudget = null;
+      return;
+    }
+    void savePlan(c => api.updateServerConfig({ ...c.server, memory_limit_gb: amount }));
+  }
+
+  function setParallel(input: HTMLInputElement) {
+    const enabled = input.checked;
+    input.checked = parallel;
+    void savePlan(c => api.updateAdvancedConfig({ ...c.advanced, batched_engine: enabled }));
+  }
+
+  function setWidth(input: HTMLInputElement) {
+    const width = input.value === "" ? null : input.valueAsNumber;
+    if (!input.validity.valid || (width != null && (!Number.isInteger(width) || width < 1 || width > 32))) {
+      planSaveError = t("memory.widthRange");
+      input.value = String(config?.advanced.mlx_batch_max ?? "");
+      return;
+    }
+    input.value = String(config?.advanced.mlx_batch_max ?? "");
+    void savePlan(c => api.updateAdvancedConfig({ ...c.advanced, mlx_batch_max: width }));
+  }
+
   const needsModel = $derived(noModelSelected || activeOutdated || activeBroken);
   const transitioning = $derived(status.state === "starting" || status.state === "stopping");
   const readyModels = $derived(visibleModels.filter((m) =>
@@ -808,7 +871,7 @@
   }
 
   async function toggleServer() {
-    if (serverBusy || transitioning || (!running && (needsModel || switching))) return;
+    if (serverBusy || transitioning || (!running && (needsModel || switching || blockedByPlan))) return;
     serverBusy = true;
     statusMessage = null;
     try {
@@ -827,32 +890,6 @@
   async function setActive(id: string) {
     if (!config) return;
     config = await api.setActiveModel(id);
-    // Without this, switching models leaves the previous model's caps in
-    // place (e.g. 16 GB wired saved for a 16 GB model is wildly oversized
-    // for an 11 GB one). Re-tune to track the new model + current ctx.
-    await syncTunedMemoryCaps();
-  }
-
-  /// Sync the persisted Metal memory caps to the tuned recommendation
-  /// derived from the active model + current context. No-op when no active
-  /// model is set (system defaults stay in place) or values already match.
-  /// `wired_limit_gb = null` so the backend emits byte-exact
-  /// `LUMEN_WIRED_LIMIT_BYTES` from `active_model.size_bytes` instead of a
-  /// GB-rounded ceiling that could truncate a 14.45 GB model to 14 GB.
-  async function syncTunedMemoryCaps() {
-    if (!config || !activeModel) return;
-    if (recommendedMemoryGb == null || recommendedCacheGb == null) return;
-    const needsUpdate =
-      config.server.wired_limit_gb !== null ||
-      config.server.cache_limit_gb !== recommendedCacheGb ||
-      config.server.memory_limit_gb !== recommendedMemoryGb ||
-      config.server.disable_wired_limit;
-    if (!needsUpdate) return;
-    config.server.wired_limit_gb = null;
-    config.server.cache_limit_gb = recommendedCacheGb;
-    config.server.memory_limit_gb = recommendedMemoryGb;
-    config.server.disable_wired_limit = false;
-    config = await api.updateServerConfig(config.server);
   }
 
   // One-click "Stop → wait → Start" — used by the inline action button on
@@ -862,6 +899,7 @@
   // the drain wait, `startServer` would race the still-tearing-down
   // supervisor and surface a stale state.
   async function restartServer() {
+    if (blockedByPlan) return;
     statusMessage = t("config.restarting");
     statusAction = null;
     try {
@@ -983,29 +1021,13 @@
   async function saveContext() {
     if (!config) return;
     config = await api.updateContextConfig(config.context);
-    // ctx affects KV-cache headroom in the tuned memory recommendation
-    // (~1 GB per 8K tokens). Re-sync so saved caps follow.
-    await syncTunedMemoryCaps();
     savedToast();
   }
 
   async function resetMemoryCaps() {
     if (!config) return;
-    if (activeModel && recommendedMemoryGb) {
-      // Wired = exact model size — clear `wired_limit_gb` so the backend
-      // emits `LUMEN_WIRED_LIMIT_BYTES=<active_model.size_bytes>` automatically
-      // (see commands.rs::start_server). Cache + memory stay GB-rounded.
-      config.server.wired_limit_gb = null;
-      config.server.cache_limit_gb = recommendedCacheGb;
-      config.server.memory_limit_gb = recommendedMemoryGb;
-      config.server.disable_wired_limit = false;
-      config = await api.updateServerConfig(config.server);
-      statusMessage = `Memory tuned for ${activeModel.id.split("/").pop()} + ctx ${config.context.max}`;
-    } else {
-      config = await api.resetMemoryCaps();
-      statusMessage = `Memory caps reset to ${systemInfo?.ram_gb ?? "?"} GB profile`;
-    }
-    setTimeout(() => (statusMessage = null), 2000);
+    config = await api.resetMemoryCaps();
+    savedToast();
   }
 
   // Apply the memory calculator's previewed config to the real tuning state,
@@ -1034,10 +1056,8 @@
     outMaxTokens: number;
     budgetGB: number | null;
   }) {
-    if (!config) return;
-    // Opt-in: also write the budget to the server's hard MLX memory cap (the
-    // same field the "tune memory" button drives). Off by default so the
-    // calculator stays a planning tool unless the user ticks the box.
+    if (!config || automatic) return;
+    // The manual calculator changes the allowance only with explicit opt-in.
     if (sel.budgetGB != null) {
       config = await api.updateServerConfig({
         ...config.server,
@@ -1056,6 +1076,7 @@
     // big prompts (e.g. omp's system prompt). `max` ≥ prompt cap + output.
     next = await api.updateContextConfig({
       ...next.context,
+      auto_memory: false,
       max: sel.ctx,
       prefill: sel.prefillLimit,
       default_max_tokens: sel.outMaxTokens,
@@ -1161,7 +1182,6 @@
       config = await api.updateEnvOverrides({ ...config.env_overrides, LUMEN_MAX_CTX: String(tokens) });
     }
     config = await api.updateFlashNextConfig({ ...(config.flash_next ?? FLASH_NEXT_DEFAULTS), ...patch });
-    await syncTunedMemoryCaps();
     savedToast();
   }
 
@@ -1326,6 +1346,111 @@
   const footerTabActive = "text-accent";
 </script>
 
+{#snippet allowance()}
+  {#if config}
+    {@const busy = savingPlan || savingStartup || switching}
+    <div class="grid grid-cols-[1.45fr_1fr] gap-6">
+      <div class="min-w-0">
+        <div class="flex items-center gap-3">
+          <h2 class="font-semibold text-[15px]">{t("memory.title")}</h2>
+          {#if !simple}
+            <label class="flex gap-2 items-center text-[13px]">
+              <input type="checkbox" class="accent-accent" checked={config.context.auto_memory}
+                disabled={busy} onchange={(e) => {
+                  const auto_memory = e.currentTarget.checked;
+                  e.currentTarget.checked = !auto_memory;
+                  void savePlan(c => api.updateContextConfig({ ...c.context, auto_memory }));
+                }}/>
+              {t("memory.auto")}
+            </label>
+          {/if}
+          {#if automatic && plan}
+            <span class="ml-auto text-[12px] text-accent font-semibold" title={t("memory.contextHint")}>
+              {planPending ? "…" : fill(t("memory.tokens"), { count: plan.context_tokens.toLocaleString() })}
+            </span>
+          {/if}
+        </div>
+        {#if automatic && plan}
+          <div class="flex items-center gap-2 my-2">
+            <input type="range" class="flex-1 min-w-0 accent-accent" min="1" max={maxBudget} step="1"
+              aria-label={t("memory.title")} value={budget} disabled={busy}
+              oninput={(e) => draftBudget = e.currentTarget.valueAsNumber}
+              onchange={(e) => commitBudget(e.currentTarget)}/>
+            <input type="number" class="!w-22 !py-1" min="1" max={maxBudget} step="1" required
+              aria-label={t("memory.title") + " (GiB)"} value={budget} disabled={busy}
+              oninput={(e) => { if (e.currentTarget.validity.valid) draftBudget = e.currentTarget.valueAsNumber; }}
+              onchange={(e) => commitBudget(e.currentTarget)}/>
+            <span class="dim text-[13px]">GiB</span>
+          </div>
+          <div class="text-[12px] flex flex-wrap items-center gap-x-3" aria-live="polite">
+            {#if planPending}
+              <span class="dim">{t("memory.checking")}</span>
+            {:else}
+              <span class="dim">{t("memory.weights")} {(plan.weights_bytes / gib).toFixed(1)} GiB</span>
+              <span class="dim">{t("memory.cache")} {plan.cache_bytes / gib} GiB</span>
+              <span class="dim">{t("memory.overhead")} {(plan.overhead_bytes / gib).toFixed(1)} GiB</span>
+              <span class="text-accent">{t("memory.kv")} {(plan.kv_bytes / gib).toFixed(2)} GiB</span>
+              {#if plan.prompt_tokens > 0}
+                <span class="dim">{fill(t("memory.prompt"), { count: plan.prompt_tokens.toLocaleString() })}</span>
+              {/if}
+              {#if plan.effective_budget_bytes < plan.budget_gb * gib}
+                <span class="text-warn">{t("memory.gpu")} {(plan.effective_budget_bytes / gib).toFixed(1)} GiB</span>
+              {/if}
+            {/if}
+          </div>
+          {#if insufficient && !planPending}
+            <p class="text-warn text-[13px]" role="alert">{t("memory.low")}</p>
+          {/if}
+        {:else if planPending}
+          <p class="dim mt-2">{t("memory.checking")}</p>
+        {:else}
+          <p class="dim text-[13px] mt-2">{t(config.context.auto_memory ? "memory.custom" : "memory.manual")}</p>
+          {#if simple}
+            <button class="link" onclick={() => {
+              showTab("main");
+              requestAnimationFrame(() => document.getElementById("memory-settings")?.scrollIntoView({ block: "center" }));
+            }}>{t("memory.settings")} →</button>
+          {/if}
+        {/if}
+      </div>
+      <div class="border-l border-border pl-6">
+        <div class="flex gap-3 items-center justify-between">
+          <label class="flex items-center gap-3 text-[15px] font-semibold">
+            {t("memory.parallel")}
+            <input class="startup" type="checkbox" role="switch" checked={parallel}
+              disabled={busy || inkling || batchOverride != null} onchange={(e) => setParallel(e.currentTarget)}/>
+          </label>
+          {#if parallel}
+            <input class="!w-20 !py-1" type="number" min="1" max="32" step="1" placeholder="8"
+              aria-label={t("memory.width")} disabled={busy || widthOverride != null}
+              value={widthOverride ?? config.advanced.mlx_batch_max ?? ""} onchange={(e) => setWidth(e.currentTarget)}/>
+          {/if}
+        </div>
+        <p class="text-[12px] text-text-dim mt-1">
+          {#if inkling}
+            {t("memory.inkling")}
+          {:else if parallel}
+            {planPending ? "…" : fill(t("memory.split"), {
+              count: plan?.sessions ?? widthOverride ?? config.advanced.mlx_batch_max ?? 8,
+            })}
+          {:else}
+            {t("memory.serial")}
+          {/if}
+          {#if !inkling && (batchOverride != null || widthOverride != null)} {t("memory.override")}{/if}
+        </p>
+        <details class="text-[12px] mt-1">
+          <summary class="text-accent cursor-pointer">{t("memory.eligible")}</summary>
+          <p class="dim mt-1">{t("memory.rules")}</p>
+        </details>
+      </div>
+    </div>
+    {#if running}<p class="dim text-[12px] mt-2">{t("memory.restart")}</p>{/if}
+    {#if planError || planSaveError}
+      <p class="text-err text-[13px] break-words" role="alert">{planError || planSaveError}</p>
+    {/if}
+  {/if}
+{/snippet}
+
 <!-- ── Top bar ──────────────────────────────────────────────────── -->
 <div class="sticky top-0 z-10">
 <header class="flex items-center gap-4 px-4 py-2.5 bg-panel border-b border-border shrink-0">
@@ -1363,7 +1488,7 @@
       {#if statusAction}
         <button
           class="text-[11px] px-2 py-0.5 border border-accent text-accent rounded-md hover:bg-accent/6 transition-colors"
-          onclick={statusAction.onClick}
+          onclick={statusAction.onClick} disabled={statusAction.onClick === restartServer && blockedByPlan}
         >{statusAction.label}</button>
       {/if}
     {/if}
@@ -1415,7 +1540,7 @@
     <button
       class={status.state === "running" || status.state === "starting" ? "danger" : "primary"}
       onclick={toggleServer}
-      disabled={serverBusy || transitioning || (!running && (needsModel || switching))}
+      disabled={serverBusy || transitioning || (!running && (needsModel || switching || blockedByPlan))}
       title={status.state === "running"
         ? ""
         : noModelSelected
@@ -1457,7 +1582,7 @@
     {@const canPick = noModelSelected && readyModels.length > 0}
     {@const ram = memoryUsage && memoryUsage.total_bytes > 0 ? memoryUsage : null}
     {@const pct = ram ? Math.round(100 * ram.used_bytes / ram.total_bytes) : 0}
-    <div class="col-span-full grid grid-cols-2 gap-4 max-w-350 mx-auto w-full">
+    <div class="dashboard col-span-full grid grid-cols-2 gap-4 max-w-350 mx-auto w-full">
       <section class="{cardBase} col-span-full flex items-center gap-6 min-h-34">
         <svg class={running ? "text-ok" : status.state === "crashed" ? "text-err" : "text-accent"} width="80" height="80" viewBox="0 0 80 80" fill="none" stroke="currentColor" aria-hidden="true">
           <circle cx="40" cy="40" r="38" stroke-dasharray="1 4" stroke-width="3"/>
@@ -1469,6 +1594,8 @@
           <p class="mt-1 text-text-dim truncate" title={status.last_error ?? status.model_id ?? ""}>
             {#if running}
               {status.model_id ?? "—"} · {status.host}:{status.port}
+            {:else if !setup && !transitioning && insufficient}
+              <span class="text-warn">{t("memory.warning")}</span>
             {:else if status.last_error}
               {status.last_error}
             {:else if !transitioning}
@@ -1482,7 +1609,7 @@
         {/if}
         <button
           class="launch" class:danger={running}
-          disabled={serverBusy || transitioning || (!running && switching)}
+          disabled={serverBusy || transitioning || (!running && (switching || (!setup && blockedByPlan)))}
           onclick={() => {
             if (!setup) return toggleServer();
             if (canPick) openModelPicker();
@@ -1524,13 +1651,16 @@
         {/each}
       </section>
 
+      {#if config && config.active_model}
+        <section class="{cardBase} col-span-full">{@render allowance()}</section>
+      {/if}
       <section class="{cardBase} min-w-0">
         <div class="flex items-center justify-between mb-4">
           <h2 class="text-lg font-semibold">{t("home.model")}</h2>
           <button class="link" onclick={() => showTab("main")}>{t("home.manage")} →</button>
         </div>
         <label for="home-model" class="text-text-dim text-[13px]">{t(running ? "home.next" : "home.chat")}</label>
-        <select id="home-model" class="mt-2" disabled={!config || !readyModels.length || savingStartup || switching || transitioning || serverBusy}
+        <select id="home-model" class="mt-2" disabled={!config || !readyModels.length || savingPlan || savingStartup || switching || transitioning || serverBusy}
           value={config?.active_model ?? ""} onchange={(e) => chooseModel(e.currentTarget)}>
           <option value="" disabled>{t(readyModels.length ? "home.choose" : "home.empty")}</option>
           {#if config?.active_model && !readyModels.some(m => m.id === config?.active_model)}
@@ -1558,7 +1688,7 @@
         {#each ["launchAtLogin", "autoStart"] as key}
           <label class="flex items-center justify-between gap-4 py-2 border-b border-border last:border-0 cursor-pointer">
             <span>{t("server." + key)}<span class="block text-[12px] text-text-dim">{t("server." + key + ".hint")}</span></span>
-            <input type="checkbox" role="switch" class="startup" disabled={!config || savingStartup || switching}
+            <input type="checkbox" role="switch" class="startup" disabled={!config || savingStartup || savingPlan || switching}
               checked={key === "launchAtLogin" ? launchAtLogin : config?.server.auto_start_server ?? false}
               onchange={(e) => key === "launchAtLogin" ? toggleLaunchAtLogin(e.currentTarget) : saveAutoStartServer(e.currentTarget)}/>
           </label>
@@ -1567,6 +1697,9 @@
     </div>
   {/if}
   {#if activeTab === "tuning"}
+  {#if config}
+    <section class="{cardBase} col-span-full">{@render allowance()}</section>
+  {/if}
   <!-- QUANT -->
   <section class="{cardBase} col-span-3">
     <h2 class={cardH2}>{t("quant.title")} <span class="dim">{t("quant.titleHint")}</span></h2>
@@ -1719,6 +1852,7 @@
   <section class="{cardBase} col-span-6">
     <h2 class={cardH2}>{t("context.title")} <span class="dim">{t("context.titleHint")}</span></h2>
 
+    {#if !automatic}
     <!-- Memory calculator: borderless disclosure at the top of the context card -->
     <button
       class="flex items-center gap-2 w-full text-left bg-transparent p-0 m-0 mb-2 pb-2 border-b border-border hover:text-text"
@@ -1744,7 +1878,9 @@
       </div>
     {/if}
 
+    {/if}
     {#if config}
+      {#if !automatic}
       <div class={`-mt-1 mb-3 px-2.5 py-2 bg-panel-2 border border-border border-l-[3px] rounded text-xs leading-[1.55] flex flex-col gap-0.5 ${
         config.quant.kv_mode !== "off" ? "border-l-accent" : "border-l-warn"
       }`}>
@@ -1757,7 +1893,11 @@
             <span class="dim">{t("context.kvQuant.offHint")}</span>
           {/if}
         </div>
-        {#if realisticMaxCtxK != null}
+        {#if plan && !planPending}
+          <div class="dim">
+            {t("memory.title")} · {plan.budget_gb} GiB · {fill(t("memory.tokens"), { count: plan.context_tokens.toLocaleString() })}
+          </div>
+        {:else if realisticMaxCtxK != null}
           <div class="dim">
             {t("context.recommended")} ({systemInfo?.ram_gb} GB):
             <b class="text-text">~{realisticMaxCtxK}K {t("context.recommended.suffix")}</b>
@@ -1792,6 +1932,16 @@
         {t("context.hint.max.env")} <code class={inlineCode}>LUMEN_MAX_CTX</code>.
       </div>
 
+      {:else}
+        <div class={kvRow}>
+          <span class="dim">{t("context.max")}</span>
+          <output>{planPending ? "…" : plan?.context_tokens.toLocaleString() ?? "—"}</output>
+        </div>
+        <div class={kvRow}>
+          <span class="dim">{t("context.prefill")}</span>
+          <output>{planPending ? "…" : plan?.prompt_tokens.toLocaleString() ?? "—"}</output>
+        </div>
+      {/if}
       <div class={kvRow}>
         <span class="dim">{t("context.sliding")}</span>
         <input
@@ -1810,6 +1960,7 @@
         {t("context.hint.max.env")} <code class={inlineCode}>LUMEN_SLIDING_WINDOW</code>.
       </div>
 
+      {#if !automatic}
       <div class={kvRow}>
         <span class="dim">{t("context.prefill")}</span>
         <input
@@ -1825,6 +1976,7 @@
         {t("context.hint.max.env")} <code class={inlineCode}>LUMEN_PREFILL_CHUNK</code>.
       </div>
 
+      {/if}
       <div class={kvRow}>
         <span class="dim">{t("context.defaultMaxTokens")}</span>
         <input
@@ -1936,46 +2088,6 @@
     </div>
     <div class={ctxHint}>
       {t("spec.hint.draftK")} <code class={inlineCode}>LUMEN_SPEC_K</code>.
-    </div>
-  </section>
-  {/if}
-
-  <!-- BATCHING -->
-  {#if config}
-  <section class="{cardBase} col-span-6">
-    <h2 class={cardH2}>{t("batch.title")} <span class="dim">{t("batch.titleHint")}</span></h2>
-
-    <div class={kvRow}>
-      <span class="dim">{t("batch.enable")}</span>
-      <div class="flex gap-1">
-        <button
-          class={`px-2.5 py-1 min-w-12 ${!config.advanced.batched_engine ? "primary" : ""}`}
-          onclick={() => { if (!config) return; config.advanced.batched_engine = false; saveAdvanced(); }}
-        >{t("batch.off")}</button>
-        <button
-          class={`px-2.5 py-1 min-w-12 ${config.advanced.batched_engine ? "primary" : ""}`}
-          onclick={() => { if (!config) return; config.advanced.batched_engine = true; saveAdvanced(); }}
-        >{t("batch.on")}</button>
-      </div>
-    </div>
-    <div class={ctxHint}>
-      {t("batch.hint.enable")} <code class={inlineCode}>LUMEN_MLX_BATCH_DECODE</code>.
-    </div>
-
-    <div class={kvRow}>
-      <span class="dim">{t("batch.max")}</span>
-      <input
-        type="number"
-        min="1"
-        max="32"
-        step="1"
-        bind:value={config.advanced.mlx_batch_max}
-        onchange={saveAdvanced}
-        disabled={!config.advanced.batched_engine}
-      />
-    </div>
-    <div class={ctxHint}>
-      {t("batch.hint.max")} <code class={inlineCode}>LUMEN_MLX_BATCH_MAX</code>.
     </div>
   </section>
   {/if}
@@ -2291,16 +2403,13 @@
         </label>
       </div>
 
+      <div id="memory-settings" class="col-span-full mt-4 border-t border-border pt-4">
+        {@render allowance()}
+      </div>
+      {#if !automatic}
       <h3 class="{cardSection} {colSpanFull}">
         {t("server.memory.title")} <span class="dim">{t("server.memory.titleHint")}</span>
-        {#if activeModel && recommendedMemoryGbExact != null && recommendedWiredGb != null && recommendedCacheGb != null}
-          <span class={ramTunedHint}>
-            · {t("server.memory.tunedFor")} <b class="text-text">{activeModel.id.split("/").pop()}</b>
-            + ctx {config.context.max}
-            ({recommendedWiredGb.toFixed(3)}/{recommendedCacheGb.toFixed(3)}/{recommendedMemoryGbExact.toFixed(3)} GB)
-          </span>
-          <button class={resetMemBtn} onclick={resetMemoryCaps}>{t("action.reset")}</button>
-        {:else if systemInfo}
+        {#if systemInfo}
           <span class={ramTunedHint}>
             · {t("server.memory.systemDefault")} {systemInfo.ram_gb} GB
             ({systemInfo.recommended.wired_limit_gb.toFixed(3)}/{systemInfo.recommended.cache_limit_gb.toFixed(3)}/{systemInfo.recommended.memory_limit_gb.toFixed(3)} GB)
@@ -2345,7 +2454,7 @@
         <span class="dim">{t("server.memory.cache")}</span>
         <input
           type="number"
-          placeholder={String(recommendedCacheGb ?? systemInfo?.recommended.cache_limit_gb ?? 8)}
+          placeholder={String(systemInfo?.recommended.cache_limit_gb ?? 8)}
           value={config.server.cache_limit_gb ?? ""}
           oninput={(e) => {
             if (!config) return;
@@ -2359,7 +2468,7 @@
         <span class="dim">{t("server.memory.memory")}</span>
         <input
           type="number"
-          placeholder={String(recommendedMemoryGb ?? systemInfo?.recommended.memory_limit_gb ?? 32)}
+          placeholder={String(systemInfo?.recommended.memory_limit_gb ?? 32)}
           value={config.server.memory_limit_gb ?? ""}
           oninput={(e) => {
             if (!config) return;
@@ -2369,6 +2478,7 @@
           onchange={saveServer}
         />
       </div>
+      {/if}
       </div>
     {/if}
   </section>
@@ -2704,6 +2814,12 @@
 {/if}
 
 <style>
+  @media (max-height: 700px) {
+    .dashboard { gap: 8px; }
+    .dashboard > section { padding-block: 8px; }
+    .dashboard > section:first-child { min-height: 0; }
+    .dashboard > section:first-child svg { width: 64px; height: 64px; }
+  }
   .mode-switch {
     display: inline-flex;
     padding: 4px;

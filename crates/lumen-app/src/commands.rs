@@ -15,6 +15,7 @@ use crate::config::{
 use crate::doctor::{self, CheckResult, DoctorReport};
 use crate::flash_next;
 use crate::hardware::{self, MeasureProgress, MeasureStage, SsdOutcome};
+use crate::memory_plan::{self, MemoryPlan};
 use crate::models::{self, DownloadProgress, ModelEntry};
 use crate::pack_build::{self, BuildKind, EVENT_PACK, FlashNextStatus};
 use crate::server::{self, ServerStatus, TYPED_ENV_KEYS};
@@ -42,9 +43,21 @@ async fn update_with(
     edit: impl FnOnce(&mut PersistentConfig),
 ) -> CmdResult<PersistentConfig> {
     let mut g = state.config.lock().await;
-    edit(&mut g);
-    g.save().map_err(err)?;
-    Ok(g.clone())
+    let mut next = g.clone();
+    edit(&mut next);
+    memory_plan::sync(&mut next);
+    next.save().map_err(err)?;
+    *g = next.clone();
+    Ok(next)
+}
+
+#[tauri::command]
+pub async fn preview_memory_plan(
+    state: State<'_, AppState>,
+    memory_gb: usize,
+) -> CmdResult<Option<MemoryPlan>> {
+    let cfg = state.config.lock().await.clone();
+    Ok(memory_plan::preview(&cfg, Some(memory_gb)))
 }
 
 #[tauri::command]
@@ -68,7 +81,19 @@ pub async fn update_context_config(
     state: State<'_, AppState>,
     context: ContextConfig,
 ) -> CmdResult<PersistentConfig> {
-    update_with(&state, |c| c.context = context).await
+    update_with(&state, |c| {
+        // A calculator applying an explicit manual selection takes precedence
+        // over the limits we would restore for a plain mode switch.
+        if !context.auto_memory
+            && (context.max != c.context.max || context.prefill != c.context.prefill)
+            && let Some(manual) = &mut c.manual_context
+        {
+            manual.max = context.max;
+            manual.prefill = context.prefill;
+        }
+        c.context = context;
+    })
+    .await
 }
 
 #[tauri::command]
@@ -133,13 +158,13 @@ pub async fn get_memory_usage(state: State<'_, AppState>) -> CmdResult<Option<Me
 #[tauri::command]
 pub async fn reset_memory_caps(state: State<'_, AppState>) -> CmdResult<PersistentConfig> {
     let info = sysinfo::probe();
-    let mut g = state.config.lock().await;
-    g.server.wired_limit_gb = Some(info.recommended.wired_limit_gb);
-    g.server.cache_limit_gb = Some(info.recommended.cache_limit_gb);
-    g.server.memory_limit_gb = Some(info.recommended.memory_limit_gb);
-    g.server.disable_wired_limit = false;
-    g.save().map_err(err)?;
-    Ok(g.clone())
+    update_with(&state, |g| {
+        g.server.wired_limit_gb = Some(info.recommended.wired_limit_gb);
+        g.server.cache_limit_gb = Some(info.recommended.cache_limit_gb);
+        g.server.memory_limit_gb = Some(info.recommended.memory_limit_gb);
+        g.server.disable_wired_limit = false;
+    })
+    .await
 }
 
 // ── Models ─────────────────────────────────────────────────────────────
@@ -186,17 +211,14 @@ pub async fn set_active_model(
         let cat = state.catalog.lock().await;
         if cat.is_image_model(&model_id) {
             drop(cat);
-            let mut g = state.config.lock().await;
             // Image models occupy their own slot (independent of the chat model)
             // so a chat + image pair can be active at once → hybrid serve.
             // Clicking the already-active image model toggles it back off.
-            g.active_image_model = if g.active_image_model.as_deref() == Some(model_id.as_str()) {
-                None
-            } else {
-                Some(model_id)
-            };
-            g.save().map_err(err)?;
-            return Ok(g.clone());
+            return update_with(&state, |g| {
+                g.active_image_model = (g.active_image_model.as_deref() != Some(model_id.as_str()))
+                    .then_some(model_id);
+            })
+            .await;
         }
     }
     // Validate the model is on disk AND its download completed cleanly
@@ -224,16 +246,12 @@ pub async fn set_active_model(
             _ => {}
         }
     }
-    let mut g = state.config.lock().await;
     // Clicking the already-active chat model toggles it off (lets the user run
     // image-only by deselecting the LLM).
-    g.active_model = if g.active_model.as_deref() == Some(model_id.as_str()) {
-        None
-    } else {
-        Some(model_id)
-    };
-    g.save().map_err(err)?;
-    Ok(g.clone())
+    update_with(&state, |g| {
+        g.active_model = (g.active_model.as_deref() != Some(model_id.as_str())).then_some(model_id);
+    })
+    .await
 }
 
 #[tauri::command]
@@ -437,7 +455,7 @@ pub async fn start_server(app: AppHandle, state: State<'_, AppState>) -> CmdResu
 /// (`start_server`) and the launch-time auto-start (`auto_start_server`).
 async fn launch_server(app: AppHandle, state: &AppState) -> CmdResult<ServerStatus> {
     let g = state.config.lock().await;
-    let cfg = g.clone();
+    let mut cfg = g.clone();
     // Two independent slots: a chat/LLM model and an image/diffusion model.
     // Either or both may be set → chat, image, or hybrid serve.
     let chat_id = g.active_model.clone();
@@ -445,6 +463,15 @@ async fn launch_server(app: AppHandle, state: &AppState) -> CmdResult<ServerStat
     let models_dir = g.models_dir.clone();
     let sup = state.supervisor.clone();
     drop(g);
+
+    if let Some(plan) = memory_plan::sync(&mut cfg)
+        && plan.context_tokens == 0
+    {
+        return Err(format!(
+            "The {} GiB allowance cannot fit the model, 2 GiB cache and output budget for {} concurrent replies. Increase memory, reduce concurrent replies or output tokens, or switch to manual tuning.",
+            plan.budget_gb, plan.sessions
+        ));
+    }
 
     if chat_id.is_none() && image_id.is_none() {
         return Err(

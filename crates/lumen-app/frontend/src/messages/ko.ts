@@ -4,6 +4,33 @@
  */
 export const ko: Record<string, string> = {
   // ── 탭바 ────────────────────────────────────────────────────────
+  "memory.title": "메모리 허용량",
+  "memory.contextHint": "동시 응답 하나당 입력과 출력을 합한 예상 토큰 수입니다.",
+  "memory.overhead": "작업 메모리",
+  "memory.prompt": "대화당 입력 최대 {count} 토큰",
+  "memory.warning": "메모리가 부족합니다. 아래에서 메모리 허용량이나 동시 응답 수를 조절하세요.",
+  "memory.auto": "컨텍스트 자동 조절",
+  "memory.tokens": "대화당 예상 컨텍스트 · {count} 토큰",
+  "memory.weights": "모델",
+  "memory.cache": "캐시",
+  "memory.kv": "KV 여유",
+  "memory.gpu": "예상 GPU 한도",
+  "memory.checking": "용량 계산 중…",
+  "memory.low": "메모리 허용량을 늘리거나 동시 응답 수를 줄이거나 더 작은 모델을 선택하세요.",
+  "memory.custom": "이 구성에서는 자동 계산을 사용할 수 없습니다. 모델 또는 서버 설정을 사용하세요.",
+  "memory.manual": "메모리와 컨텍스트를 수동으로 설정합니다.",
+  "memory.settings": "메모리 설정",
+  "memory.parallel": "동시 응답",
+  "memory.width": "최대 동시 응답 수 (1~32, 기본 8)",
+  "memory.inkling": "Inkling2는 한 번에 하나씩 응답합니다.",
+  "memory.split": "최대 {count}개 대화에 동시 응답합니다. 수를 늘리면 대화당 컨텍스트가 줄어듭니다.",
+  "memory.serial": "여러 대화를 유지하면서 한 번에 하나씩 응답합니다.",
+  "memory.override": "환경 변수로 설정된 값이 있습니다.",
+  "memory.eligible": "어떤 대화가 동시에 실행되나요?",
+  "memory.rules": "온도가 0이고 추론, 이미지, 도구, 응답 형식, 중지 시퀀스가 없는 스트리밍 채팅만 동시에 실행됩니다. 나머지는 순서대로 처리합니다. 예상 토큰은 응답별 입력과 출력을 합한 값입니다.",
+  "memory.restart": "변경 사항은 서버를 다시 시작하면 적용됩니다.",
+  "memory.range": "메모리 범위 내의 정수를 입력하세요.",
+  "memory.widthRange": "1~32 사이의 값을 입력하세요. 비워 두면 8로 설정됩니다.",
   "mode.label": "화면 모드",
   "mode.simple": "간편 모드",
   "mode.advanced": "고급 모드",
@@ -126,7 +153,6 @@ export const ko: Record<string, string> = {
   "server.autoStart.hint": "Lumen이 열리면 서버도 바로 시작",
   "server.memory.title": "Metal 메모리",
   "server.memory.titleHint": "(mlx-native)",
-  "server.memory.tunedFor": "최적화 대상:",
   "server.memory.systemDefault": "기본 (시스템):",
   "server.memory.wired": "Wired GB",
   "server.memory.cache": "Cache GB",
@@ -153,16 +179,6 @@ export const ko: Record<string, string> = {
   "spec.draftK": "스텝당 초안 토큰 수",
   "spec.hint.draftK":
     "검증 전에 몇 토큰을 초안으로 만들지. 크면 스텝당 더 많이 만들지만 거절될 때 버리는 작업도 커집니다. 보통 1~2가 최적이고, 3을 넘으면 수용률이 절감폭보다 빨리 떨어집니다. 설정 대상:",
-  "batch.title": "배치 처리",
-  "batch.titleHint": "(스텝당 여러 요청 처리)",
-  "batch.enable": "연속 배칭",
-  "batch.off": "끄기",
-  "batch.on": "켜기",
-  "batch.hint.enable":
-    "여러 시퀀스를 한 번의 forward로 디코드합니다. 총 처리량은 올라가고 시퀀스당 속도는 내려갑니다. greedy 요청만 받으며 \u2014 temperature나 top-p가 있으면 단일 시퀀스 디코드로 돌아갑니다. 설정 대상:",
-  "batch.max": "스텝당 최대 시퀀스",
-  "batch.hint.max":
-    "함께 디코드할 시퀀스 상한. 동시 시퀀스마다 자기 KV 캐시를 들고 있으므로 처리량 노브인 동시에 메모리 노브입니다. 설정 대상:",
   "diskkv.title": "디스크 KV 캐시",
   "diskkv.titleHint": "(재시작 후에도 prefix KV 유지)",
   "diskkv.enable": "사용",
@@ -271,7 +287,7 @@ export const ko: Record<string, string> = {
   "server.memory.explainer.cache":
     "Cache GB — MLX의 일시 버퍼 재사용 풀 (활성화값, 임시 영역). 작은 고정 예산 (2 GB)이면 충분합니다 — 시스템 RAM에 비례시키면 OS에 돌려줄 메모리를 미리 점유할 뿐입니다.",
   "server.memory.explainer.memory":
-    "Memory GB — Metal 할당의 소프트 총량 상한. 이 값에 도달하면 단단한 wired 한계 전에 캐시 축출이 트리거됩니다. 모델 크기 + 2 GB + KV 캐시 예산 (≈ ctx ÷ 8K) 으로 설정하세요.",
+    "Memory GB는 Metal 메모리 할당 한도입니다. 모델, 임시 버퍼, 어텐션 캐시를 위한 여유 공간을 확보하세요.",
   "server.memory.wired.titleHint":
     "LUMEN_WIRED_LIMIT_BYTES — 정확한 safetensors 크기",
   "server.host.title.pin": "특정 IP로 고정",

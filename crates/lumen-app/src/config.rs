@@ -43,6 +43,9 @@ pub struct PersistentConfig {
     pub server: ServerConfig,
     pub quant: QuantConfig,
     pub context: ContextConfig,
+    /// Restore manual limits when leaving an automatically planned model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_context: Option<ManualContext>,
     pub advanced: AdvancedConfig,
     /// Settings only the Flash-Next model (the SSD-streamed MoE) reads. `#[serde(default)]`
     /// keeps configs written before the section existed loadable, so no schema bump.
@@ -296,7 +299,18 @@ fn default_kv_auto_threshold_tokens() -> u32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManualContext {
+    pub max: usize,
+    pub prefill: usize,
+    pub wired_limit_gb: Option<usize>,
+    pub cache_limit_gb: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextConfig {
+    /// Size context from the selected model and the server memory allowance.
+    #[serde(default = "default_auto_memory")]
+    pub auto_memory: bool,
     pub max: usize,
     pub sliding: usize,
     pub prefill: usize,
@@ -306,6 +320,10 @@ pub struct ContextConfig {
     /// "unbounded — generate until EOS / stop / context budget".
     #[serde(default = "default_default_max_tokens")]
     pub default_max_tokens: u32,
+}
+
+fn default_auto_memory() -> bool {
+    true
 }
 
 fn default_default_max_tokens() -> u32 {
@@ -567,7 +585,9 @@ impl Default for PersistentConfig {
                 kv_mode: QuantKvMode::Off,
                 kv_auto_threshold_tokens: 16384,
             },
+            manual_context: None,
             context: ContextConfig {
+                auto_memory: true,
                 // Bumped 10× over the initial 8192 / 4096 defaults at
                 // schema v4. Both Gemma 4 (128K native cap) and
                 // Qwen 3.6 (256K with YaRN) comfortably handle ~80K

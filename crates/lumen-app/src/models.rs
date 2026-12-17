@@ -140,6 +140,18 @@ fn hf_hub_cache_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|d| d.cache_dir().join("huggingface").join("hub"))
 }
 
+/// Resolve only the selected checkpoint for interactive memory previews.
+pub(crate) fn selected_weights_dir(models_dir: &Path, id: &str) -> Option<PathBuf> {
+    if !is_valid_hf_repo_id(id) && !is_valid_flat_id(id) {
+        return None;
+    }
+    let flat = local_path_for(models_dir, id);
+    let cached = format!("models--{}", id.replace('/', "--"));
+    crate::flash_next::weights_dir(&flat)
+        .or_else(|| resolve_hf_snapshot(&models_dir.join(&cached)))
+        .or_else(|| resolve_hf_snapshot(&hf_hub_cache_dir()?.join(cached)))
+}
+
 /// Scan the hf-hub cache directory for entries whose id matches any model
 /// in the catalog (chat families OR embeddings). Catalog-bound on purpose:
 /// the cache also accumulates unrelated downloads from other tools, and
@@ -323,7 +335,14 @@ pub fn scan_local(models_dir: &Path, catalog: &Catalog) -> Result<Vec<ModelEntry
             out.push(cached);
         }
     }
-    out.sort_by(|a, b| a.id.cmp(&b.id));
+    // When both layouts exist locally, launch the same flat copy as the
+    // memory preview, independent of the filesystem's enumeration order.
+    out.sort_by(|a, b| {
+        a.id.cmp(&b.id).then_with(|| {
+            let flat = local_path_for(models_dir, &a.id);
+            (a.path != flat).cmp(&(b.path != flat))
+        })
+    });
     Ok(out)
 }
 
