@@ -509,6 +509,11 @@ async fn launch_server(app: AppHandle, state: &AppState) -> CmdResult<ServerStat
     let (model_arg, active_bytes) = if let Some(ref cid) = chat_id {
         let entries = models::scan_local(&models_dir, &cat).map_err(err)?;
         match entries.iter().find(|m| m.id == *cid) {
+            Some(entry) if !entry.ready && models::qwen4_layout(&entry.path).is_some() => {
+                return Err(format!(
+                    "Qwen4 model `{cid}` needs a complete local conversion. Run scripts/convert_qwen4.py on the official BF16 checkpoint."
+                ));
+            }
             // MODEL_ID is the local path; every loader takes the weights
             // from it.
             Some(entry) => (

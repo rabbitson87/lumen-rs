@@ -973,6 +973,8 @@ fn apply_env(
     device: flash_next::DeviceMemory,
 ) {
     // ── Core ────────────────────────────────────────────────────────
+    let qwen4 = crate::models::qwen4_layout(Path::new(model_id))
+        == Some(crate::models::Qwen4Layout::Converted);
     // MODEL_ID selects the LLM; omit it for image-only launches (empty id), which
     // load no LLM. In chat mode the server has no default and asks for one.
     if !model_id.is_empty() {
@@ -1029,12 +1031,11 @@ fn apply_env(
         //   3. Server-side default (28 GB)
         if let Some(g) = cfg.server.wired_limit_gb {
             cmd.env("LUMEN_WIRED_LIMIT_GB", g.to_string());
-        } else if let Some(b) =
-            active_model_bytes.filter(|_| !flash_next::is_flash_next_id(model_id))
+        } else if let Some(b) = active_model_bytes
+            && !flash_next::is_flash_next_id(model_id)
+            && !qwen4
         {
-            // Not for Flash-Next: it streams its experts from the SSD, so its 100 GB of
-            // weight files is not what gets wired (the server would only log that the OS
-            // refused a limit larger than the machine).
+            // Flash-Next and Qwen4 stream experts and embeddings from SSD.
             cmd.env("LUMEN_WIRED_LIMIT_BYTES", b.to_string());
         }
         cmd.env(lumen_core::gpu::CAP_ENV, cfg.gpu_cap_percent().to_string());
@@ -1127,7 +1128,16 @@ fn apply_env(
     // 16-36 GB Mac can spare). So unless the settings name a longest prompt, send it the
     // machine's default (16,384 tokens, 8,192 on a tight Mac; the system probe's own fallback is a
     // 16 GB Mac). An env override of the same name is applied below and wins.
-    if flash_next::is_flash_next_id(model_id) {
+    if qwen4 {
+        // The shared runner plans its expert pool around the longest prompt.
+        // Keep manual limits and don't import another model's expert settings.
+        if cfg.context.auto_memory && !cfg.env_overrides.contains_key("LUMEN_PREFILL_CHUNK") {
+            cmd.env(
+                "LUMEN_MAX_PROMPT_TOKENS",
+                flash_next::default_prompt_tokens(cfg, device).to_string(),
+            );
+        }
+    } else if flash_next::is_flash_next_id(model_id) {
         let typed = cfg.flash_next.env();
         if !typed.iter().any(|(k, _)| *k == "LUMEN_MAX_PROMPT_TOKENS") {
             cmd.env(
