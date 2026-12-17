@@ -1437,6 +1437,9 @@
   // Hoisting here keeps the template DRY while letting the same chain be
   // reused across cards in different conditional branches.
   const cardBase = "bg-panel border border-border rounded-[10px] px-5 py-4.5 min-h-0";
+  const metricHeading = "flex items-center gap-2 text-text-dim text-[13px]";
+  const metricRow = "flex items-baseline gap-2 mt-1 tabular-nums";
+  const metricValue = "text-3xl leading-tight font-semibold";
   const cardH2 = "m-0 mb-3.5 text-xs font-semibold tracking-[0.08em] text-text-dim uppercase";
   const kvRow = "grid grid-cols-[120px_1fr] items-center gap-2.5 py-1.5";
   const helpIcon = "inline-flex items-center justify-center w-3.5 h-3.5 ml-1 rounded-full border border-border text-text-dim text-[10px] leading-none cursor-help select-none transition-[color,border-color] duration-120 hover:text-text hover:border-text";
@@ -1800,15 +1803,15 @@
       </section>
 
       <section class="{cardBase} col-span-full grid grid-cols-4 divide-x divide-border">
-        <button type="button" class="speed-card" onclick={showMetrics} title={t("metrics.details")}>
-          <span class="flex items-center gap-2 text-text-dim text-[13px]">
+        <button type="button" class="speed-card flex flex-col min-w-0" onclick={showMetrics} title={t("metrics.details")}>
+          <span class={metricHeading}>
             <svg width="18" height="18" class="text-accent" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none" aria-hidden="true">
               <path d="M3 17a9 9 0 0 1 18 0M12 16l5-6"/>
             </svg>
             {t("home.speed")} <span aria-hidden="true">›</span>
           </span>
-          <span class="flex items-baseline gap-2 tabular-nums">
-            <strong class="text-2xl font-semibold">{live ? throughput : metrics.tokens_per_sec?.toFixed(1) ?? "—"}</strong>
+          <span class={metricRow}>
+            <strong class={metricValue}>{live ? throughput : metrics.tokens_per_sec?.toFixed(1) ?? "—"}</strong>
             <span class="dim text-[12px]">{t("metrics.tokensPerSec")}</span>
             {#if live}
               <span class="text-[12px]" class:text-ok={live.active > 0}>
@@ -1816,22 +1819,22 @@
               </span>
             {/if}
           </span>
-          {#if speedHint}<span class="block text-text-dim text-[12px] tabular-nums">{speedHint}</span>{/if}
+          <span class="min-h-3.5 text-text-dim text-[12px] leading-none tabular-nums">{speedHint}</span>
         </button>
         {#each [
           ["requests", running ? metrics.requests_per_min : null, "metrics.requestsPerMin", "M2 12h5l3-8 4 16 3-8h5"],
           ["uptime", running && status.uptime_secs != null ? duration(status.uptime_secs) : null, "", "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2"],
           ["memory", ram ? pct + "%" : null, "", "M3 6h18v11H3zM7 10v3m5-3v3m5-3v3M6 17v2m6-2v2m6-2v2"]
         ] as [label, value, unit, path]}
-          <div class="px-6 first:pl-0 last:pr-0">
-            <h2 class="flex items-center gap-2 text-text-dim text-[13px]">
+          <div class="flex flex-col min-w-0 px-6 last:pr-0">
+            <h2 class={metricHeading}>
               <svg width="18" height="18" class="text-accent" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none" aria-hidden="true">
                 <path d={String(path)}/>
               </svg>
               {t("home." + label)}
             </h2>
-            <div class="flex items-baseline gap-2 mt-2">
-              <strong class="text-3xl font-semibold tabular-nums">{value ?? "—"}</strong>
+            <div class={metricRow}>
+              <strong class={metricValue}>{value ?? "—"}</strong>
               <span class="text-text-dim text-[12px]">{unit ? t(String(unit)) : label === "memory" && ram ? bytes(ram.used_bytes) + " / " + bytes(ram.total_bytes) : ""}</span>
             </div>
             {#if label === "memory" && ram}
