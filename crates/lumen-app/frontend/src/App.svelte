@@ -1806,7 +1806,9 @@
         <button type="button" class="speed-card flex flex-col min-w-0" onclick={showMetrics} title={t("metrics.details")}>
           <span class={metricHeading}>
             <svg width="18" height="18" class="text-accent" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none" aria-hidden="true">
-              <path d="M3 17a9 9 0 0 1 18 0M12 16l5-6"/>
+              <path d="M4 19a10 10 0 1 1 16 0H4Z" stroke-linejoin="round"/>
+              <path d="M12 14l5-5"/>
+              <circle cx="12" cy="14" r="1.5" fill="currentColor" stroke="none"/>
             </svg>
             {t("home.speed")} <span aria-hidden="true">›</span>
           </span>
