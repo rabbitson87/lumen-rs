@@ -571,21 +571,20 @@ pub async fn server_status(state: State<'_, AppState>) -> CmdResult<ServerStatus
 pub struct ServerMetrics {
     pub tokens_per_sec: Option<f64>,
     pub ms_per_step: Option<f64>,
-    pub kv_cache_mb: Option<u64>,
+    pub kv_cache_mb: Option<f64>,
     pub requests_per_min: Option<u32>,
 }
 
 /// Live decode metrics — EMA-smoothed tok/s + ms-per-step + requests-per-min
-/// aggregated from lumen-server stderr by `ServerSupervisor`. Values stay
-/// `None` until the first chat request finishes. `kv_cache_mb` is reserved
-/// for a future `/v1/stats` endpoint and is always `None` for now.
+/// aggregated from lumen-server stderr by `ServerSupervisor`. Logical retained
+/// attention KV is reported independently, in MiB when supported.
 #[tauri::command]
 pub async fn server_metrics(state: State<'_, AppState>) -> CmdResult<ServerMetrics> {
     let snap = state.supervisor.metrics().await;
     Ok(ServerMetrics {
         tokens_per_sec: snap.tokens_per_sec,
         ms_per_step: snap.ms_per_step,
-        kv_cache_mb: None,
+        kv_cache_mb: snap.kv_cache_mb,
         requests_per_min: snap.requests_per_min,
     })
 }

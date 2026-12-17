@@ -122,6 +122,20 @@ mod imp {
     }
 
     impl PromptCacheSnapshot {
+        pub(crate) fn kv_bytes(&self) -> u64 {
+            self.layers
+                .iter()
+                .map(|layer| match layer {
+                    LayerSnapshot::Full { keys, values, .. } => {
+                        keys.iter().chain(values).map(|a| a.nbytes() as u64).sum()
+                    }
+                    LayerSnapshot::Linear { .. } => 0,
+                    LayerSnapshot::FullTurboquant(c) => c.kv_bytes(),
+                    LayerSnapshot::FullQuantized(c) => c.kv_bytes(),
+                })
+                .sum()
+        }
+
         pub fn position(&self) -> usize {
             self.position
         }

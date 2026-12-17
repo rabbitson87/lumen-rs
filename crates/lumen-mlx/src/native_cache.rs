@@ -2152,7 +2152,75 @@ mod imp {
         };
     }
 
+    fn dense_bytes(keys: Option<&Array>, values: Option<&Array>) -> u64 {
+        keys.into_iter()
+            .chain(values)
+            .map(|a| a.nbytes() as u64)
+            .sum()
+    }
+
+    fn quantized_bytes(
+        keys: Option<&(Array, Array, Array)>,
+        values: Option<&(Array, Array, Array)>,
+    ) -> u64 {
+        keys.into_iter()
+            .chain(values)
+            .flat_map(|(packed, scales, biases)| [packed, scales, biases])
+            .map(|a| a.nbytes() as u64)
+            .sum()
+    }
+
+    impl NativeKvCache {
+        pub(crate) fn kv_bytes(&self) -> u64 {
+            dense_bytes(self.keys(), self.values())
+        }
+    }
+
+    impl NativeRotatingKvCache {
+        pub(crate) fn kv_bytes(&self) -> u64 {
+            dense_bytes(self.keys(), self.values())
+        }
+    }
+
+    impl NativeKvCacheQuantized {
+        pub(crate) fn kv_bytes(&self) -> u64 {
+            quantized_bytes(self.keys(), self.values())
+        }
+    }
+
+    impl NativeRotatingKvCacheQuantized {
+        pub(crate) fn kv_bytes(&self) -> u64 {
+            quantized_bytes(self.keys(), self.values())
+        }
+    }
+
+    impl NativeRotatingKvCacheTurboQuant {
+        pub(crate) fn kv_bytes(&self) -> u64 {
+            [
+                self.keys_codes(),
+                self.keys_sigma(),
+                self.values_codes(),
+                self.values_sigma(),
+                self.keys_signs(),
+                self.keys_residual_norm(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|a| a.nbytes() as u64)
+            .sum()
+        }
+    }
+
     impl NativeLayerCache {
+        pub(crate) fn kv_bytes(&self) -> u64 {
+            match self {
+                Self::Full(c) => c.kv_bytes(),
+                Self::Linear(_) => 0,
+                Self::FullQuantized(c) => c.kv_bytes(),
+                Self::FullTurboquant(c) => c.kv_bytes(),
+            }
+        }
+
         layer_kinds! {
             Full(NativeKvCache): ref as_full, mut as_full_mut;
             Linear(NativeArraysCache): ref as_linear, mut as_linear_mut;

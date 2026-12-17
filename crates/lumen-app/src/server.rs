@@ -91,6 +91,7 @@ struct Inner {
 /// counter.
 #[derive(Debug, Default)]
 struct MetricsAccumulator {
+    kv_cache_bytes: Option<u64>,
     tok_per_sec_ema: Option<f64>,
     ms_per_step_ema: Option<f64>,
     request_times: std::collections::VecDeque<Instant>,
@@ -101,6 +102,16 @@ impl MetricsAccumulator {
     const EMA_ALPHA: f64 = 0.3;
 
     fn observe(&mut self, line: &str) {
+        if let Some(raw) = line.strip_prefix("[kv-cache] bytes=") {
+            if raw == "unknown" {
+                self.kv_cache_bytes = None;
+            } else if raw.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(n) = raw.parse()
+            {
+                self.kv_cache_bytes = Some(n);
+            }
+            return;
+        }
         if let Some(tps) = parse_tok_per_sec(line) {
             // Reject obviously bogus values (parser collision).
             if (0.1..=1000.0).contains(&tps) {
@@ -133,6 +144,7 @@ impl MetricsAccumulator {
     fn snapshot(&mut self) -> ServerMetricsSnapshot {
         self.evict_old(Instant::now());
         ServerMetricsSnapshot {
+            kv_cache_mb: self.kv_cache_bytes.map(|n| n as f64 / 1_048_576.0),
             tokens_per_sec: self.tok_per_sec_ema,
             ms_per_step: self.ms_per_step_ema,
             requests_per_min: Some(self.request_times.len() as u32),
@@ -142,6 +154,7 @@ impl MetricsAccumulator {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ServerMetricsSnapshot {
+    pub kv_cache_mb: Option<f64>,
     pub tokens_per_sec: Option<f64>,
     pub ms_per_step: Option<f64>,
     pub requests_per_min: Option<u32>,
@@ -198,7 +211,29 @@ fn parse_tok_per_sec(line: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod parse_tests {
-    use super::parse_tok_per_sec;
+    use super::{MetricsAccumulator, parse_tok_per_sec};
+
+    #[test]
+    fn kv_updates_are_exact_and_never_count_as_requests() {
+        let mut metrics = MetricsAccumulator::default();
+        assert_eq!(metrics.snapshot().kv_cache_mb, None);
+        metrics.observe("[kv-cache] bytes=524288");
+        for line in [
+            "log [kv-cache] bytes=0",
+            "[kv-cache] bytes=+1",
+            "[kv-cache] bytes=123 bytes",
+            "[kv-cache] bytes=18446744073709551616",
+        ] {
+            metrics.observe(line);
+            assert_eq!(metrics.snapshot().kv_cache_mb, Some(0.5));
+        }
+        metrics.observe("[kv-cache] bytes=0");
+        assert_eq!(metrics.snapshot().kv_cache_mb, Some(0.0));
+        metrics.observe("[kv-cache] bytes=unknown");
+        assert_eq!(metrics.snapshot().kv_cache_mb, None);
+        assert_eq!(metrics.snapshot().requests_per_min, Some(0));
+        assert_eq!(metrics.snapshot().tokens_per_sec, None);
+    }
 
     #[test]
     fn parses_stream_timing_sse() {
@@ -423,13 +458,15 @@ impl ServerSupervisor {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let started_at = Instant::now();
 
         {
             let mut g = self.inner.lock().await;
             g.child = Some(child);
             g.pid = pid;
             g.state = LifecycleState::Starting;
-            g.started_at = Some(Instant::now());
+            g.started_at = Some(started_at);
+            g.metrics = MetricsAccumulator::default();
             g.host = cfg.server.host.clone();
             g.port = cfg.server.port;
             // Display id: the LLM when present, else the image model (image-only
@@ -448,12 +485,16 @@ impl ServerSupervisor {
         if let Some(stdout) = stdout {
             let app2 = app.clone();
             let sup2 = Arc::clone(self);
-            tokio::spawn(async move { pipe_to_event(app2, sup2, stdout, "stdout").await });
+            tokio::spawn(
+                async move { pipe_to_event(app2, sup2, stdout, "stdout", started_at).await },
+            );
         }
         if let Some(stderr) = stderr {
             let app2 = app.clone();
             let sup2 = Arc::clone(self);
-            tokio::spawn(async move { pipe_to_event(app2, sup2, stderr, "stderr").await });
+            tokio::spawn(
+                async move { pipe_to_event(app2, sup2, stderr, "stderr", started_at).await },
+            );
         }
 
         // Probe `/v1/models` to flip state → Running once the HTTP listener
@@ -469,6 +510,9 @@ impl ServerSupervisor {
             let healthy =
                 probe_until_ready(&host, port, api_key.as_deref(), Duration::from_secs(60)).await;
             let mut g = sup.inner.lock().await;
+            if g.started_at != Some(started_at) || g.state != LifecycleState::Starting {
+                return;
+            }
             if healthy {
                 g.state = LifecycleState::Running;
             } else {
@@ -495,11 +539,18 @@ impl ServerSupervisor {
             // holding the mutex.
             let child_opt = {
                 let mut g = sup_reap.inner.lock().await;
+                if g.started_at != Some(started_at) {
+                    return;
+                }
                 g.child.take()
             };
             if let Some(mut child) = child_opt {
                 let _ = child.wait().await;
                 let mut g = sup_reap.inner.lock().await;
+                if g.started_at != Some(started_at) {
+                    return;
+                }
+                g.metrics = MetricsAccumulator::default();
                 if g.state != LifecycleState::Stopping {
                     g.state = LifecycleState::Crashed;
                     g.last_error = Some("server exited unexpectedly".into());
@@ -613,6 +664,7 @@ async fn flush_log_batch(
     app: &AppHandle,
     sup: &Arc<ServerSupervisor>,
     is_stderr: bool,
+    started_at: Instant,
     batch: &mut Vec<LogLine>,
 ) {
     if batch.is_empty() {
@@ -620,8 +672,14 @@ async fn flush_log_batch(
     }
     if is_stderr {
         let mut g = sup.inner.lock().await;
-        for l in batch.iter() {
-            g.metrics.observe(&l.line);
+        // Readers can drain buffered lines after their process has exited.
+        if g.started_at == Some(started_at) {
+            for l in batch.iter() {
+                g.metrics.observe(&l.line);
+            }
+        } else if g.started_at.is_some() {
+            batch.clear();
+            return;
         }
     }
     let _ = app.emit(EVENT_LOG, std::mem::take(batch));
@@ -643,6 +701,7 @@ async fn pipe_to_event<R: tokio::io::AsyncRead + Unpin>(
     sup: Arc<ServerSupervisor>,
     reader: R,
     stream: &str,
+    started_at: Instant,
 ) {
     let mut lines = BufReader::new(reader).lines();
     let is_stderr = stream == "stderr";
@@ -663,7 +722,7 @@ async fn pipe_to_event<R: tokio::io::AsyncRead + Unpin>(
                 }
                 // EOF or read error — flush what we have and exit.
                 _ => {
-                    flush_log_batch(&app, &sup, is_stderr, &mut batch).await;
+                    flush_log_batch(&app, &sup, is_stderr, started_at, &mut batch).await;
                     return;
                 }
             },
@@ -675,7 +734,7 @@ async fn pipe_to_event<R: tokio::io::AsyncRead + Unpin>(
             }
         }
         if flush {
-            flush_log_batch(&app, &sup, is_stderr, &mut batch).await;
+            flush_log_batch(&app, &sup, is_stderr, started_at, &mut batch).await;
         }
     }
 }

@@ -959,6 +959,18 @@ impl Qwen4ExpCache {
         out
     }
 
+    pub(crate) fn kv_bytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|layer| match layer {
+                LayerState::Gdn(_) => 0,
+                LayerState::Qsa(q) => {
+                    q.kv.kv_bytes() + q.indexer_keys.as_ref().map_or(0, |k| k.nbytes() as u64)
+                }
+            })
+            .sum()
+    }
+
     /// Bytes of the buffers this state references. Two states cloned from one share the buffers
     /// neither has appended to, so the sum over several states can count a buffer twice.
     pub(crate) fn nbytes(&self) -> u64 {

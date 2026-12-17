@@ -589,6 +589,13 @@ impl Inkling2Backend {
         self.last_run
     }
 
+    pub(crate) fn kv_cache_bytes(&self) -> Option<u64> {
+        match &self.retained {
+            Some(state) => state.cache.kv_bytes().ok().map(|bytes| bytes as u64),
+            None => Some(0),
+        }
+    }
+
     /// Forgets the retained conversation.
     pub fn clear_retained(&mut self) -> bool {
         self.retained.take().is_some()

@@ -143,7 +143,8 @@ export const en: Record<string, string> = {
   "metrics.title": "METRICS",
   "metrics.tokensPerSec": "tok/s",
   "metrics.msPerStep": "ms / step",
-  "metrics.kvCache": "KV cache",
+  "metrics.kvCache": "KV in memory",
+  "metrics.kvCacheHint": "Logical attention cache retained in memory at request boundaries. Shared buffers may count more than once. Excludes disk cache. A dash means unavailable.",
   "metrics.requestsPerMin": "req/min",
 
   // ── CONTEXT card ────────────────────────────────────────────────

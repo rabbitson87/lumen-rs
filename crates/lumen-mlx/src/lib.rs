@@ -2925,6 +2925,26 @@ impl MlxBackend {
         }
     }
 
+    /// Logical attention KV bytes retained by sequences and reusable snapshots.
+    /// Shared buffers may appear in multiple logical caches. Excludes disk,
+    /// model weights, rollback points and speculative work.
+    #[must_use]
+    pub fn kv_cache_bytes(&self) -> Option<u64> {
+        #[cfg(feature = "mlx-native")]
+        match self {
+            Self::Qwen35Family(m) => match &m.runner {
+                RunnerImpl::Native(r) => Some(r.kv_cache_bytes()),
+                RunnerImpl::Qwen4Exp(r) => Some(r.kv_cache_bytes()),
+                #[cfg(test)]
+                RunnerImpl::Scripted(_) => None,
+            },
+            Self::Inkling2(m) => m.kv_cache_bytes(),
+            Self::Gemma4(m) => Some(m.kv_cache_bytes()),
+        }
+        #[cfg(not(feature = "mlx-native"))]
+        None
+    }
+
     pub fn drop_prefix_cache(&mut self, key: &str) -> bool {
         match self {
             Self::Qwen35Family(m) => m.drop_prefix_cache(key),

@@ -137,7 +137,8 @@ export const ko: Record<string, string> = {
   "metrics.title": "지표",
   "metrics.tokensPerSec": "tok/s",
   "metrics.msPerStep": "ms / step",
-  "metrics.kvCache": "KV 캐시",
+  "metrics.kvCache": "메모리 KV 캐시",
+  "metrics.kvCacheHint": "요청 처리 전후에 메모리에 유지되는 어텐션 캐시의 논리적 크기입니다. 공유 버퍼는 중복 집계될 수 있으며 디스크 캐시는 제외합니다. 측정할 수 없으면 대시로 표시합니다.",
   "metrics.requestsPerMin": "req/min",
 
   // ── 디스크 KV 캐시 카드 ─────────────────────────────────────────

@@ -882,6 +882,30 @@ mod imp {
     }
 
     impl NativeMlxRunner {
+        pub(crate) fn kv_cache_bytes(&self) -> u64 {
+            let live: u64 = self
+                .seqs
+                .0
+                .values()
+                .flat_map(|s| s.cache.layers())
+                .map(|l| l.kv_bytes())
+                .sum();
+            let shared: u64 = self
+                .shared_prefix
+                .iter()
+                .flat_map(|prefix| &prefix.layers)
+                .flatten()
+                .map(|(k, v)| (k.nbytes() + v.nbytes()) as u64)
+                .sum();
+            let snapshots: u64 = self
+                .snapshots
+                .values()
+                .filter(|s| s.is_deep())
+                .map(|s| s.kv_bytes())
+                .sum();
+            live + shared + snapshots
+        }
+
         pub(crate) fn new() -> Result<Self> {
             // Through the registry, not `env::var`. This site used to read the
             // variable directly, which meant two things at once: it ignored the
@@ -2469,6 +2493,33 @@ mod imp {
     mod tests {
         use super::*;
         use std::process::{Command, Output};
+
+        #[test]
+        #[ignore = "MLX FFI requires non-sandbox host with Metal device"]
+        fn kv_cache_bytes_counts_deep_snapshots_but_not_rollback_handles() {
+            let mut runner = NativeMlxRunner::new().unwrap();
+            assert_eq!(runner.kv_cache_bytes(), 0);
+            let mut cache = NativePromptCache::new(&[false], 2);
+            let kv = Array::zeros::<f32>(&[1, 2, 256, 8]).unwrap();
+            cache
+                .layer_mut(0)
+                .unwrap()
+                .as_full_mut()
+                .unwrap()
+                .update_and_fetch(&kv, &kv)
+                .unwrap();
+            runner.snapshots.insert(
+                1,
+                PromptCacheSnapshot::capture_shallow(&cache, 256).unwrap(),
+            );
+            assert_eq!(runner.kv_cache_bytes(), 0);
+            runner
+                .snapshots
+                .insert(2, PromptCacheSnapshot::capture_deep(&cache, 256).unwrap());
+            assert_eq!(runner.kv_cache_bytes(), 2 * kv.nbytes() as u64);
+            runner.snapshots.remove(&2);
+            assert_eq!(runner.kv_cache_bytes(), 0);
+        }
 
         /// An extend over a cached prefix attends to the prefix too, so its
         /// pieces are sized at the position the cache holds: 4096 cached keys

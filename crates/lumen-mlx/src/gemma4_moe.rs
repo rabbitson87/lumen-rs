@@ -1371,6 +1371,10 @@ pub(crate) mod imp {
     }
 
     impl NativeGemma4LayerCache {
+        pub(crate) fn kv_bytes(&self) -> u64 {
+            each_layer_cache!(self, c => c.kv_bytes())
+        }
+
         pub fn offset(&self) -> usize {
             each_layer_cache!(self, c => c.offset())
         }

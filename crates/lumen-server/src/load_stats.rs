@@ -29,6 +29,8 @@ pub struct ServerLoadStats {
     /// Most recent decode throughput, stored as `tok/s * 1000` to keep the
     /// field a plain integer atomic.
     last_tok_per_sec_milli: AtomicU64,
+    /// Logical retained attention KV. No process can hold u64::MAX bytes.
+    kv_cache_bytes: AtomicU64,
 }
 
 impl ServerLoadStats {
@@ -41,6 +43,7 @@ impl ServerLoadStats {
             lifetime_prompt_tokens: AtomicU64::new(0),
             lifetime_gen_tokens: AtomicU64::new(0),
             last_tok_per_sec_milli: AtomicU64::new(0),
+            kv_cache_bytes: AtomicU64::new(u64::MAX),
         })
     }
 
@@ -59,6 +62,17 @@ impl ServerLoadStats {
         }
     }
 
+    /// Single engine writer. Emit changes only, independently of decode timings.
+    pub(crate) fn publish_kv(&self, bytes: Option<u64>) {
+        let value = bytes.unwrap_or(u64::MAX);
+        if self.kv_cache_bytes.swap(value, Ordering::Relaxed) != value {
+            match bytes {
+                Some(n) => eprintln!("[kv-cache] bytes={n}"),
+                None => eprintln!("[kv-cache] bytes=unknown"),
+            }
+        }
+    }
+
     /// Serializable point-in-time view for the `/v1/loads` route.
     pub fn snapshot(&self) -> LoadStatsSnapshot {
         LoadStatsSnapshot {
@@ -73,9 +87,10 @@ impl ServerLoadStats {
             // honest steady-state value; live concurrency tracking would need
             // an in-flight gauge the sequential engine does not maintain.
             active_seqs: Some(0),
-            // Placeholder (WS4): KV-cache byte accounting is not surfaced by
-            // the backends yet. Emitted as JSON null.
-            kv_cache_mb: None,
+            kv_cache_mb: match self.kv_cache_bytes.load(Ordering::Relaxed) {
+                u64::MAX => None,
+                n => Some(n as f64 / 1_048_576.0),
+            },
         }
     }
 }
@@ -91,4 +106,22 @@ pub struct LoadStatsSnapshot {
     pub last_tok_per_sec: f64,
     pub active_seqs: Option<u64>,
     pub kv_cache_mb: Option<f64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ServerLoadStats;
+
+    #[test]
+    fn retained_kv_distinguishes_unknown_empty_and_fractional_mib() {
+        let stats = ServerLoadStats::new_arc("test");
+        assert_eq!(stats.snapshot().kv_cache_mb, None);
+        stats.publish_kv(Some(524_288));
+        assert_eq!(stats.snapshot().kv_cache_mb, Some(0.5));
+        stats.publish_kv(Some(0));
+        assert_eq!(stats.snapshot().kv_cache_mb, Some(0.0));
+        stats.publish_kv(None);
+        assert_eq!(stats.snapshot().kv_cache_mb, None);
+        assert_eq!(stats.snapshot().requests_total, 0);
+    }
 }

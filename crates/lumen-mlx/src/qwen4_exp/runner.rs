@@ -969,6 +969,15 @@ impl Qwen4ExpRunner {
         self.planned_resident
     }
 
+    pub(crate) fn kv_cache_bytes(&self) -> u64 {
+        self.seqs
+            .values()
+            .map(|s| &s.cache)
+            .chain(self.snapshots.values().map(|(cache, _)| cache))
+            .map(|cache| cache.kv_bytes())
+            .sum()
+    }
+
     /// One `mem_log` line: the allocator's counters and the bytes the sequences and snapshots
     /// reference (a rollback point shares the buffers it has not outgrown, so these can overlap).
     fn mem_report(&self, what: &str) {

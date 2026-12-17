@@ -2580,6 +2580,16 @@ pub(crate) mod imp {
             n
         }
 
+        pub(crate) fn kv_cache_bytes(&self) -> u64 {
+            self.prefix_caches
+                .values()
+                .map(|entry| &entry.master)
+                .chain(self.seqs.values().map(|s| &s.cache))
+                .flat_map(|cache| cache.layers())
+                .map(|layer| layer.kv_bytes())
+                .sum()
+        }
+
         /// Number of live prefix-cache entries.
         pub fn prefix_cache_count(&self) -> usize {
             self.prefix_caches.len()

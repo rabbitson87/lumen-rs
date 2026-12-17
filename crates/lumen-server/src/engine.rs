@@ -3678,6 +3678,7 @@ impl InferenceEngine {
     /// scheduler for the GGUF and Qwen3.5-MoE backends. Those backends are
     /// gone, and so is the variable — MLX batching has its own switch.
     pub async fn run(mut self, mut rx: mpsc::Receiver<EngineRequest>) {
+        self.publish_kv();
         // Wraps the per-feature gate below — `mlx_feature_on` lets a single
         // `LUMEN_MLX_SERVER_MODE=1` switch enable the whole multi-request path
         // (batched decode + shared-prefix dedup), while a per-feature var still
@@ -3702,6 +3703,11 @@ impl InferenceEngine {
             return;
         }
         self.run_sequential(&mut rx).await;
+    }
+
+    fn publish_kv(&self) {
+        let ModelBackend::Mlx(backend) = &self.backend;
+        self.load_stats.publish_kv(backend.kv_cache_bytes());
     }
 
     async fn run_sequential(&mut self, rx: &mut mpsc::Receiver<EngineRequest>) {
@@ -3893,6 +3899,7 @@ impl InferenceEngine {
             }
             EngineRequest::ListModels { reply } => {
                 let _ = reply.send(self.list_models());
+                return;
             }
             EngineRequest::DropSession { session_id, reply } => {
                 let _ = reply.send(self.drop_session(&session_id));
@@ -3904,6 +3911,7 @@ impl InferenceEngine {
                 let _ = reply.send(self.clear_prefix_cache());
             }
         }
+        self.publish_kv();
     }
 
     /// Continuous-batching scheduler for streaming chat / anthropic requests.
@@ -3940,6 +3948,7 @@ impl InferenceEngine {
             req.enable_thinking_with_backend_default(self.backend.is_reasoning_first_family());
         if !Self::mlx_batch_eligible(&req) || thinking {
             self.chat_completion_streaming(&req, &token_tx);
+            self.publish_kv();
             return;
         }
         let sid = *next_seq_id;
@@ -3968,9 +3977,13 @@ impl InferenceEngine {
                 *next_seq_id += 1;
             }
             Err(e) => {
+                if let Some(qb) = self.mlx_batched_driver() {
+                    let _ = qb.remove_seq(sid);
+                }
                 let _ = token_tx.deliver(StreamEvent::Error(e.to_string()));
             }
         }
+        self.publish_kv();
     }
 
     #[cfg(feature = "mlx-native")]
@@ -4048,9 +4061,13 @@ impl InferenceEngine {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("[mlx batched] decode_step_batch failed: {e}");
-                    for (_id, seq) in active.drain() {
+                    for (id, seq) in active.drain() {
+                        if let Some(qb) = self.mlx_batched_driver() {
+                            let _ = qb.remove_seq(id);
+                        }
                         let _ = seq.token_tx.deliver(StreamEvent::Error(e.to_string()));
                     }
+                    self.publish_kv();
                     continue;
                 }
             };
@@ -4101,11 +4118,14 @@ impl InferenceEngine {
                 active_gb,
             );
 
-            for id in to_remove {
-                active.remove(&id);
-                if let Some(qb) = self.mlx_batched_driver() {
-                    let _ = qb.remove_seq(id);
+            if !to_remove.is_empty() {
+                for id in to_remove {
+                    active.remove(&id);
+                    if let Some(qb) = self.mlx_batched_driver() {
+                        let _ = qb.remove_seq(id);
+                    }
                 }
+                self.publish_kv();
             }
         }
     }
@@ -5487,8 +5507,7 @@ mod prompt_refusal_status {
 
     #[test]
     fn a_refused_prompt_goes_out_as_a_client_error() {
-        let refused =
-            refuse_oversized_prompt(9, 8, Some(8), None, None).expect_err("over the cap");
+        let refused = refuse_oversized_prompt(9, 8, Some(8), None, None).expect_err("over the cap");
         assert!(
             refused
                 .to_string()
@@ -5513,7 +5532,9 @@ mod prompt_refusal_status {
         let ctx_only = refuse_oversized_prompt(9, 8, None, Some(8), None)
             .unwrap_err()
             .to_string();
-        assert!(ctx_only.contains("LUMEN_MAX_CTX") && !ctx_only.contains("LUMEN_MAX_PROMPT_TOKENS"));
+        assert!(
+            ctx_only.contains("LUMEN_MAX_CTX") && !ctx_only.contains("LUMEN_MAX_PROMPT_TOKENS")
+        );
         let cap = refuse_oversized_prompt(9, 8, Some(8), Some(16), None)
             .unwrap_err()
             .to_string();
@@ -5529,8 +5550,7 @@ mod prompt_refusal_status {
         let text = refused.to_string();
         assert!(text.contains("4096 tokens"), "{text}");
         // No prediction (None) → no memory sentence at all.
-        let refused =
-            refuse_oversized_prompt(9, 8, Some(8), None, None).expect_err("over the cap");
+        let refused = refuse_oversized_prompt(9, 8, Some(8), None, None).expect_err("over the cap");
         assert!(!refused.to_string().contains("right now"));
     }
 

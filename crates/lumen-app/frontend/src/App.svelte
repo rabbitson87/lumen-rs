@@ -112,12 +112,21 @@
     uptime_secs: null,
     last_error: null,
   });
-  let metrics = $state<ServerMetrics>({
+  const emptyMetrics: ServerMetrics = {
     tokens_per_sec: null,
     ms_per_step: null,
     kv_cache_mb: null,
     requests_per_min: null,
-  });
+  };
+  let latestMetrics = $state<ServerMetrics>(emptyMetrics);
+  const metrics = $derived(status.state === "running" ? latestMetrics : emptyMetrics);
+
+  function formatKv(mib: number | null): string {
+    if (mib == null) return "—";
+    if (mib === 0) return "0 MiB";
+    if (mib < 0.01) return "<0.01 MiB";
+    return `${mib.toFixed(mib < 1 ? 2 : 1)} MiB`;
+  }
   let logs = $state<LogLine[]>([]);
   let logsOpen = $state(false);
   // Container ref + sticky-bottom state for the log viewer.
@@ -573,7 +582,7 @@
     // on HF Hub round-trip. Result drives the "Update available" UI state.
     refreshOutdated();
     status = await api.serverStatus();
-    metrics = await api.serverMetrics();
+    latestMetrics = await api.serverMetrics();
     typedEnvKeys = new Set(await api.typedEnvKeys());
     try {
       catalog = await api.getCatalog();
@@ -628,6 +637,7 @@
       }
     });
     unlistenStatus = await onStatus((s) => {
+      if (s.state !== "running" || s.pid !== status.pid) latestMetrics = emptyMetrics;
       status = s;
     });
     unlistenDownload = await onDownload((p) => {
@@ -716,7 +726,9 @@
 
     pollHandle = setInterval(async () => {
       if (status.state === "running") {
-        metrics = await api.serverMetrics();
+        const pid = status.pid;
+        const sample = await api.serverMetrics();
+        if (status.state === "running" && status.pid === pid) latestMetrics = sample;
       }
       try {
         memoryUsage = await api.getMemoryUsage();
@@ -1664,8 +1676,11 @@
       <span class="mono">{metrics.ms_per_step?.toFixed(2) ?? "—"}</span>
     </div>
     <div class={kvRow}>
-      <span class="dim">{t("metrics.kvCache")}</span>
-      <span class="mono">{metrics.kv_cache_mb != null ? `${metrics.kv_cache_mb} MB` : "—"}</span>
+      <span class="dim">
+        {t("metrics.kvCache")}
+        <span class={helpIcon} use:tooltip data-tooltip={t("metrics.kvCacheHint")}>?</span>
+      </span>
+      <span class="mono">{formatKv(metrics.kv_cache_mb)}</span>
     </div>
     <div class={kvRow}>
       <span class="dim">{t("metrics.requestsPerMin")}</span>
