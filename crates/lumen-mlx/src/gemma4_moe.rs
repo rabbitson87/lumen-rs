@@ -7229,6 +7229,7 @@ pub(crate) mod imp {
                 )
                 .context("generate(sampled): sample prefill token")?;
                 generated.push(first_tok);
+                crate::output_counter::record();
                 let mut hit_eos_s = cfg.stop_on_eos && eos.contains(&first_tok);
 
                 let mut current_u32 = first_tok;
@@ -7271,6 +7272,7 @@ pub(crate) mod imp {
                         sampled
                     };
                     generated.push(next_tok);
+                    crate::output_counter::record();
                     decode_steps_s += 1;
                     if cfg.stop_on_eos && eos.contains(&next_tok) {
                         hit_eos_s = true;
@@ -7328,6 +7330,7 @@ pub(crate) mod imp {
                     .read_token_u32(&current)
                     .context("generate(MTP): read prefill first token")?;
                 generated.push(current_u32);
+                crate::output_counter::record();
                 let mut decode_steps_mtp: usize = 0;
                 let mut hit_eos_mtp = cfg.stop_on_eos && eos.contains(&current_u32);
                 let runaway_mtp = lumen_core::runaway::RunawayDetector::from_env();
@@ -7346,6 +7349,7 @@ pub(crate) mod imp {
                             break;
                         }
                         generated.push(*t);
+                        crate::output_counter::record();
                         if cfg.stop_on_eos && eos.contains(t) {
                             hit_eos_mtp = true;
                             break;
@@ -7419,6 +7423,7 @@ pub(crate) mod imp {
                     .read_token_u32(&current)
                     .context("generate(LOOKUP): read prefill first token")?;
                 generated.push(current_u32);
+                crate::output_counter::record();
                 let mut decode_steps_lk: usize = 0;
                 let mut hit_eos_lk = cfg.stop_on_eos && eos.contains(&current_u32);
                 // History = prompt_ids ++ generated. The lookup_step contract
@@ -7443,6 +7448,7 @@ pub(crate) mod imp {
                             break;
                         }
                         generated.push(*t);
+                        crate::output_counter::record();
                         history.push(*t);
                         if cfg.stop_on_eos && eos.contains(t) {
                             hit_eos_lk = true;
@@ -7580,6 +7586,7 @@ pub(crate) mod imp {
                         .read_token_u32(&current)
                         .context("generate: read final token")?;
                     generated.push(token);
+                    crate::output_counter::record();
                     if cfg.stop_on_eos && eos.contains(&token) {
                         hit_eos = true;
                     }
@@ -7636,6 +7643,7 @@ pub(crate) mod imp {
                     rd_per_step.push(rd_ms);
                 }
                 generated.push(token);
+                crate::output_counter::record();
                 decode_steps += 1;
 
                 // record wall-clock for

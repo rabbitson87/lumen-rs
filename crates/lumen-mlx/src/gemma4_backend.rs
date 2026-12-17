@@ -380,6 +380,7 @@ pub(crate) mod imp {
         state_before: ParseState,
         on_event: &mut impl FnMut(BackendStreamEvent<'_>) -> Result<()>,
     ) -> Result<()> {
+        crate::output_counter::record();
         let state_after = parser.state();
         if gemma4_token_trace_enabled() {
             // Decode WITH specials so `<|channel>` / `<turn|>` / `<|tool_call>`

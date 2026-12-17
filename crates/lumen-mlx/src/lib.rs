@@ -51,6 +51,8 @@ pub mod grammar;
 /// `inkling2_loop` checkpoint parsing: config, shard headers, manifest, quantization. Ungated, no MLX.
 pub mod inkling2;
 mod jinja_chat;
+mod output_counter;
+pub use output_counter::with_output_counter;
 #[doc(hidden)]
 pub mod parser_contract;
 /// Pre-flight prefill allocation budget. Ungated on purpose — see the module
@@ -5276,6 +5278,7 @@ impl MlxQwen35Backend {
             ($tok:expr) => {{
                 let tok = $tok;
                 generated.push(tok);
+                crate::output_counter::record();
                 if let Some(fresh) = detok.next(&generated, |t| self.decode(t)) {
                     on_token(&fresh);
                 }
@@ -6248,6 +6251,7 @@ impl MlxQwen35Backend {
         }
 
         let mut generated: Vec<u32> = vec![last];
+        crate::output_counter::record();
         let mut detok = StreamDetok::tail();
         let mut halted = false;
         if let Some(text) = detok.next(&generated, |t| self.decode(t)) {
@@ -6299,6 +6303,7 @@ impl MlxQwen35Backend {
             last = next;
             pos = new_pos;
             generated.push(next);
+            crate::output_counter::record();
             if let Some(text) = detok.next(&generated, |t| self.decode(t)) {
                 // The caller has what it needs (the first complete JSON value):
                 // the tokens after it would only be dropped.
@@ -6625,6 +6630,7 @@ impl MlxQwen35Backend {
         let mut n_emits: usize = 0;
 
         let mut generated: Vec<u32> = vec![last];
+        crate::output_counter::record();
         let mut detok = if incr_detok {
             StreamDetok::tail()
         } else {
@@ -6660,6 +6666,7 @@ impl MlxQwen35Backend {
             last = next;
             pos = new_pos;
             generated.push(next);
+            crate::output_counter::record();
             if let Some(text) = detok.next(&generated, |t| self.decode(t)) {
                 if stream_timing {
                     let now = std::time::Instant::now();
@@ -7219,6 +7226,7 @@ impl MlxQwen35Backend {
 
         // Detokenize + parser-feed for the first decoded token.
         let mut generated: Vec<u32> = vec![last];
+        crate::output_counter::record();
         let mut detok = StreamDetok::tail();
         let events = feed_newest(&mut parser, &mut detok, &generated, markers, |t| {
             self.decode(t)
@@ -7314,6 +7322,7 @@ impl MlxQwen35Backend {
                     last = next2;
                     pos = pos2;
                     generated.push(last);
+                    crate::output_counter::record();
                     sink.forward(feed_newest(
                         &mut parser,
                         &mut detok,
@@ -7383,6 +7392,7 @@ impl MlxQwen35Backend {
             last = next;
             pos = new_pos;
             generated.push(next);
+            crate::output_counter::record();
             let events = feed_newest(&mut parser, &mut detok, &generated, markers, |t| {
                 self.decode(t)
             });
@@ -7619,6 +7629,7 @@ impl MlxQwen35Backend {
 
         // ── Decode loop (parallel to chat_streaming) ──
         let mut generated: Vec<u32> = vec![last];
+        crate::output_counter::record();
         let mut detok = StreamDetok::whole();
         if let Some(text) = detok.next(&generated, |t| self.decode(t)) {
             on_token(&text);
@@ -7637,6 +7648,7 @@ impl MlxQwen35Backend {
             last = next;
             pos = new_pos;
             generated.push(next);
+            crate::output_counter::record();
             if let Some(fresh) = detok.next(&generated, |t| self.decode(t)) {
                 on_token(&fresh);
             }
@@ -7934,6 +7946,7 @@ impl MlxQwen35Backend {
                 }
                 // Commit t_pred.
                 generated.push(t_pred);
+                crate::output_counter::record();
                 ngram.observe(&history, t_pred);
                 history.push(t_pred);
                 stats.committed_via_baseline += 1;
@@ -7960,6 +7973,7 @@ impl MlxQwen35Backend {
                 // K=1 fallback: just commit d_0 = t_pred (already known correct)
                 // and ask target for the next prediction via decode_step.
                 generated.push(t_pred);
+                crate::output_counter::record();
                 ngram.observe(&history, t_pred);
                 history.push(t_pred);
                 stats.committed_via_baseline += 1;
@@ -8000,9 +8014,11 @@ impl MlxQwen35Backend {
                 self.release_snapshot(snap).ok();
                 // State already at offset M+2 (cache has d0, d1).
                 generated.push(d0);
+                crate::output_counter::record();
                 ngram.observe(&history, d0);
                 history.push(d0);
                 generated.push(d1);
+                crate::output_counter::record();
                 ngram.observe(&history, d1);
                 history.push(d1);
                 stats.committed_via_spec += 2;
@@ -8018,6 +8034,7 @@ impl MlxQwen35Backend {
                     break;
                 }
                 generated.push(row1);
+                crate::output_counter::record();
                 ngram.observe(&history, row1);
                 history.push(row1);
                 stats.committed_via_spec += 1;
@@ -8042,6 +8059,7 @@ impl MlxQwen35Backend {
                 // Roll back to before verify forward.
                 self.restore_state(seq_id, snap)?;
                 generated.push(d0);
+                crate::output_counter::record();
                 ngram.observe(&history, d0);
                 history.push(d0);
                 stats.committed_via_spec += 1;
@@ -8060,6 +8078,7 @@ impl MlxQwen35Backend {
                 pos = new_pos;
                 // after_d0 is target's S=1 prediction at offset M+1. Commit it.
                 generated.push(after_d0);
+                crate::output_counter::record();
                 ngram.observe(&history, after_d0);
                 history.push(after_d0);
                 stats.committed_via_spec += 1;
@@ -8181,6 +8200,7 @@ impl MlxQwen35Backend {
                 return true;
             }
             answer.push(tok);
+            crate::output_counter::record();
             let halted = match on_text.as_deref_mut() {
                 Some(on_text) => detok
                     .next(answer, |t| this.decode(t))

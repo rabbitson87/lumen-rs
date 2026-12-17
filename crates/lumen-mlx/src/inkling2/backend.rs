@@ -1052,6 +1052,7 @@ fn run_plain(
     while generated.len() < max_new_tokens {
         let token = pick(&logits, seen, sampling, rng)?;
         generated.push(token);
+        crate::output_counter::record();
         let stop = on_token(token)?;
         if eos.contains(&token) {
             model.advance(&[token], cache)?;
@@ -1186,6 +1187,7 @@ fn run_speculative(
     }
     let mut emit = |token: u32, generated: &mut Vec<u32>| -> Result<Flow> {
         generated.push(token);
+        crate::output_counter::record();
         let stop = on_token(token)?;
         Ok(if plan.eos.contains(&token) {
             Flow::Done { marker: true }
@@ -2113,6 +2115,33 @@ mod speculative_tests {
             seen,
             stats,
         }
+    }
+
+    #[test]
+    fn output_counter_counts_only_committed_ids_including_the_first_token() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let model = load_replica();
+        let prompt = prompt();
+        let counter = std::sync::Arc::new(AtomicU64::new(0));
+        let plain = crate::with_output_counter(counter.clone(), || {
+            run_plain_case(&model, &[], &prompt, 6, None)
+        });
+        assert_eq!(counter.swap(0, Ordering::Relaxed), 6);
+        let spec = crate::with_output_counter(counter.clone(), || {
+            run_spec_case(
+                &model,
+                &[],
+                &prompt,
+                6,
+                None,
+                3,
+                &plain.generated,
+                None,
+                true,
+            )
+        });
+        assert_eq!(spec.stats.accepted, 0);
+        assert_eq!(counter.load(Ordering::Relaxed), 6);
     }
 
     fn same(label: &str, got: &Outcome, want: &Outcome) {
