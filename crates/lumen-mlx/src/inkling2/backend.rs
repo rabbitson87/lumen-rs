@@ -82,21 +82,13 @@ lumen_flags::flag! {
 /// Drafts a block proposes and the model checks, when the flag turns speculation on.
 const DEFAULT_DRAFT_DEPTH: usize = 7;
 
-/// The longest prompt plus reply served. It was set when every token cost 192 KiB in every one of
-/// the 48 layer visits (64K tokens were 12 GiB). The 40 sliding-window visits now keep the window
-/// and a growth step, so what grows with the sequence is the 8 visits of the global layers 5, 11,
-/// 17 and 23, 32 KiB a token (64K tokens are 2 GiB; `peak.rs` has the rest of a prefill's memory),
-/// and the cap is left where it was: the length the model has been checked at, not the memory's.
-const MAX_CONTEXT_CAP: usize = 65_536;
-
-/// The context this backend serves: the model's declared length, capped by the memory guard, and
-/// lowered — never raised — by the operator's `LUMEN_MAX_CTX`. Pure: the env read stays in the
-/// constructor, so this can be unit-tested without touching process env.
+/// The context this backend serves: the model's declared length, lowered — never raised — by the
+/// operator's `LUMEN_MAX_CTX`. Pure: the env read stays in the constructor, so this can be
+/// unit-tested without touching process env.
 fn capped_max_context(model_max: usize, env_override: Option<usize>) -> usize {
-    let capped = model_max.min(MAX_CONTEXT_CAP);
     match env_override {
-        Some(n) if n > 0 && n < capped => n,
-        _ => capped,
+        Some(n) if n > 0 && n < model_max => n,
+        _ => model_max,
     }
 }
 
@@ -353,20 +345,18 @@ impl Inkling2Backend {
             .flatten();
         let model_max = config["text_config"]["model_max_length"]
             .as_u64()
-            .map_or(MAX_CONTEXT_CAP, |v| v as usize);
+            .map_or(usize::MAX, |v| v as usize);
         // `LUMEN_MAX_CTX` (emitted by the app from the GUI's context card)
-        // caps the context this backend serves, lowering the ceiling only —
-        // the hard cap stays the absolute ceiling.
+        // lowers the ceiling only.
         let env_override = std::env::var("LUMEN_MAX_CTX")
             .ok()
             .and_then(|s| s.parse::<usize>().ok());
-        let capped = model_max.min(MAX_CONTEXT_CAP);
         let max_context = capped_max_context(model_max, env_override);
         if let Some(n) = env_override
             && n > 0
-            && n < capped
+            && n < model_max
         {
-            eprintln!("[inkling2] max_context capped via LUMEN_MAX_CTX: {capped} → {n}");
+            eprintln!("[inkling2] max_context capped via LUMEN_MAX_CTX: {model_max} → {n}");
         }
         Ok(Self {
             model,
@@ -1423,21 +1413,18 @@ mod tests {
     }
 
     /// RED before: `LUMEN_MAX_CTX` (the app's GUI context card) was silently ignored by this
-    /// backend, so the limit never moved even when the operator lowered it — and nothing in the
-    /// GUI or the env could show why generation stopped at 65,536.
+    /// backend, and a hardcoded 65,536 ceiling capped generation even when `LUMEN_MAX_CTX` was higher.
     #[test]
     fn the_env_cap_lowers_the_ceiling_and_never_raises_it() {
-        // The model declares 1M tokens; the hard memory cap is the absolute ceiling.
-        assert_eq!(capped_max_context(1_048_576, None), MAX_CONTEXT_CAP);
+        // The model declares 1M tokens; no hard cap, only LUMEN_MAX_CTX.
+        assert_eq!(capped_max_context(1_048_576, None), 1_048_576);
         assert_eq!(capped_max_context(1_048_576, Some(33_000)), 33_000);
-        // Above the cap, the operator value is ignored — the hard cap still wins.
-        assert_eq!(
-            capped_max_context(1_048_576, Some(200_000)),
-            MAX_CONTEXT_CAP
-        );
-        // Zero and garbage are ignored, not treated as a valid context.
-        assert_eq!(capped_max_context(1_048_576, Some(0)), MAX_CONTEXT_CAP);
-        // A declared length under the cap: the env may still lower it, but never raise it.
+        assert_eq!(capped_max_context(1_048_576, Some(200_000)), 200_000);
+        // Above the model's declared length, the operator value is ignored.
+        assert_eq!(capped_max_context(1_048_576, Some(2_000_000)), 1_048_576);
+        // Zero is ignored, not treated as a valid context.
+        assert_eq!(capped_max_context(1_048_576, Some(0)), 1_048_576);
+        // A smaller declared length: the env may still lower it, but never raise it.
         assert_eq!(capped_max_context(40_000, Some(30_000)), 30_000);
         assert_eq!(capped_max_context(40_000, Some(50_000)), 40_000);
         assert_eq!(capped_max_context(40_000, Some(0)), 40_000);

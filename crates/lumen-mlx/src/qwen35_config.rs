@@ -225,12 +225,38 @@ pub struct NativeQuantizationOverride {
     pub bits: usize,
 }
 
+/// Cap a model's declared context window by an optional `LUMEN_MAX_CTX`
+/// override. Only lowers the ceiling — never raises it past what the
+/// checkpoint declares — and ignores `Some(0)`.
+fn capped_max_context(model_max: usize, env_override: Option<usize>) -> usize {
+    match env_override {
+        Some(n) if n > 0 && n < model_max => n,
+        _ => model_max,
+    }
+}
+
 impl NativeModelConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .map_err(|err| anyhow!("config.json read failed at {}: {err}", path.display()))?;
-        serde_json::from_str(&raw)
-            .map_err(|err| anyhow!("config.json parse failed at {}: {err}", path.display()))
+        let mut cfg: Self = serde_json::from_str(&raw)
+            .map_err(|err| anyhow!("config.json parse failed at {}: {err}", path.display()))?;
+        // Mirror `gemma4_config::NativeGemma4Config::load` and
+        // `inkling2::backend::capped_max_context`: let `LUMEN_MAX_CTX` lower
+        // the context ceiling (never raise it above the checkpoint's declared
+        // `max_position_embeddings`).
+        let env_cap = std::env::var("LUMEN_MAX_CTX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok());
+        let capped = capped_max_context(cfg.text_config.max_position_embeddings, env_cap);
+        if capped < cfg.text_config.max_position_embeddings {
+            eprintln!(
+                "[qwen35] max_position_embeddings capped via LUMEN_MAX_CTX: {} → {capped}",
+                cfg.text_config.max_position_embeddings
+            );
+            cfg.text_config.max_position_embeddings = capped;
+        }
+        Ok(cfg)
     }
 
     /// Validate that this config belongs to the Qwen3.5 family (either MoE or Dense)
@@ -520,5 +546,18 @@ impl NativeQwen36VisionConfig {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capped_max_context;
+
+    #[test]
+    fn lumen_max_ctx_lowers_ceiling_and_never_raises_it() {
+        assert_eq!(capped_max_context(262_144, None), 262_144);
+        assert_eq!(capped_max_context(262_144, Some(0)), 262_144);
+        assert_eq!(capped_max_context(262_144, Some(81_920)), 81_920);
+        assert_eq!(capped_max_context(262_144, Some(524_288)), 262_144);
     }
 }

@@ -606,6 +606,10 @@ impl InferenceEngine {
         req: &ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse> {
         let _tokenize = TokenizeSpan::begin(&self.backend, "chat");
+        ensure_image_count(
+            req.messages.iter().map(|m| m.images.len()).sum::<usize>(),
+            "chat request",
+        )?;
         // Detect turn-2+ shape: any message carries tool_calls (assistant
         // replay) or role=="tool" (tool result). When present we route
         // through the structured `chat_from_history` path which can stitch
@@ -914,6 +918,14 @@ impl InferenceEngine {
 
         let system_text = anthropic_system_text(req);
 
+        ensure_image_count(
+            req.messages
+                .iter()
+                .map(|m| anthropic_image_blocks(m))
+                .sum::<usize>(),
+            "messages request",
+        )?;
+
         // Flat `(role, content)` view — used as the plain-path input AND
         // by `count_chat_prompt_tokens` regardless of which dispatch path
         // we take below. For the structured path it's a token-budget
@@ -1064,6 +1076,11 @@ impl InferenceEngine {
     /// Handle a streaming chat completion — sends tokens via channel as they're generated.
     fn chat_completion_streaming(&mut self, req: &ChatCompletionRequest, token_tx: &StreamTx) {
         let _tokenize = TokenizeSpan::begin(&self.backend, "chat-stream");
+        let image_total = req.messages.iter().map(|m| m.images.len()).sum::<usize>();
+        if let Err(e) = ensure_image_count(image_total, "chat-stream request") {
+            let _ = token_tx.deliver(StreamEvent::Error(e.to_string()));
+            return;
+        }
         let ov = req.sampling_overrides();
         let mut messages: Vec<(String, String)> = req
             .messages
@@ -1432,6 +1449,15 @@ impl InferenceEngine {
     /// Handle a streaming Anthropic messages request.
     fn anthropic_messages_streaming(&mut self, req: &AnthropicRequest, token_tx: &StreamTx) {
         let _tokenize = TokenizeSpan::begin(&self.backend, "messages-stream");
+        let image_total = req
+            .messages
+            .iter()
+            .map(|m| anthropic_image_blocks(m))
+            .sum::<usize>();
+        if let Err(e) = ensure_image_count(image_total, "messages-stream request") {
+            let _ = token_tx.deliver(StreamEvent::Error(e.to_string()));
+            return;
+        }
         let needs_structured = anthropic_needs_structured_history(&req.messages);
         let ov = req.sampling_overrides();
 
@@ -1756,33 +1782,48 @@ fn count_tokens(backend: &ModelBackend, text: &str) -> u32 {
 /// Resolve the prompt-token REJECT cap shared by the streaming and
 /// non-streaming chat paths. Guards the MLX prefill from OOM-crashing on
 /// oversized prompts: a prompt of ~20k (Gemma-4-26B) to ~32k (Qwen3.6-35B)
-/// tokens triggers an uncaught Metal OOM that aborts the whole server
-/// process — so an over-cap prompt must be rejected with a clean error
-/// BEFORE prefill, not allowed through. Default 16384 — empirically safe on
-/// a 36 GB Mac for both families; raise via `LUMEN_MAX_PROMPT_TOKENS` when
-/// more RAM is available (longer prefill needs proportionally more memory).
-/// Precedence: `LUMEN_MAX_PROMPT_TOKENS` → legacy `LUMEN_PREFILL_CHUNK` → 16K.
-fn resolve_prompt_cap() -> u32 {
+/// Explicit operator prompt-length cap (`LUMEN_MAX_PROMPT_TOKENS`).
+///
+/// `LUMEN_PREFILL_CHUNK` is intentionally NOT consulted here: chunked prefill
+/// bounds activation memory per step, and the desktop CONTEXT card's Prefill
+/// field must not silently cap prompts below `LUMEN_MAX_CTX`. When unset (or
+/// `0`), the prompt ceiling is controlled by the backend's `max_context()`
+/// (which already reflects `LUMEN_MAX_CTX`) plus the live memory guard
+/// (`prefill_peak` / `refuse_prefill_past_working_set`). Only backends that
+/// report no `max_context()` fall back to the 16K safety default.
+fn resolve_explicit_prompt_cap() -> Option<u32> {
     std::env::var("LUMEN_MAX_PROMPT_TOKENS")
-        .or_else(|_| std::env::var("LUMEN_PREFILL_CHUNK"))
         .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(16_384)
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n > 0)
 }
 
-/// Effective prompt-token reject limit = min(operator cap, model max_ctx).
-/// The model context is a HARD ceiling: a prompt longer than it can't fit the
-/// KV cache, and on MLX the over-ctx prefill aborts the whole process with an
-/// uncaught Metal OOM. So even when the operator raises `LUMEN_MAX_PROMPT_TOKENS`,
-/// `max_ctx` still bounds the accepted prompt. Returns
-/// `(effective_limit, operator_cap, max_ctx_opt)` for messaging/logging.
-fn effective_prompt_cap_for(backend: &ModelBackend) -> (u32, u32, Option<u32>) {
-    let operator_cap = resolve_prompt_cap();
+/// Pure helper for [`effective_prompt_cap_for`]: combines an optional explicit
+/// `LUMEN_MAX_PROMPT_TOKENS` cap with the backend's `max_context()`.
+///
+/// Returns `(effective_limit, operator_cap_opt)`.
+fn compute_effective_prompt_cap(
+    explicit_cap: Option<u32>,
+    max_ctx: Option<u32>,
+) -> (u32, Option<u32>) {
+    match (explicit_cap, max_ctx) {
+        (Some(cap), Some(mc)) => (cap.min(mc), Some(cap)),
+        (Some(cap), None) => (cap, Some(cap)),
+        (None, Some(mc)) => (mc, None),
+        (None, None) => (16_384, Some(16_384)),
+    }
+}
+
+/// Effective prompt-token reject limit: the backend's `max_context()`
+/// (incorporating `LUMEN_MAX_CTX`), further lowered only if the operator
+/// explicitly set `LUMEN_MAX_PROMPT_TOKENS`. Backends without a declared
+/// `max_context()` fall back to 16,384 tokens.
+/// Returns `(effective_limit, operator_cap_opt, max_ctx_opt)` for
+/// messaging/logging.
+fn effective_prompt_cap_for(backend: &ModelBackend) -> (u32, Option<u32>, Option<u32>) {
+    let explicit_cap = resolve_explicit_prompt_cap();
     let max_ctx = backend.max_context();
-    let effective = match max_ctx {
-        Some(mc) => operator_cap.min(mc),
-        None => operator_cap,
-    };
+    let (effective, operator_cap) = compute_effective_prompt_cap(explicit_cap, max_ctx);
     (effective, operator_cap, max_ctx)
 }
 
@@ -1929,7 +1970,7 @@ fn memory_max_tokens(backend: &ModelBackend, prompt_tokens: u32) -> Option<u32> 
 fn refuse_oversized_prompt(
     prompt_tokens: u32,
     effective: u32,
-    operator_cap: u32,
+    operator_cap: Option<u32>,
     max_ctx: Option<u32>,
     memory_max: Option<u32>,
 ) -> Result<()> {
@@ -1939,31 +1980,45 @@ fn refuse_oversized_prompt(
     let max_ctx_field = max_ctx
         .map(|m| m.to_string())
         .unwrap_or_else(|| "none".to_string());
+    let prompt_cap_field = operator_cap
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "none".to_string());
     // Space-delimited key=val so the app's log watcher can parse it without a
     // structured side-channel (the app tails server stderr).
     eprintln!(
         "[mlx-guard] PROMPT_REJECTED prompt_tokens={prompt_tokens} effective_cap={effective} \
-         max_ctx={max_ctx_field} prompt_cap={operator_cap}"
+         max_ctx={max_ctx_field} prompt_cap={prompt_cap_field}"
     );
     // Bound by max_ctx (not the operator cap) → the real fix is to shrink the
     // prompt or, only if memory allows, raise LUMEN_MAX_CTX. Bound by the
     // operator cap → raising LUMEN_MAX_PROMPT_TOKENS (memory permitting) works.
     // Both equal → either may be the binding one (Flash-Next plans its context
     // from the prompt cap), so name both.
-    let hint = match max_ctx {
-        Some(mc) if mc == operator_cap => format!(
+    let hint = match (max_ctx, operator_cap) {
+        (Some(mc), Some(cap)) if mc == cap => format!(
             " The limit is {mc} tokens: the lower of the model context (LUMEN_MAX_CTX) \
              and the server prompt cap (LUMEN_MAX_PROMPT_TOKENS). Trim the prompt, or \
              raise the cap(s) only if there is enough RAM for the longer prefill."
         ),
-        Some(mc) if mc < operator_cap => format!(
+        (Some(mc), None) => format!(
             " The model context is capped at {mc} tokens (LUMEN_MAX_CTX). \
              Trim the prompt/conversation, or raise LUMEN_MAX_CTX only if there is \
              enough memory to prefill it (raising it past what the GPU can hold just \
              re-triggers the out-of-memory crash)."
         ),
-        _ => format!(
-            " Server prompt cap is {operator_cap} tokens (LUMEN_MAX_PROMPT_TOKENS). \
+        (Some(mc), Some(cap)) if mc < cap => format!(
+            " The model context is capped at {mc} tokens (LUMEN_MAX_CTX). \
+             Trim the prompt/conversation, or raise LUMEN_MAX_CTX only if there is \
+             enough memory to prefill it (raising it past what the GPU can hold just \
+             re-triggers the out-of-memory crash)."
+        ),
+        (_, Some(cap)) => format!(
+            " Server prompt cap is {cap} tokens (LUMEN_MAX_PROMPT_TOKENS). \
+             Trim the prompt, or raise the cap only if there is enough RAM for the \
+             longer prefill."
+        ),
+        (None, None) => format!(
+            " Server prompt cap is {effective} tokens (LUMEN_MAX_PROMPT_TOKENS). \
              Trim the prompt, or raise the cap only if there is enough RAM for the \
              longer prefill."
         ),
@@ -2166,6 +2221,36 @@ mod prefill_peak_guard {
             panic!("a prefill inside the working set sheds nothing")
         });
         assert_eq!(measured, peak(20));
+    }
+}
+
+/// Maximum number of images accepted in one chat / messages request.
+const MAX_IMAGES_PER_REQUEST: usize = 50;
+
+/// A request whose image count exceeds [`MAX_IMAGES_PER_REQUEST`].
+///
+/// Typed so the routes can tell it from an inference failure: it is the
+/// client's to fix, so it goes out as 400 rather than 500.
+#[derive(Debug)]
+pub struct TooManyImages(String);
+
+impl std::fmt::Display for TooManyImages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TooManyImages {}
+
+/// Reject a request whose image count exceeds [`MAX_IMAGES_PER_REQUEST`].
+fn ensure_image_count(n: usize, kind: &str) -> Result<()> {
+    if n > MAX_IMAGES_PER_REQUEST {
+        Err(TooManyImages(format!(
+            "too many images ({n}): at most {MAX_IMAGES_PER_REQUEST} allowed per {kind}"
+        ))
+        .into())
+    } else {
+        Ok(())
     }
 }
 
@@ -2630,6 +2715,17 @@ impl<'r> AnthropicHistory<'r> {
 /// That vector may carry a synthesized leading `system` entry which has no
 /// counterpart in `req.messages`, so the offset has to be reproduced here or
 /// every image binds one turn early.
+/// Number of image blocks a message carries.
+fn anthropic_image_blocks(msg: &AnthropicMessage) -> usize {
+    match &msg.content {
+        AnthropicContent::Text(_) => 0,
+        AnthropicContent::Blocks(blocks) => blocks
+            .iter()
+            .filter(|b| matches!(b, AnthropicContentBlock::Image { .. }))
+            .count(),
+    }
+}
+
 fn anthropic_images_flat(
     messages: &[AnthropicMessage],
     has_system: bool,
@@ -5359,12 +5455,40 @@ mod gemma_batch_grammar_prefix_cache {
 /// server's (500) — the status is what an SDK's retry policy keys on.
 #[cfg(test)]
 mod prompt_refusal_status {
-    use super::refuse_oversized_prompt;
+    use super::{compute_effective_prompt_cap, refuse_oversized_prompt};
     use crate::types::inference_error_status;
 
     #[test]
+    fn context_limit_governs_prompt_cap_unless_explicit_cap_is_set() {
+        // Without explicit LUMEN_MAX_PROMPT_TOKENS, max_context alone governs.
+        assert_eq!(
+            compute_effective_prompt_cap(None, Some(131_072)),
+            (131_072, None)
+        );
+        // Explicit cap lowers max_context, never raises it.
+        assert_eq!(
+            compute_effective_prompt_cap(Some(32_768), Some(131_072)),
+            (32_768, Some(32_768))
+        );
+        assert_eq!(
+            compute_effective_prompt_cap(Some(262_144), Some(131_072)),
+            (131_072, Some(262_144))
+        );
+        // Backend with no declared max_context falls back to 16K unless overridden.
+        assert_eq!(
+            compute_effective_prompt_cap(None, None),
+            (16_384, Some(16_384))
+        );
+        assert_eq!(
+            compute_effective_prompt_cap(Some(32_768), None),
+            (32_768, Some(32_768))
+        );
+    }
+
+    #[test]
     fn a_refused_prompt_goes_out_as_a_client_error() {
-        let refused = refuse_oversized_prompt(9, 8, 8, None, None).expect_err("over the cap");
+        let refused =
+            refuse_oversized_prompt(9, 8, Some(8), None, None).expect_err("over the cap");
         assert!(
             refused
                 .to_string()
@@ -5377,15 +5501,20 @@ mod prompt_refusal_status {
 
     #[test]
     fn an_equal_context_and_cap_name_both_knobs() {
-        let refused = refuse_oversized_prompt(9, 8, 8, Some(8), None).expect_err("over the cap");
+        let refused =
+            refuse_oversized_prompt(9, 8, Some(8), Some(8), None).expect_err("over the cap");
         let text = refused.to_string();
         assert!(text.contains("LUMEN_MAX_CTX") && text.contains("LUMEN_MAX_PROMPT_TOKENS"));
         // Only one of them binds otherwise: that one is named.
-        let ctx = refuse_oversized_prompt(9, 8, 16, Some(8), None)
+        let ctx = refuse_oversized_prompt(9, 8, Some(16), Some(8), None)
             .unwrap_err()
             .to_string();
         assert!(ctx.contains("LUMEN_MAX_CTX") && !ctx.contains("LUMEN_MAX_PROMPT_TOKENS"));
-        let cap = refuse_oversized_prompt(9, 8, 8, Some(16), None)
+        let ctx_only = refuse_oversized_prompt(9, 8, None, Some(8), None)
+            .unwrap_err()
+            .to_string();
+        assert!(ctx_only.contains("LUMEN_MAX_CTX") && !ctx_only.contains("LUMEN_MAX_PROMPT_TOKENS"));
+        let cap = refuse_oversized_prompt(9, 8, Some(8), Some(16), None)
             .unwrap_err()
             .to_string();
         assert!(cap.contains("LUMEN_MAX_PROMPT_TOKENS") && !cap.contains("LUMEN_MAX_CTX"));
@@ -5396,17 +5525,18 @@ mod prompt_refusal_status {
         // A memory-backed hint: the operator can raise the cap to at most the
         // number of tokens the machine can hold right now.
         let refused =
-            refuse_oversized_prompt(9, 8, 8, None, Some(4_096)).expect_err("over the cap");
+            refuse_oversized_prompt(9, 8, Some(8), None, Some(4_096)).expect_err("over the cap");
         let text = refused.to_string();
         assert!(text.contains("4096 tokens"), "{text}");
         // No prediction (None) → no memory sentence at all.
-        let refused = refuse_oversized_prompt(9, 8, 8, None, None).expect_err("over the cap");
+        let refused =
+            refuse_oversized_prompt(9, 8, Some(8), None, None).expect_err("over the cap");
         assert!(!refused.to_string().contains("right now"));
     }
 
     #[test]
     fn everything_else_stays_a_server_error() {
-        refuse_oversized_prompt(8, 8, 8, None, None).expect("at the cap is admitted");
+        refuse_oversized_prompt(8, 8, Some(8), None, None).expect("at the cap is admitted");
         let failed = anyhow::anyhow!("prefill forward (seq_id=3)");
         assert_eq!(inference_error_status(&failed), 500);
     }
