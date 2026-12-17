@@ -994,6 +994,15 @@ mod imp {
             self.model.as_ref().and_then(|m| m.vision_config())
         }
 
+        /// Effective context limit of the loaded model (`max_position_embeddings`,
+        /// already lowered by `LUMEN_MAX_CTX` at config load time). `None` before
+        /// a model is loaded.
+        pub(crate) fn max_context(&self) -> Option<usize> {
+            self.model
+                .as_ref()
+                .map(|m| m.config().text_config.max_position_embeddings)
+        }
+
         /// [`Self::prefill`] with encoded images spliced over their
         /// placeholder runs.
         ///
@@ -3541,6 +3550,10 @@ mod imp {
             Err(anyhow!(
                 "native mlx-rs runner requested, but lumen-mlx was built without the `mlx-native` feature"
             ))
+        }
+
+        pub(crate) fn max_context(&self) -> Option<usize> {
+            None
         }
 
         pub(crate) fn prefill_grid(&self) -> Option<crate::session_feed::PrefillGrid> {

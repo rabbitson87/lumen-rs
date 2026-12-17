@@ -2696,12 +2696,12 @@ impl MlxBackend {
         }
     }
 
-    /// Effective model max context, when the backend exposes a hard ceiling.
+    /// Effective model max context, when the backend exposes a ceiling.
     /// `Some(n)` means a prompt longer than `n` tokens can never be served
     /// (the KV can't hold it; on MLX an over-ctx prefill OOM-aborts the
-    /// process), so the engine rejects such prompts up front. Gemma 4 reports
-    /// its `LUMEN_MAX_CTX`-capped value; Qwen3.5 returns `None` (its context is
-    /// not env-capped here, so only the operator prompt cap applies).
+    /// process), so the engine rejects such prompts up front. All backends
+    /// (Gemma 4, Inkling 2, and Qwen3.5/3.6/3.8) report their `LUMEN_MAX_CTX`-lowered
+    /// context limit.
     pub fn max_context(&self) -> Option<usize> {
         match self {
             Self::Qwen35Family(m) => m.max_context(),
@@ -5882,14 +5882,17 @@ impl MlxQwen35Backend {
         }
     }
 
-    /// The longest prompt the loaded runner's memory is planned for, when it plans for one
-    /// (Flash-Next sizes its expert pool around it); `None` leaves only the operator's cap.
+    /// Effective model max context: `max_position_embeddings` lowered by
+    /// `LUMEN_MAX_CTX` for the native Qwen3.5/3.6 runner, or the memory-planned
+    /// context window for Flash-Next (`Qwen4Exp`).
     pub fn max_context(&self) -> Option<usize> {
-        #[cfg(feature = "mlx-native")]
-        if let RunnerImpl::Qwen4Exp(r) = &self.runner {
-            return Some(r.max_context());
+        match &self.runner {
+            RunnerImpl::Native(r) => r.max_context(),
+            #[cfg(feature = "mlx-native")]
+            RunnerImpl::Qwen4Exp(r) => Some(r.max_context()),
+            #[cfg(test)]
+            RunnerImpl::Scripted(_) => None,
         }
-        None
     }
 
     pub fn eos_tokens(&self) -> &[u32] {

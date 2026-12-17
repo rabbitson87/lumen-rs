@@ -867,6 +867,7 @@ pub fn refusal_message(msg: &str) -> String {
 pub fn inference_error_status(e: &anyhow::Error) -> u16 {
     if e.chain().any(|cause| {
         cause.is::<crate::engine::PromptTooLarge>()
+            || cause.is::<crate::engine::TooManyImages>()
             || cause.is::<lumen_mlx::chat_io::UnsupportedRequest>()
     }) {
         400
