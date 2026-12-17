@@ -5542,8 +5542,33 @@ impl MlxQwen35Backend {
             .tokenizer
             .as_ref()
             .ok_or_else(|| anyhow!("tokenizer not loaded"))?;
-        tok.decode(tokens, true)
-            .map_err(|e| anyhow!("tokenizer decode: {e}"))
+        let decode = |ids: &[u32]| {
+            tok.decode(ids, true)
+                .map_err(|e| anyhow!("tokenizer decode: {e}"))
+        };
+        if !self.qwen4_chat {
+            return decode(tokens);
+        }
+        // Qwen4 marks the four parser delimiters as special too. Keep them
+        // while still suppressing EOS and all other special tokens.
+        let mut text = String::new();
+        let mut start = 0;
+        for (i, &id) in tokens.iter().enumerate() {
+            if let Some(marker) = self.tool_markers.marker(id) {
+                if start < i {
+                    text.push_str(&decode(&tokens[start..i])?);
+                }
+                text.push_str(marker.text());
+                start = i + 1;
+            }
+        }
+        if start == 0 {
+            return decode(tokens);
+        }
+        if start < tokens.len() {
+            text.push_str(&decode(&tokens[start..])?);
+        }
+        Ok(text)
     }
 
     /// Cumulative tokenizer work for this model; `None` when the tokenizer
@@ -9352,6 +9377,9 @@ mod tests {
         b.qwen4_chat = true;
         b.tokenizer =
             Some(load_tokenizer_via_hub(&std::env::var("LUMEN_QWEN4_MODEL_DIR").unwrap()).unwrap());
+        b.tool_markers = tool_markers(b.tokenizer.as_ref());
+        let reply = b.encode("trace</think>answer<|im_end|>").unwrap();
+        assert_eq!(b.decode(&reply).unwrap(), "trace</think>answer");
         let messages = [("user".into(), "Hello".into())];
         // Qwen/Qwen4-35B-A3B tokenizer-compat at c93e56b8, rendered with
         // add_generation_prompt=true. Length alone cannot distinguish high and low.
@@ -9777,6 +9805,35 @@ mod tests {
     /// Ids in [`MARKER_TOKENIZER`].
     #[cfg(feature = "mlx-native")]
     const MARKER_VOCAB: usize = 16;
+
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    fn qwen4_chat_decode_preserves_channel_markers_but_not_eos() {
+        use crate::qwen3_5_tools::{ThinkingSplitter, split_open_think};
+        let json = MARKER_TOKENIZER.replace(r#""special": false"#, r#""special": true"#);
+        let tokenizer = json.parse::<Tokenizer>().unwrap();
+        let mut b = MlxQwen35Backend::with_token_script(vec![], 10, tokenizer, MARKER_VOCAB);
+        let reply = [5, 12, 6, 10];
+        assert_eq!(b.decode(&reply).unwrap(), "SeoulTokyo");
+        b.qwen4_chat = true;
+        let text = b.decode(&reply).unwrap();
+        assert_eq!(split_open_think(&text), ("Seoul", "Tokyo"));
+        assert_eq!(
+            b.decode(&[11, 12, 1, 9, 10]).unwrap(),
+            "<think></think><tool_call></tool_call>"
+        );
+        let mut split = ThinkingSplitter::new(true);
+        let mut reasoning = String::new();
+        let mut visible = String::new();
+        for token in reply {
+            let (r, v) = split.feed(&b.decode(&[token]).unwrap());
+            reasoning.push_str(&r);
+            visible.push_str(&v);
+        }
+        let (r, v) = split.finish();
+        assert_eq!(reasoning + &r, "Seoul");
+        assert_eq!(visible + &v, "Tokyo");
+    }
 
     /// `get_weather`, whose `city` is required.
     #[cfg(feature = "mlx-native")]
