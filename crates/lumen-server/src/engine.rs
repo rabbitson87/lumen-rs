@@ -919,7 +919,7 @@ impl InferenceEngine {
         ensure_image_count(
             req.messages
                 .iter()
-                .map(|m| anthropic_image_blocks(m))
+                .map(anthropic_image_blocks)
                 .sum::<usize>(),
             "messages request",
         )?;
@@ -1440,7 +1440,7 @@ impl InferenceEngine {
         let image_total = req
             .messages
             .iter()
-            .map(|m| anthropic_image_blocks(m))
+            .map(anthropic_image_blocks)
             .sum::<usize>();
         if let Err(e) = ensure_image_count(image_total, "messages-stream request") {
             let _ = token_tx.deliver(StreamEvent::Error(e.to_string()));
