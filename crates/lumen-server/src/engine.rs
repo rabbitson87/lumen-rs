@@ -827,15 +827,8 @@ impl InferenceEngine {
         let finish_reason =
             FinishReason::resolve(parsed.stop, parsed.reports_tool_calls(), trimmed).openai_str();
 
-        // Observability: bump lifetime counters for `GET /v1/loads`.
-        let elapsed_s = gen_started.elapsed().as_secs_f64();
-        let tok_per_sec = if elapsed_s > 0.0 {
-            completion_tokens as f64 / elapsed_s
-        } else {
-            0.0
-        };
         self.load_stats
-            .record(prompt_tokens as u64, completion_tokens as u64, tok_per_sec);
+            .record_elapsed(prompt_tokens, completion_tokens, gen_started);
 
         Ok(ChatCompletionResponse {
             id: format!("chatcmpl-{}", gen_id()),
@@ -870,6 +863,7 @@ impl InferenceEngine {
         guard_prompt_fits(&mut self.backend, prompt_tokens)?;
 
         let ov = req.sampling_overrides();
+        let gen_started = Instant::now();
         let output_ids = self.backend.generate(
             &input_ids,
             req.max_tokens,
@@ -888,6 +882,8 @@ impl InferenceEngine {
         let stop = StopCause::after_decode(&output_ids, req.max_tokens, self.backend.eos_tokens());
         let finish_reason = FinishReason::resolve(stop, false, trimmed).openai_str();
 
+        self.load_stats
+            .record_elapsed(prompt_tokens, completion_tokens, gen_started);
         Ok(CompletionResponse {
             id: format!("cmpl-{}", gen_id()),
             object: "text_completion".into(),
@@ -958,6 +954,7 @@ impl InferenceEngine {
             req.enable_thinking_with_backend_default(self.backend.is_reasoning_first_family());
         let prompt_tokens: u32;
 
+        let gen_started = Instant::now();
         let mut parsed = if needs_structured {
             // Per-message expansion: one assistant message with text + N
             // tool_use blocks becomes one ChatTurn::Assistant; one user message
@@ -1058,6 +1055,8 @@ impl InferenceEngine {
         );
         let (stop_reason, stop_seq_hit) = anthropic_stop(finish, matched_stop);
 
+        self.load_stats
+            .record_elapsed(prompt_tokens, output_tokens, gen_started);
         Ok(AnthropicResponse {
             id: format!("msg_{}", gen_id()),
             r#type: "message".into(),
@@ -1385,21 +1384,15 @@ impl InferenceEngine {
                     parsed.reports_tool_calls(),
                     stopped_by_seq.get(),
                 );
-                // Observability: bump lifetime counters for `GET /v1/loads`.
-                let elapsed_s = gen_started.elapsed().as_secs_f64();
-                let tok_per_sec = if elapsed_s > 0.0 {
-                    completion_tokens as f64 / elapsed_s
-                } else {
-                    0.0
-                };
-                self.load_stats
-                    .record(prompt_tokens as u64, completion_tokens as u64, tok_per_sec);
-                let _ = token_tx.deliver(StreamEvent::Done {
+                if token_tx.deliver(StreamEvent::Done {
                     prompt_tokens,
                     completion_tokens,
                     finish_reason,
                     stop_sequence: stop_matcher.borrow().matched().map(str::to_owned),
-                });
+                }) {
+                    self.load_stats
+                        .record_elapsed(prompt_tokens, completion_tokens, gen_started);
+                }
             }
             Err(e) if client_gone(&e) => {
                 eprintln!("[chat-stream] client disconnected — stopped decoding");
@@ -1414,14 +1407,15 @@ impl InferenceEngine {
                 // the failure.
                 // Observability: still count the request (gen tokens unknown →
                 // 0, tok/s left unchanged via the 0.0 guard in `record`).
-                self.load_stats.record(prompt_tokens as u64, 0, 0.0);
-                let _ = token_tx.deliver(StreamEvent::Done {
+                if token_tx.deliver(StreamEvent::Done {
                     prompt_tokens,
                     completion_tokens: 0,
                     finish_reason: FinishReason::Stop,
                     // OpenAI has no field for it; `None` for a JSON-value stop.
                     stop_sequence: stop_matcher.borrow().matched().map(str::to_owned),
-                });
+                }) {
+                    self.load_stats.record(prompt_tokens as u64, 0, 0.0);
+                }
             }
             Err(e) => {
                 eprintln!("[chat-stream] ERR: {e:#}");
@@ -1507,6 +1501,7 @@ impl InferenceEngine {
         // that could still grow into a sequence is held back, so one split
         // across two pieces is caught and never reaches the client.
         let mut stops = lumen_core::stop::StopMatcher::new(ov.stop.clone());
+        let gen_started = Instant::now();
         let result = if needs_structured {
             let history = AnthropicHistory::new(&req.messages);
             // Message-indexed view of the already-decoded images (the flat
@@ -1624,12 +1619,15 @@ impl InferenceEngine {
                     parsed.reports_tool_calls(),
                     matched.is_some(),
                 );
-                let _ = token_tx.deliver(StreamEvent::Done {
+                if token_tx.deliver(StreamEvent::Done {
                     prompt_tokens,
                     completion_tokens,
                     finish_reason,
                     stop_sequence: matched,
-                });
+                }) {
+                    self.load_stats
+                        .record_elapsed(prompt_tokens, completion_tokens, gen_started);
+                }
             }
             Err(e) if client_gone(&e) => {
                 eprintln!("[anthropic-stream] client disconnected — stopped decoding");
@@ -1639,12 +1637,15 @@ impl InferenceEngine {
                 // text before it is already out and the rest is dropped. The
                 // parse went with the failure, so the count is 0, as on the
                 // OpenAI stream.
-                let _ = token_tx.deliver(StreamEvent::Done {
+                if token_tx.deliver(StreamEvent::Done {
                     prompt_tokens,
                     completion_tokens: 0,
                     finish_reason: FinishReason::Stop,
                     stop_sequence: stops.matched().map(str::to_owned),
-                });
+                }) {
+                    self.load_stats
+                        .record_elapsed(prompt_tokens, 0, gen_started);
+                }
             }
             Err(e) => {
                 let _ = token_tx.deliver(StreamEvent::Error(e.to_string()));
@@ -3968,7 +3969,7 @@ impl InferenceEngine {
         ) {
             Ok((seq, done)) => {
                 if done {
-                    seq.finish(sid, &self.load_stats);
+                    seq.finish(&self.load_stats);
                     if let Some(qb) = self.mlx_batched_driver() {
                         let _ = qb.remove_seq(sid);
                     }
@@ -4099,7 +4100,7 @@ impl InferenceEngine {
                     eprintln!("[mlx batched] seq {id}: client disconnected — dropped");
                     to_remove.push(id);
                 } else if last {
-                    seq.finish(id, &self.load_stats);
+                    seq.finish(&self.load_stats);
                     to_remove.push(id);
                 }
             }
@@ -4432,7 +4433,7 @@ pub(crate) struct ActiveSeqState {
 impl ActiveSeqState {
     /// End-to-end throughput includes this stream's prefill and time sharing
     /// the scheduler. Only a delivered terminal event counts as a completion.
-    fn finish(&self, id: u64, stats: &ServerLoadStats) {
+    fn finish(&self, stats: &ServerLoadStats) {
         let tokens = self.generated.len();
         if !self.token_tx.deliver(StreamEvent::Done {
             prompt_tokens: self.prompt_tokens,
@@ -4442,20 +4443,7 @@ impl ActiveSeqState {
         }) {
             return;
         }
-        let seconds = self.started_at.elapsed().as_secs_f64();
-        let rate = if seconds > 0.0 {
-            tokens as f64 / seconds
-        } else {
-            0.0
-        };
-        stats.record(self.prompt_tokens.into(), tokens as u64, rate);
-        // The desktop counts either this line or the optional SSE timing.
-        if std::env::var("LUMEN_STREAM_TIMING").is_err() {
-            eprintln!(
-                "[mlx batched] seq {id} done: {tokens} tokens in {:.1} ms ({rate:.2} tok/s)",
-                seconds * 1000.0
-            );
-        }
+        stats.record_elapsed(self.prompt_tokens, tokens as u32, self.started_at);
     }
 
     /// The finish reason of a sequence the scheduler is retiring. Batched
@@ -5740,14 +5728,14 @@ mod finish_reason_mapping {
             prompt_tokens: 4,
             eos_tokens: vec![2],
         };
-        seq.finish(1, &stats);
+        seq.finish(&stats);
         stats.set_active_seqs(1);
         assert_eq!(stats.snapshot().active_seqs, Some(1));
         seq.max_new = 8;
         seq.generated.push(2);
-        seq.finish(2, &stats);
+        seq.finish(&stats);
         drop(rx);
-        seq.finish(3, &stats);
+        seq.finish(&stats);
         stats.set_active_seqs(0);
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.active_seqs, Some(0));

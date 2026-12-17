@@ -37,6 +37,7 @@ pub struct ServerLoadStats {
 impl ServerLoadStats {
     /// Build a fresh shared accumulator anchored at "now".
     pub fn new_arc(model_id: impl Into<String>) -> Arc<Self> {
+        eprintln!("[lumen-metrics] v1");
         Arc::new(Self {
             start_instant: Instant::now(),
             model_id: model_id.into(),
@@ -55,8 +56,17 @@ impl ServerLoadStats {
         self.active_seqs.store(count as u64, Ordering::Relaxed);
     }
 
-    /// Record one completed chat generation. Cheap (relaxed atomics) so it
-    /// is safe to call on the streaming done path. `tok_per_sec` may be 0.0
+    pub(crate) fn record_elapsed(&self, prompt: u32, generated: u32, started: Instant) {
+        let seconds = started.elapsed().as_secs_f64();
+        let rate = if seconds > 0.0 {
+            f64::from(generated) / seconds
+        } else {
+            0.0
+        };
+        self.record(prompt.into(), generated.into(), rate);
+    }
+
+    /// Record one completed generation. `tok_per_sec` may be 0.0
     /// when throughput is not measurable (e.g. a stop-sequence early break).
     pub fn record(&self, prompt_tokens: u64, gen_tokens: u64, tok_per_sec: f64) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -68,6 +78,7 @@ impl ServerLoadStats {
             let milli = (tok_per_sec * 1000.0).round() as u64;
             self.last_tok_per_sec_milli.store(milli, Ordering::Relaxed);
         }
+        eprintln!("[lumen-metrics] completion_tps={tok_per_sec:.3}");
     }
 
     /// Single engine writer. Emit changes only, independently of decode timings.

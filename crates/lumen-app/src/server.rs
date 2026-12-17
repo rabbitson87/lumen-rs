@@ -76,21 +76,11 @@ struct Inner {
     metrics: MetricsAccumulator,
 }
 
-/// Live decode metrics aggregated from server stderr. We extract numbers from
-/// the structured log lines lumen-server already emits (no extra HTTP endpoint
-/// needed — keeps the engine side flag-clean). Two patterns are parsed:
-///
-///   1. `[stream-timing] sse: ... steady_rate_recv=23.45tok/s ...`
-///      — emitted once per `/v1/chat/completions` request (chat.rs)
-///   2. `seq N done: M tokens in T ms (X.Y tok/s)`
-///      — emitted by the MlxQwen35Backend + Candle batched paths
-///
-/// Both signals feed an EMA-smoothed `tok_per_sec` + derived
-/// `ms_per_step = 1000 / tok_per_sec`. `request_times` keeps a sliding
-/// 60-second window of decode-finish timestamps for the requests/min
-/// counter.
+/// One completion per engine event. Older servers only emit backend/SSE timings.
+/// KV accounting is independent of either completion format.
 #[derive(Debug, Default)]
 struct MetricsAccumulator {
+    canonical: bool,
     kv_cache_bytes: Option<u64>,
     tok_per_sec_ema: Option<f64>,
     ms_per_step_ema: Option<f64>,
@@ -112,21 +102,46 @@ impl MetricsAccumulator {
             }
             return;
         }
-        if let Some(tps) = parse_tok_per_sec(line) {
-            // Reject obviously bogus values (parser collision).
-            if (0.1..=1000.0).contains(&tps) {
-                let next = match self.tok_per_sec_ema {
-                    Some(prev) => Self::EMA_ALPHA * tps + (1.0 - Self::EMA_ALPHA) * prev,
-                    None => tps,
-                };
-                self.tok_per_sec_ema = Some(next);
-                self.ms_per_step_ema = Some(1000.0 / next);
-
-                // Each tok/s emission ≈ one finished decode request. Stamp it.
-                let now = Instant::now();
-                self.request_times.push_back(now);
-                self.evict_old(now);
+        if line == "[lumen-metrics] v1" {
+            self.use_canonical();
+            return;
+        }
+        let tps = if let Some(raw) = line.strip_prefix("[lumen-metrics] completion_tps=") {
+            let Ok(tps) = raw.parse::<f64>() else {
+                return;
+            };
+            if !tps.is_finite() || tps < 0.0 {
+                return;
             }
+            self.use_canonical();
+            tps
+        } else if !self.canonical {
+            let Some(tps) = parse_tok_per_sec(line).filter(|v| (0.1..=1000.0).contains(v)) else {
+                return;
+            };
+            tps
+        } else {
+            return;
+        };
+        if tps > 0.0 {
+            let next = match self.tok_per_sec_ema {
+                Some(prev) => Self::EMA_ALPHA * tps + (1.0 - Self::EMA_ALPHA) * prev,
+                None => tps,
+            };
+            self.tok_per_sec_ema = Some(next);
+            self.ms_per_step_ema = Some(1000.0 / next);
+        }
+        let now = Instant::now();
+        self.request_times.push_back(now);
+        self.evict_old(now);
+    }
+
+    fn use_canonical(&mut self) {
+        if !self.canonical {
+            self.canonical = true;
+            self.request_times.clear();
+            self.tok_per_sec_ema = None;
+            self.ms_per_step_ema = None;
         }
     }
 
@@ -212,6 +227,41 @@ fn parse_tok_per_sec(line: &str) -> Option<f64> {
 #[cfg(test)]
 mod parse_tests {
     use super::{MetricsAccumulator, parse_tok_per_sec};
+
+    #[test]
+    fn engine_events_replace_legacy_timings_without_losing_kv_or_double_counting() {
+        let mut metrics = MetricsAccumulator::default();
+        metrics.observe("seq 1 done: 4 tokens in 100 ms (40.0 tok/s)");
+        assert_eq!(metrics.snapshot().requests_per_min, Some(1));
+        metrics.observe("[kv-cache] bytes=524288");
+        metrics.observe("[lumen-metrics] v1");
+        metrics.observe("seq 2 done: 4 tokens in 100 ms (40.0 tok/s)");
+        metrics.observe("[stream-timing] sse: steady_rate_recv=24.4tok/s");
+        assert_eq!(metrics.snapshot().requests_per_min, Some(0));
+        assert_eq!(metrics.snapshot().tokens_per_sec, None);
+        assert_eq!(metrics.snapshot().kv_cache_mb, Some(0.5));
+        metrics.observe("[lumen-metrics] completion_tps=15.125");
+        metrics.observe("[lumen-metrics] completion_tps=0.000");
+        metrics.observe("[lumen-metrics] v1");
+        metrics.observe("[kv-cache] bytes=0");
+        assert_eq!(metrics.snapshot().requests_per_min, Some(2));
+        assert_eq!(metrics.snapshot().tokens_per_sec, Some(15.125));
+        assert_eq!(metrics.snapshot().kv_cache_mb, Some(0.0));
+    }
+
+    #[test]
+    fn only_valid_completion_rates_switch_the_protocol_without_a_header() {
+        let mut metrics = MetricsAccumulator::default();
+        for rate in ["-1", "inf", "NaN", "1.0 extra", ""] {
+            metrics.observe(&format!("[lumen-metrics] completion_tps={rate}"));
+        }
+        metrics.observe("[stream-timing] sse: steady_rate_recv=24.4tok/s");
+        assert_eq!(metrics.snapshot().requests_per_min, Some(1));
+        metrics.observe("[lumen-metrics] completion_tps=0.000");
+        metrics.observe("[stream-timing] sse: steady_rate_recv=24.4tok/s");
+        assert_eq!(metrics.snapshot().requests_per_min, Some(1));
+        assert_eq!(metrics.snapshot().tokens_per_sec, None);
+    }
 
     #[test]
     fn kv_updates_are_exact_and_never_count_as_requests() {
