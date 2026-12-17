@@ -3024,6 +3024,7 @@ dependencies = [
  "anyhow",
  "directories",
  "libc",
+ "lumen-core",
  "nix",
  "reqwest",
  "serde",

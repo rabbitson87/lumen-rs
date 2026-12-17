@@ -1,6 +1,7 @@
 //! One model-specific budget for the preview, saved configuration and server launch.
 use crate::config::{ManualContext, PersistentConfig, QuantKvMode};
-use crate::{flash_next, models, sysinfo};
+use crate::{catalog::ModelFamily, flash_next, models, sysinfo};
+use lumen_core::context::ContextWindow;
 use serde::Serialize;
 use serde_json::Value;
 use std::fs;
@@ -8,8 +9,13 @@ use std::fs;
 const GIB: u64 = 1 << 30;
 const CACHE_GB: usize = 2;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct MemoryPlan {
+    pub supports_batch: bool,
+    pub output_uses_remaining_context: bool,
+    /// A dedicated planner already owns the budget and context at launch.
+    pub dedicated: bool,
+    pub exceeds_budget: bool,
     pub budget_gb: usize,
     pub effective_budget_bytes: u64,
     pub cache_bytes: u64,
@@ -22,6 +28,83 @@ pub struct MemoryPlan {
     pub prompt_tokens: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Qwen35,
+    Gemma4,
+    Inkling2,
+    FlashNext,
+}
+
+impl Family {
+    fn resident(model_type: &str) -> Option<Self> {
+        match model_type {
+            t if t.starts_with("qwen3_5") => Some(Self::Qwen35),
+            t if t.starts_with("gemma4") => Some(Self::Gemma4),
+            t if t.starts_with("inkling2") => Some(Self::Inkling2),
+            _ => None,
+        }
+    }
+
+    fn supports_batch(self) -> bool {
+        self != Self::Inkling2
+    }
+
+    fn snapshots(self) -> bool {
+        matches!(self, Self::Qwen35 | Self::Gemma4)
+    }
+}
+
+/// Manual settings and overrides bypass the budget preview, but not the
+/// backend's scheduling constraints. Prefer catalog data when available.
+pub(crate) fn supports_batch(dir: &std::path::Path, catalog: Option<ModelFamily>) -> Option<bool> {
+    let family = match catalog {
+        Some(ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe) => Family::Qwen35,
+        Some(ModelFamily::Gemma4) => Family::Gemma4,
+        Some(ModelFamily::Inkling2) => Family::Inkling2,
+        Some(ModelFamily::Qwen4Exp) => Family::FlashNext,
+        Some(ModelFamily::Qwen25) => return None,
+        None => {
+            let config: Value =
+                serde_json::from_slice(&fs::read(dir.join("config.json")).ok()?).ok()?;
+            let text = config.get("text_config").unwrap_or(&config);
+            Family::resident(text["model_type"].as_str()?)?
+        }
+    };
+    Some(family.supports_batch())
+}
+
+enum ModelProfile {
+    Resident(Geometry),
+    Streamed(flash_next::Build),
+}
+
+impl ModelProfile {
+    fn preview(self, cfg: &PersistentConfig, budget_gb: usize, ram: u64) -> MemoryPlan {
+        match self {
+            Self::Resident(g) => plan(cfg, g, budget_gb, ram),
+            Self::Streamed(build) => streamed_plan(cfg, build, ram),
+        }
+    }
+}
+
+impl MemoryPlan {
+    fn with_window(mut self, cfg: &PersistentConfig, family: Family, tokens: u64) -> Self {
+        let output = cfg.context.default_max_tokens as usize;
+        let context = if tokens >= 512 || family == Family::FlashNext {
+            tokens as usize
+        } else {
+            0
+        };
+        self.context_tokens = context;
+        self.prompt_tokens = ContextWindow::new(context).prompt_capacity(output);
+        self.output_uses_remaining_context = context > 0 && (output == 0 || output >= context);
+        self.supports_batch = family.supports_batch();
+        self.dedicated = family == Family::FlashNext;
+        self
+    }
+}
+
 struct Geometry {
     weights: u64,
     limit: u64,
@@ -30,7 +113,7 @@ struct Geometry {
     window: u64,
     heads: u64,
     chunk: u64,
-    inkling: bool,
+    family: Family,
 }
 
 fn positive(v: &Value) -> Option<u64> {
@@ -51,9 +134,9 @@ fn geometry(cfg: &PersistentConfig, id: &str, text: &Value, disk: u64) -> Option
     let heads = positive(&text["num_attention_heads"])?;
     let dim = positive(&text["head_dim"])?;
     let kv_heads = positive(&text["num_key_value_heads"])?;
-    let family = text["model_type"].as_str()?;
-    let inkling = family.starts_with("inkling2");
-    let gemma = family.starts_with("gemma4");
+    let family = Family::resident(text["model_type"].as_str()?)?;
+    let inkling = family == Family::Inkling2;
+    let gemma = family == Family::Gemma4;
     let mut global_dim = dim;
     let mut global_heads = kv_heads;
     let mut local_dim = dim;
@@ -81,7 +164,7 @@ fn geometry(cfg: &PersistentConfig, id: &str, text: &Value, disk: u64) -> Option
         local_heads = positive(&text["swa_num_key_value_heads"])?;
         window = positive(&text["sliding_window_size"])?;
         ((layers + (end - start) * repeat).checked_sub(local)?, local)
-    } else if gemma || family.starts_with("qwen3_5") {
+    } else {
         let full = if let Some(types) = text["layer_types"].as_array() {
             if types.len() as u64 != layers {
                 return None;
@@ -99,8 +182,6 @@ fn geometry(cfg: &PersistentConfig, id: &str, text: &Value, disk: u64) -> Option
             window = window.max(cfg.context.sliding as u64);
         }
         (full, if gemma { layers - full } else { 0 })
-    } else {
-        return None;
     };
     let env = &cfg.env_overrides;
     // Auto can take the dense path. Only credit explicitly enabled affine storage.
@@ -115,7 +196,7 @@ fn geometry(cfg: &PersistentConfig, id: &str, text: &Value, disk: u64) -> Option
     let elems = global_dim.checked_mul(global_heads)?;
     let row = if quant {
         elems.checked_mul(bits)?.div_ceil(8) + 4 * (elems / group)
-    } else if family.starts_with("qwen3_5") && !default_on(cfg, "LUMEN_MLX_KV_BF16") {
+    } else if family == Family::Qwen35 && !default_on(cfg, "LUMEN_MLX_KV_BF16") {
         elems.checked_mul(4)?
     } else {
         elems.checked_mul(2)?
@@ -167,11 +248,11 @@ fn geometry(cfg: &PersistentConfig, id: &str, text: &Value, disk: u64) -> Option
         window,
         heads,
         chunk,
-        inkling,
+        family,
     })
 }
 
-fn sessions(cfg: &PersistentConfig, inkling: bool) -> u64 {
+fn sessions(cfg: &PersistentConfig, family: Family) -> u64 {
     let env = &cfg.env_overrides;
     let enabled = |s: &String| {
         matches!(
@@ -183,7 +264,7 @@ fn sessions(cfg: &PersistentConfig, inkling: bool) -> u64 {
         || cfg.advanced.batched_engine || env.get("LUMEN_MLX_SERVER_MODE").is_some_and(enabled),
         enabled,
     );
-    if inkling || !batch {
+    if !family.supports_batch() || !batch {
         return 1;
     }
     env.get("LUMEN_MLX_BATCH_MAX")
@@ -202,8 +283,8 @@ fn plan(cfg: &PersistentConfig, g: Geometry, budget_gb: usize, ram: u64) -> Memo
     let effective = flash_next::usable_bytes(ram, Some((budget_gb as u64).saturating_mul(GIB)));
     let cache = CACHE_GB as u64 * GIB;
     let free = effective.saturating_sub(g.weights).saturating_sub(cache);
-    let sessions = sessions(cfg, g.inkling);
-    let snapshot = !g.inkling && default_on(cfg, "LUMEN_MLX_PREFIX_CACHE");
+    let sessions = sessions(cfg, g.family);
+    let snapshot = g.family.snapshots() && default_on(cfg, "LUMEN_MLX_PREFIX_CACHE");
     let copies = sessions * if snapshot { 2 } else { 1 };
     // One prefill at a time, but each concurrent decode owns its own KV.
     // Reserve the score matrix and bounded windows before sizing full attention.
@@ -212,7 +293,7 @@ fn plan(cfg: &PersistentConfig, g: Geometry, budget_gb: usize, ram: u64) -> Memo
             .heads
             .saturating_mul(g.chunk.min(tokens))
             .saturating_mul(tokens);
-        if g.inkling {
+        if g.family == Family::Inkling2 {
             scores.min(1 << 29) * 2 + 1_350_000_000
         } else {
             scores.saturating_mul(4)
@@ -234,32 +315,69 @@ fn plan(cfg: &PersistentConfig, g: Geometry, budget_gb: usize, ram: u64) -> Memo
             high = mid - 1;
         }
     }
-    let output = u64::from(cfg.context.default_max_tokens).max(1);
-    // Inkling's reply_budget clamps the requested output to the space after
-    // the prompt. A saved whole-window ceiling leaves one token at maximum
-    // input, provided the window meets the UI's minimum usable context.
-    let output = if g.inkling && low >= 512 && output >= low {
-        1
-    } else {
-        output
-    };
-    let context = if low > output { low } else { 0 };
-    let prompt = context.saturating_sub(output);
     MemoryPlan {
         budget_gb,
         effective_budget_bytes: effective,
         cache_bytes: cache,
         weights_bytes: g.weights,
-        overhead_bytes: overhead(context),
-        kv_bytes: free.saturating_sub(overhead(context)),
+        overhead_bytes: overhead(low),
+        kv_bytes: free.saturating_sub(overhead(low)),
         bytes_per_token: g.kv,
         sessions,
-        context_tokens: context as usize,
-        prompt_tokens: prompt as usize,
+        ..Default::default()
     }
+    .with_window(cfg, g.family, low)
 }
 
-/// None means that a different planner or explicit controls own these settings.
+fn streamed_plan(cfg: &PersistentConfig, build: flash_next::Build, ram: u64) -> MemoryPlan {
+    let launch = flash_next::launch_plan(cfg, ram, build);
+    let budget_gb = cfg.server.memory_limit_gb.unwrap_or(32);
+    let effective = flash_next::usable_bytes(ram, launch.memory_limit);
+    let p = flash_next::plan_memory(build, effective, launch.chunk, launch.ctx_tokens);
+    let overhead = p
+        .reserve
+        .saturating_sub(p.ctx_tokens * flash_next::KV_BYTES_PER_TOKEN);
+    let bytes = flash_next::KV_BYTES_PER_TOKEN
+        * if default_on(cfg, "LUMEN_QWEN4_KV_BF16") {
+            1
+        } else {
+            2
+        };
+    // The runner lowers an explicit pool to what fits, tolerating half a
+    // decimal GB of rounding. The streamed weights themselves stay on disk.
+    let fit = effective
+        .saturating_sub(build.trunk_bytes)
+        .saturating_sub(overhead)
+        .saturating_sub(p.ctx_tokens * bytes);
+    let pool = cfg
+        .flash_next
+        .expert_cache_gb
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|gb| ((gb * 100.0).round() * 10_000_000.0) as u64)
+        .filter(|&n| n <= fit.saturating_add(500_000_000))
+        .unwrap_or(fit)
+        .max(build.pool_floor());
+    let available = effective
+        .saturating_sub(build.trunk_bytes)
+        .saturating_sub(pool)
+        .saturating_sub(overhead);
+    let sessions = sessions(cfg, Family::FlashNext);
+    MemoryPlan {
+        exceeds_budget: p.ctx_tokens > available / bytes / sessions,
+        budget_gb,
+        effective_budget_bytes: effective,
+        cache_bytes: pool,
+        weights_bytes: build.trunk_bytes,
+        overhead_bytes: overhead,
+        kv_bytes: available,
+        bytes_per_token: bytes,
+        sessions,
+        ..Default::default()
+    }
+    .with_window(cfg, Family::FlashNext, p.ctx_tokens)
+}
+
+/// None means an unsupported model or explicit controls own these settings.
 pub fn preview(cfg: &PersistentConfig, budget: Option<usize>) -> Option<MemoryPlan> {
     // Installed RAM is invariant across slider input events.
     static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -270,7 +388,6 @@ fn preview_with_ram(cfg: &PersistentConfig, budget: Option<usize>, ram: u64) -> 
     let id = cfg.active_model.as_deref()?;
     if cfg.active_image_model.is_some()
         || cfg.server.disable_wired_limit
-        || flash_next::is_flash_next_id(id)
         || cfg.server.local_model_dir.is_some()
         || [
             "LUMEN_DISABLE_WIRED_LIMIT",
@@ -290,6 +407,26 @@ fn preview_with_ram(cfg: &PersistentConfig, budget: Option<usize>, ram: u64) -> 
         return None;
     }
     let dir = models::selected_weights_dir(&cfg.models_dir, id)?;
+    let budget = budget
+        .or(cfg.server.memory_limit_gb)
+        .unwrap_or_else(|| sysinfo::ram_defaults((ram / GIB) as usize).memory_limit_gb);
+    if flash_next::is_flash_next_id(id) {
+        if cfg.env_overrides.contains_key("LUMEN_MOE_EXPERT_CACHE_GB")
+            || cfg.env_overrides.contains_key("LUMEN_QWEN35_PREFILL_CHUNK")
+            || cfg
+                .flash_next
+                .prefill_chunk
+                .is_some_and(|n| u64::from(n) > flash_next::MAX_CONTEXT)
+            || cfg
+                .flash_next
+                .max_prompt_tokens
+                .is_some_and(|n| u64::from(n) > flash_next::MAX_CONTEXT)
+        {
+            return None;
+        }
+        let build = flash_next::Build::of_installed(cfg, &dir);
+        return Some(ModelProfile::Streamed(build).preview(cfg, budget, ram));
+    }
     let config: Value = serde_json::from_slice(&fs::read(dir.join("config.json")).ok()?).ok()?;
     // Follow individual HF shard links, never walk other snapshots or count blobs twice.
     let mut disk = 0u64;
@@ -300,10 +437,7 @@ fn preview_with_ram(cfg: &PersistentConfig, budget: Option<usize>, ram: u64) -> 
         }
     }
     let g = geometry(cfg, id, config.get("text_config").unwrap_or(&config), disk)?;
-    let budget = budget
-        .or(cfg.server.memory_limit_gb)
-        .unwrap_or_else(|| sysinfo::ram_defaults((ram / GIB) as usize).memory_limit_gb);
-    Some(plan(cfg, g, budget, ram))
+    Some(ModelProfile::Resident(g).preview(cfg, budget, ram))
 }
 
 pub fn sync(cfg: &mut PersistentConfig) -> Option<MemoryPlan> {
@@ -316,7 +450,7 @@ pub fn sync(cfg: &mut PersistentConfig) -> Option<MemoryPlan> {
 }
 
 fn apply(cfg: &mut PersistentConfig, plan: Option<MemoryPlan>) -> Option<MemoryPlan> {
-    let Some(p) = plan else {
+    let Some(p) = plan.filter(|p| !p.dedicated) else {
         if let Some(manual) = cfg.manual_context.take() {
             cfg.context.max = manual.max;
             cfg.context.prefill = manual.prefill;
@@ -399,7 +533,9 @@ mod tests {
         cfg.quant.bits = 4;
         assert!(calc(&cfg, 16).context_tokens > multi.context_tokens);
         cfg.context.default_max_tokens = u32::MAX;
-        assert_eq!(calc(&cfg, 16).context_tokens, 0);
+        let whole = calc(&cfg, 16);
+        assert!(whole.output_uses_remaining_context);
+        assert_eq!(whole.prompt_tokens + 1, whole.context_tokens);
     }
 
     #[test]
@@ -446,6 +582,10 @@ mod tests {
         let first = apply(&mut cfg, p).unwrap();
         assert_eq!(first.context_tokens, cfg.context.max);
         cfg.env_overrides
+            .insert("LUMEN_MAX_CTX".into(), "8192".into());
+        assert!(preview_with_ram(&cfg, None, 36 * GIB).is_none());
+        cfg.env_overrides.clear();
+        cfg.env_overrides
             .insert("LUMEN_MLX_KV_BF16".into(), "0".into());
         let full = preview_with_ram(&cfg, None, 36 * GIB).unwrap();
         assert_eq!(full.bytes_per_token, 2 * first.bytes_per_token);
@@ -470,6 +610,87 @@ mod tests {
         assert_eq!(cfg.server.wired_limit_gb, Some(11));
         assert_eq!(cfg.server.memory_limit_gb, Some(12));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn every_profile_shares_the_output_ceiling_and_capability_contract() {
+        let mut cfg = PersistentConfig::default();
+        let qwen: Value = serde_json::from_str(include_str!(
+            "../../lumen-mlx/tests/fixtures/qwen3_5_moe_config.json"
+        ))
+        .unwrap();
+        let inkling: Value = serde_json::from_str(include_str!(
+            "../../lumen-mlx/tests/fixtures/inkling2_loop/config.json"
+        ))
+        .unwrap();
+        let dense = json!({
+            "model_type": "qwen3_5_text", "num_hidden_layers": 64,
+            "num_attention_heads": 24, "num_key_value_heads": 4,
+            "head_dim": 256, "full_attention_interval": 4, "max_position_embeddings": 262144
+        });
+        for output in [0, 2048, u32::MAX] {
+            cfg.context.default_max_tokens = output;
+            let profiles = [
+                (ModelProfile::Resident(gemma(&cfg)), ModelFamily::Gemma4),
+                (
+                    ModelProfile::Resident(
+                        geometry(&cfg, "qwen3.6-35b", &qwen["text_config"], GIB).unwrap(),
+                    ),
+                    ModelFamily::Qwen35Moe,
+                ),
+                (
+                    ModelProfile::Resident(geometry(&cfg, "qwen3.8-27b", &dense, GIB).unwrap()),
+                    ModelFamily::Qwen35Dense,
+                ),
+                (
+                    ModelProfile::Resident(
+                        geometry(&cfg, "inkling2", &inkling["text_config"], GIB).unwrap(),
+                    ),
+                    ModelFamily::Inkling2,
+                ),
+                (
+                    ModelProfile::Streamed(flash_next::Build::MIXED),
+                    ModelFamily::Qwen4Exp,
+                ),
+            ];
+            for (profile, family) in profiles {
+                let p = profile.preview(&cfg, 36, 64 * GIB);
+                assert!(p.context_tokens > 2048);
+                assert_eq!(p.output_uses_remaining_context, output != 2048);
+                assert_eq!(
+                    p.context_tokens - p.prompt_tokens,
+                    if output == 2048 { 2048 } else { 1 }
+                );
+                assert_eq!(
+                    Some(p.supports_batch),
+                    supports_batch(std::path::Path::new(""), Some(family))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_preview_preserves_launch_controls_and_exposes_shortfall() {
+        let mut cfg = PersistentConfig::default();
+        cfg.flash_next.expert_cache_gb = Some(6.0);
+        cfg.flash_next.max_prompt_tokens = Some(32_768);
+        cfg.server.memory_limit_gb = None;
+        cfg.context.max = 16_384;
+        let before = toml::to_string(&cfg).unwrap();
+        let build = flash_next::Build::MIXED;
+        let p = ModelProfile::Streamed(build).preview(&cfg, 54, 64 * GIB);
+        assert_eq!(p.budget_gb, 32);
+        assert_eq!(p.effective_budget_bytes, 32 * GIB);
+        assert!(p.dedicated && !p.exceeds_budget);
+        assert_eq!(p.weights_bytes, build.trunk_bytes);
+        assert_eq!(p.cache_bytes, 6_000_000_000);
+        assert_eq!(p.context_tokens, cfg.context.max);
+        assert!(apply(&mut cfg, Some(p)).is_none());
+        assert_eq!(toml::to_string(&cfg).unwrap(), before);
+        cfg.server.memory_limit_gb = Some(2);
+        let tight = streamed_plan(&cfg, build, 36 * GIB);
+        assert!(tight.exceeds_budget);
+        assert_eq!(tight.context_tokens, cfg.context.max);
     }
 
     #[test]

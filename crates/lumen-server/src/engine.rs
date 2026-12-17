@@ -4,6 +4,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::load_stats::ServerLoadStats;
 use crate::types::*;
 use anyhow::Result;
+use lumen_core::context::ContextWindow;
 use lumen_mlx::SamplingOverrides;
 use lumen_mlx::chat_io::{
     AssistantToolCall, BackendStreamEvent, ChatTurn, ParsedResponse, ParsedToolCall,
@@ -167,10 +168,10 @@ impl ModelBackend {
             ),
         };
         match res {
-            Ok(ids) => ids.len() as u32,
+            Ok(ids) => token_count(ids.len()),
             Err(_) => {
                 let chars: usize = messages.iter().map(|(_, c)| c.len()).sum();
-                ((chars as u32) / 4).max(1)
+                token_count(chars / 4).max(1)
             }
         }
     }
@@ -206,10 +207,10 @@ impl ModelBackend {
             ),
         };
         match res {
-            Ok(ids) => ids.len() as u32,
+            Ok(ids) => token_count(ids.len()),
             Err(_) => {
                 let chars: usize = turns.iter().map(turn_text_len).sum();
-                ((chars as u32) / 4).max(1)
+                token_count(chars / 4).max(1)
             }
         }
     }
@@ -222,7 +223,7 @@ impl ModelBackend {
     /// Header-only, so this stays cheap even for a request we then reject.
     fn image_prompt_tokens(&self, images: &[Vec<Vec<u8>>]) -> u32 {
         match self {
-            Self::Mlx(m) => m.image_prompt_tokens(images) as u32,
+            Self::Mlx(m) => token_count(m.image_prompt_tokens(images)),
         }
     }
 
@@ -232,7 +233,7 @@ impl ModelBackend {
     /// regardless of `LUMEN_MAX_PROMPT_TOKENS`.
     fn max_context(&self) -> Option<u32> {
         match self {
-            Self::Mlx(m) => m.max_context().map(|c| c as u32),
+            Self::Mlx(m) => m.max_context().map(token_count),
         }
     }
 
@@ -704,8 +705,9 @@ impl InferenceEngine {
                 &tool_choice,
                 structured_output,
             ),
-        } + image_tokens;
-        guard_prompt_fits(&mut self.backend, prompt_tokens_guard)?;
+        }
+        .saturating_add(image_tokens);
+        let max_new = guard_prompt_fits(&mut self.backend, prompt_tokens_guard, req.max_tokens)?;
         // Wall-clock around the full generation for the `/v1/loads` last
         // tok/s gauge. Backend `GenerateStats` carries a finer decode-only
         // rate, but it is not threaded back here; this end-to-end rate is the
@@ -718,7 +720,7 @@ impl InferenceEngine {
             self.backend.chat_from_history_with_images(
                 turns,
                 images.as_deref().unwrap_or_default(),
-                req.max_tokens,
+                max_new,
                 req.temperature,
                 req.top_p,
                 &ov,
@@ -732,7 +734,7 @@ impl InferenceEngine {
             self.backend.chat_with_images(
                 &messages,
                 images.as_deref().unwrap_or_default(),
-                req.max_tokens,
+                max_new,
                 req.temperature,
                 req.top_p,
                 &ov,
@@ -857,16 +859,16 @@ impl InferenceEngine {
     pub fn completion(&mut self, req: &CompletionRequest) -> Result<CompletionResponse> {
         let _tokenize = TokenizeSpan::begin(&self.backend, "completion");
         let input_ids = self.backend.encode(&req.prompt)?;
-        let prompt_tokens = input_ids.len() as u32;
+        let prompt_tokens = token_count(input_ids.len());
         // The same pre-prefill reject every chat surface makes. This one never
         // had it, so a raw prompt of any size went straight to prefill.
-        guard_prompt_fits(&mut self.backend, prompt_tokens)?;
+        let max_new = guard_prompt_fits(&mut self.backend, prompt_tokens, req.max_tokens)?;
 
         let ov = req.sampling_overrides();
         let gen_started = Instant::now();
         let output_ids = self.backend.generate(
             &input_ids,
-            req.max_tokens,
+            max_new,
             req.temperature,
             req.top_p,
             &ov,
@@ -879,7 +881,7 @@ impl InferenceEngine {
         let trimmed = trim_at_stop(&mut text, &ov.stop).is_some();
         // This path returns token ids, so the cause is read off them with the
         // same rule the chat loops use.
-        let stop = StopCause::after_decode(&output_ids, req.max_tokens, self.backend.eos_tokens());
+        let stop = StopCause::after_decode(&output_ids, max_new, self.backend.eos_tokens());
         let finish_reason = FinishReason::resolve(stop, false, trimmed).openai_str();
 
         self.load_stats
@@ -979,19 +981,22 @@ impl InferenceEngine {
             let kept = lumen_mlx::chat_io::strip_client_meta_wrappers_indexed(&mut turns);
             let turn_images: Vec<Vec<Vec<u8>>> =
                 kept.iter().map(|&i| turn_images[i].clone()).collect();
-            prompt_tokens = self.backend.count_history_prompt_tokens(
-                &turns,
-                anthropic_thinking,
-                &ov,
-                &tools_owned,
-                &tool_choice,
-                false,
-            ) + image_tokens;
-            guard_prompt_fits(&mut self.backend, prompt_tokens)?;
+            prompt_tokens = self
+                .backend
+                .count_history_prompt_tokens(
+                    &turns,
+                    anthropic_thinking,
+                    &ov,
+                    &tools_owned,
+                    &tool_choice,
+                    false,
+                )
+                .saturating_add(image_tokens);
+            let max_new = guard_prompt_fits(&mut self.backend, prompt_tokens, req.max_tokens)?;
             self.backend.chat_from_history_with_images(
                 &turns,
                 &turn_images,
-                req.max_tokens,
+                max_new,
                 req.temperature,
                 req.top_p,
                 &ov,
@@ -1003,21 +1008,24 @@ impl InferenceEngine {
                 None,
             )?
         } else {
-            prompt_tokens = self.backend.count_chat_prompt_tokens(
-                &messages,
-                anthropic_thinking,
-                &ov,
-                &tools_owned,
-                &tool_choice,
-                false,
-            ) + image_tokens;
-            guard_prompt_fits(&mut self.backend, prompt_tokens)?;
+            prompt_tokens = self
+                .backend
+                .count_chat_prompt_tokens(
+                    &messages,
+                    anthropic_thinking,
+                    &ov,
+                    &tools_owned,
+                    &tool_choice,
+                    false,
+                )
+                .saturating_add(image_tokens);
+            let max_new = guard_prompt_fits(&mut self.backend, prompt_tokens, req.max_tokens)?;
             // With no image attached this is the plain text path over the
             // flat messages built above.
             self.backend.chat_with_images(
                 &messages,
                 images.as_deref().unwrap_or_default(),
-                req.max_tokens,
+                max_new,
                 req.temperature,
                 req.top_p,
                 &ov,
@@ -1161,10 +1169,13 @@ impl InferenceEngine {
                 &tool_choice,
                 response_schema.is_some(),
             ),
-        } + images
-            .as_deref()
-            .map(|i| self.backend.image_prompt_tokens(i))
-            .unwrap_or(0);
+        }
+        .saturating_add(
+            images
+                .as_deref()
+                .map(|i| self.backend.image_prompt_tokens(i))
+                .unwrap_or(0),
+        );
         let prompt_bytes: usize = messages.iter().map(|(_, c)| c.len()).sum();
         eprintln!(
             "[chat-stream] msgs={} prompt_bytes={} prompt_tokens={} max_tokens={} thinking={} structured={}",
@@ -1176,29 +1187,9 @@ impl InferenceEngine {
             needs_structured,
         );
 
-        // chunked prefill
-        // is back with sliding-window-aware mask construction
-        // (`make_attention_mask_for_layer_chunked`). Cap protects against
-        // runaway KV growth from misbehaving clients while letting normal
-        // long-context (≤32K) requests flow.
-        //
-        // Prompt-size REJECTION cap (distinct from the per-step *chunk size*).
-        // Chunked prefill (`forward_chunked`) bounds activation memory, so this
-        // is a safety rail against runaway prompts, NOT a hard chunking limit —
-        // raise it to serve longer contexts. Precedence:
-        //   `LUMEN_MAX_PROMPT_TOKENS` (clear name) → `LUMEN_PREFILL_CHUNK`
-        //   (legacy; the desktop CONTEXT card still emits it) → 32K default.
-        // NOTE: this is a *reject* cap, not a sliding context window. Dropping
-        // old turns to fit (true context-shift) needs token access inside the
-        // backend (the engine only has a token *count* here) — tracked
-        // separately; for now an over-cap prompt is rejected with guidance.
-        if let Err(e) = guard_prompt_fits(&mut self.backend, prompt_tokens) {
-            let _ = token_tx.deliver(StreamEvent::Error(e.to_string()));
+        let Some(max_new) = self.admit_stream(prompt_tokens, req.max_tokens, token_tx) else {
             return;
-        }
-        // Admitted: the route waits for this (or the refusal above) before it
-        // writes the stream's head, so a refusal can still be an HTTP error.
-        let _ = token_tx.deliver(StreamEvent::Start { prompt_tokens });
+        };
 
         // Phase 1.5: when prior assistant tool_calls or role:"tool" are
         // in the request, dispatch through chat_streaming_from_history
@@ -1279,7 +1270,7 @@ impl InferenceEngine {
             self.backend.chat_streaming_from_history_with_images(
                 turns,
                 images.as_deref().unwrap_or_default(),
-                req.max_tokens,
+                max_new,
                 req.temperature,
                 req.top_p,
                 &ov,
@@ -1340,7 +1331,7 @@ impl InferenceEngine {
             self.backend.chat_streaming_with_images(
                 &messages,
                 images.as_deref().unwrap_or_default(),
-                req.max_tokens,
+                max_new,
                 req.temperature,
                 req.top_p,
                 &ov,
@@ -1424,20 +1415,23 @@ impl InferenceEngine {
         }
     }
 
-    /// The context guard, then `message_start`. `message_start` carries
-    /// `input_tokens` and goes out before the first token, so the count has to
-    /// travel ahead of decode rather than with `Done` — and after the guard, so
-    /// a rejected request emits `error` and no `message_start` at all. `false`
-    /// means rejected (the error is already sent).
-    fn admit_anthropic_stream(&mut self, prompt_tokens: u32, token_tx: &StreamTx) -> bool {
-        // Prompt-size reject cap — guard the prefill from an uncaught Metal
-        // OOM that would crash the server process.
-        if let Err(e) = guard_prompt_fits(&mut self.backend, prompt_tokens) {
-            let _ = token_tx.deliver(StreamEvent::Error(e.to_string()));
-            return false;
+    /// Admit a stream before sending Start so refusals can still be HTTP errors.
+    fn admit_stream(
+        &mut self,
+        prompt_tokens: u32,
+        requested: usize,
+        token_tx: &StreamTx,
+    ) -> Option<usize> {
+        match guard_prompt_fits(&mut self.backend, prompt_tokens, requested) {
+            Ok(limit) => {
+                let _ = token_tx.deliver(StreamEvent::Start { prompt_tokens });
+                Some(limit)
+            }
+            Err(e) => {
+                let _ = token_tx.deliver(StreamEvent::Error(e.to_string()));
+                None
+            }
         }
-        let _ = token_tx.deliver(StreamEvent::Start { prompt_tokens });
-        true
     }
 
     /// Handle a streaming Anthropic messages request.
@@ -1482,7 +1476,7 @@ impl InferenceEngine {
 
         // Counted in each branch from what that branch decodes — a tool-history
         // request from its turns, which only exist once the branch has built
-        // them — then guarded and announced (`admit_anthropic_stream`).
+        // them — then guarded and announced (`admit_stream`).
         let image_tokens = images
             .as_deref()
             .map(|i| self.backend.image_prompt_tokens(i))
@@ -1533,22 +1527,25 @@ impl InferenceEngine {
             let kept = lumen_mlx::chat_io::strip_client_meta_wrappers_indexed(&mut turns);
             let turn_images: Vec<Vec<Vec<u8>>> =
                 kept.iter().map(|&i| turn_images[i].clone()).collect();
-            prompt_tokens = self.backend.count_history_prompt_tokens(
-                &turns,
-                anthropic_thinking,
-                &ov,
-                &tools_owned,
-                &tool_choice,
-                false,
-            ) + image_tokens;
-            if !self.admit_anthropic_stream(prompt_tokens, token_tx) {
+            prompt_tokens = self
+                .backend
+                .count_history_prompt_tokens(
+                    &turns,
+                    anthropic_thinking,
+                    &ov,
+                    &tools_owned,
+                    &tool_choice,
+                    false,
+                )
+                .saturating_add(image_tokens);
+            let Some(max_new) = self.admit_stream(prompt_tokens, req.max_tokens, token_tx) else {
                 return;
-            }
+            };
             let on_event = anthropic_stream_sink(token_tx, &mut stops, &mut tool_stream);
             self.backend.chat_streaming_from_history_with_images(
                 &turns,
                 &turn_images,
-                req.max_tokens,
+                max_new,
                 req.temperature,
                 req.top_p,
                 &ov,
@@ -1561,24 +1558,27 @@ impl InferenceEngine {
                 on_event,
             )
         } else {
-            prompt_tokens = self.backend.count_chat_prompt_tokens(
-                &messages,
-                anthropic_thinking,
-                &ov,
-                &tools_owned,
-                &tool_choice,
-                false,
-            ) + image_tokens;
-            if !self.admit_anthropic_stream(prompt_tokens, token_tx) {
+            prompt_tokens = self
+                .backend
+                .count_chat_prompt_tokens(
+                    &messages,
+                    anthropic_thinking,
+                    &ov,
+                    &tools_owned,
+                    &tool_choice,
+                    false,
+                )
+                .saturating_add(image_tokens);
+            let Some(max_new) = self.admit_stream(prompt_tokens, req.max_tokens, token_tx) else {
                 return;
-            }
+            };
             let on_event = anthropic_stream_sink(token_tx, &mut stops, &mut tool_stream);
             let thinking =
                 req.enable_thinking_with_backend_default(self.backend.is_reasoning_first_family());
             self.backend.chat_streaming_with_images(
                 &messages,
                 images.as_deref().unwrap_or_default(),
-                req.max_tokens,
+                max_new,
                 req.temperature,
                 req.top_p,
                 &ov,
@@ -1761,7 +1761,7 @@ fn count_tokens(backend: &ModelBackend, text: &str) -> u32 {
         return 0;
     }
     match backend.encode(text) {
-        Ok(ids) => ids.len() as u32,
+        Ok(ids) => token_count(ids.len()),
         Err(_) => ((text.len() as u32) / 4).max(1),
     }
 }
@@ -1799,6 +1799,11 @@ fn resolve_explicit_prompt_cap() -> Option<u32> {
         .filter(|&n| n > 0)
 }
 
+fn token_count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Reserve at least one token for decoding, independently of the prompt-only cap.
 /// Pure helper for [`effective_prompt_cap_for`]: combines an optional explicit
 /// `LUMEN_MAX_PROMPT_TOKENS` cap with the backend's `max_context()`.
 ///
@@ -1807,7 +1812,7 @@ fn compute_effective_prompt_cap(
     explicit_cap: Option<u32>,
     max_ctx: Option<u32>,
 ) -> (u32, Option<u32>) {
-    match (explicit_cap, max_ctx) {
+    match (explicit_cap, max_ctx.map(|n| n.saturating_sub(1))) {
         (Some(cap), Some(mc)) => (cap.min(mc), Some(cap)),
         (Some(cap), None) => (cap, Some(cap)),
         (None, Some(mc)) => (mc, None),
@@ -1835,23 +1840,32 @@ fn effective_prompt_cap_for(backend: &ModelBackend) -> (u32, Option<u32>, Option
 /// emits a single parseable `[mlx-guard] PROMPT_REJECTED ...` stderr line that
 /// the desktop app watches for to pop the "prompt too large" modal, and returns
 /// an `Err` whose message explains the cause + the fix.
-fn guard_prompt_fits(backend: &mut ModelBackend, prompt_tokens: u32) -> Result<()> {
+fn guard_prompt_fits(
+    backend: &mut ModelBackend,
+    prompt_tokens: u32,
+    requested: usize,
+) -> Result<usize> {
     let (effective, operator_cap, max_ctx) = effective_prompt_cap_for(backend);
     if prompt_tokens > effective {
         // The count guard would refuse without ever asking the memory side.
         // Ask it anyway: the hint tells the operator what the machine can
         // actually hold, not just that the cap was hit.
         let memory_max = memory_max_tokens(backend, prompt_tokens);
-        return refuse_oversized_prompt(
-            prompt_tokens,
-            effective,
-            operator_cap,
-            max_ctx,
-            memory_max,
-        );
+        refuse_oversized_prompt(prompt_tokens, effective, operator_cap, max_ctx, memory_max)?;
     }
+    let limit = match max_ctx {
+        Some(ctx) => {
+            let room =
+                ContextWindow::new(ctx as usize).reply_limit(prompt_tokens as usize, requested);
+            if room == 0 {
+                return Err(anyhow::anyhow!("model context has no space for a reply"));
+            }
+            room
+        }
+        None => requested,
+    };
     let Some(peak) = backend.prefill_peak(prompt_tokens) else {
-        return Ok(());
+        return Ok(limit);
     };
     let peak = measured_after_shedding(peak, |how, overage| {
         backend
@@ -1859,7 +1873,8 @@ fn guard_prompt_fits(backend: &mut ModelBackend, prompt_tokens: u32) -> Result<(
             .then(|| backend.prefill_peak(prompt_tokens))
             .flatten()
     });
-    refuse_prefill_past_working_set(prompt_tokens, peak)
+    refuse_prefill_past_working_set(prompt_tokens, peak)?;
+    Ok(limit)
 }
 
 /// Most steps one prompt may let go of before it is refused: a backend holds a handful of
@@ -1990,35 +2005,20 @@ fn refuse_oversized_prompt(
         "[mlx-guard] PROMPT_REJECTED prompt_tokens={prompt_tokens} effective_cap={effective} \
          max_ctx={max_ctx_field} prompt_cap={prompt_cap_field}"
     );
-    // Bound by max_ctx (not the operator cap) → the real fix is to shrink the
-    // prompt or, only if memory allows, raise LUMEN_MAX_CTX. Bound by the
-    // operator cap → raising LUMEN_MAX_PROMPT_TOKENS (memory permitting) works.
-    // Both equal → either may be the binding one (Flash-Next plans its context
-    // from the prompt cap), so name both.
+    // Flash-Next can derive its entire window from the prompt cap. Name
+    // both settings when they match or share the same usable input limit.
     let hint = match (max_ctx, operator_cap) {
-        (Some(mc), Some(cap)) if mc == cap => format!(
-            " The limit is {mc} tokens: the lower of the model context (LUMEN_MAX_CTX) \
-             and the server prompt cap (LUMEN_MAX_PROMPT_TOKENS). Trim the prompt, or \
-             raise the cap(s) only if there is enough RAM for the longer prefill."
+        (Some(mc), Some(cap)) if mc == cap || mc.saturating_sub(1) == cap => format!(
+            " The {mc}-token model context (LUMEN_MAX_CTX) reserves one token for a reply, \
+             leaving {effective} input tokens. The server prompt cap (LUMEN_MAX_PROMPT_TOKENS) \
+             is {cap}. Trim the prompt or raise the limits only if memory allows."
         ),
-        (Some(mc), None) => format!(
-            " The model context is capped at {mc} tokens (LUMEN_MAX_CTX). \
-             Trim the prompt/conversation, or raise LUMEN_MAX_CTX only if there is \
-             enough memory to prefill it (raising it past what the GPU can hold just \
-             re-triggers the out-of-memory crash)."
+        (Some(mc), cap) if cap.is_none_or(|n| mc < n) => format!(
+            " The {mc}-token model context (LUMEN_MAX_CTX) reserves one token for a reply, \
+             leaving {effective} input tokens. Trim the prompt or raise LUMEN_MAX_CTX \
+             only if memory allows."
         ),
-        (Some(mc), Some(cap)) if mc < cap => format!(
-            " The model context is capped at {mc} tokens (LUMEN_MAX_CTX). \
-             Trim the prompt/conversation, or raise LUMEN_MAX_CTX only if there is \
-             enough memory to prefill it (raising it past what the GPU can hold just \
-             re-triggers the out-of-memory crash)."
-        ),
-        (_, Some(cap)) => format!(
-            " Server prompt cap is {cap} tokens (LUMEN_MAX_PROMPT_TOKENS). \
-             Trim the prompt, or raise the cap only if there is enough RAM for the \
-             longer prefill."
-        ),
-        (None, None) => format!(
+        _ => format!(
             " Server prompt cap is {effective} tokens (LUMEN_MAX_PROMPT_TOKENS). \
              Trim the prompt, or raise the cap only if there is enough RAM for the \
              longer prefill."
@@ -4175,13 +4175,14 @@ impl InferenceEngine {
             let prompt_ids = qb.build_chat_input(&msg_pairs, thinking, None)?;
             (prompt_ids, qb.eos_tokens().to_vec())
         };
-        let prompt_tokens = prompt_ids.len() as u32;
+        let prompt_tokens = token_count(prompt_ids.len());
         // The sequential path's context guard and admission. Without the guard
         // an over-cap prompt went straight into prefill here.
-        guard_prompt_fits(&mut self.backend, prompt_tokens)?;
+        let limit = guard_prompt_fits(&mut self.backend, prompt_tokens, max_tokens)?;
         let _ = token_tx.deliver(StreamEvent::Start { prompt_tokens });
         let qb = self.mlx_batched_driver().ok_or_else(driver_missing)?;
-        let max_new = if max_tokens == 0 { 256 } else { max_tokens };
+        // Only a backend with no declared context can return the unlimited sentinel.
+        let max_new = if limit == 0 { 256 } else { limit };
 
         let t_prefill = std::time::Instant::now();
         let (first_tok, position) = qb
@@ -5494,11 +5495,24 @@ mod prompt_refusal_status {
     use crate::types::inference_error_status;
 
     #[test]
+    fn prompt_only_limit_does_not_consume_reply_room() {
+        let window = super::ContextWindow::new(100);
+        let (cap, operator) = compute_effective_prompt_cap(Some(60), Some(100));
+        assert!(refuse_oversized_prompt(60, cap, operator, Some(100), None).is_ok());
+        assert_eq!(window.reply_limit(60, usize::MAX), 40);
+        let (cap, operator) = compute_effective_prompt_cap(None, Some(100));
+        let err = refuse_oversized_prompt(100, cap, operator, Some(100), None).unwrap_err();
+        assert_eq!(inference_error_status(&err), 400);
+        assert_eq!(window.reply_limit(99, 0), 1);
+        assert_eq!(super::token_count(usize::MAX), u32::MAX);
+    }
+
+    #[test]
     fn context_limit_governs_prompt_cap_unless_explicit_cap_is_set() {
         // Without explicit LUMEN_MAX_PROMPT_TOKENS, max_context alone governs.
         assert_eq!(
             compute_effective_prompt_cap(None, Some(131_072)),
-            (131_072, None)
+            (131_071, None)
         );
         // Explicit cap lowers max_context, never raises it.
         assert_eq!(
@@ -5507,7 +5521,7 @@ mod prompt_refusal_status {
         );
         assert_eq!(
             compute_effective_prompt_cap(Some(262_144), Some(131_072)),
-            (131_072, Some(262_144))
+            (131_071, Some(262_144))
         );
         // Backend with no declared max_context falls back to 16K unless overridden.
         assert_eq!(
@@ -5535,16 +5549,19 @@ mod prompt_refusal_status {
 
     #[test]
     fn an_equal_context_and_cap_name_both_knobs() {
-        let refused =
-            refuse_oversized_prompt(9, 8, Some(8), Some(8), None).expect_err("over the cap");
-        let text = refused.to_string();
-        assert!(text.contains("LUMEN_MAX_CTX") && text.contains("LUMEN_MAX_PROMPT_TOKENS"));
+        for cap in [7, 8] {
+            let text = refuse_oversized_prompt(8, 7, Some(cap), Some(8), None)
+                .expect_err("no room for a reply")
+                .to_string();
+            assert!(text.contains("LUMEN_MAX_CTX") && text.contains("LUMEN_MAX_PROMPT_TOKENS"));
+            assert!(text.contains("leaving 7 input tokens"));
+        }
         // Only one of them binds otherwise: that one is named.
-        let ctx = refuse_oversized_prompt(9, 8, Some(16), Some(8), None)
+        let ctx = refuse_oversized_prompt(9, 7, Some(16), Some(8), None)
             .unwrap_err()
             .to_string();
         assert!(ctx.contains("LUMEN_MAX_CTX") && !ctx.contains("LUMEN_MAX_PROMPT_TOKENS"));
-        let ctx_only = refuse_oversized_prompt(9, 8, None, Some(8), None)
+        let ctx_only = refuse_oversized_prompt(9, 7, None, Some(8), None)
             .unwrap_err()
             .to_string();
         assert!(

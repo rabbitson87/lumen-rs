@@ -44,6 +44,10 @@ export interface QuantConfig {
 }
 
 export interface MemoryPlan {
+  supports_batch: boolean;
+  output_uses_remaining_context: boolean;
+  dedicated: boolean;
+  exceeds_budget: boolean;
   budget_gb: number;
   effective_budget_bytes: number;
   weights_bytes: number;
@@ -140,6 +144,7 @@ export interface PersistentConfig {
 }
 
 export interface ModelEntry {
+  supports_batch: boolean | null;
   id: string;
   path: string;
   size_bytes: number;

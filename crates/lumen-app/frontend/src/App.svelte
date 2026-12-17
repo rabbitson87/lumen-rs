@@ -743,20 +743,19 @@
   let planError = $state("");
   let planSaveError = $state("");
   let savingPlan = $state(false);
-  const automatic = $derived(!!config?.context.auto_memory && (!!plan || planPending || !!planError));
-  const flexibleReply = $derived(!planPending && plan && plan.context_tokens > 0 &&
-    (config?.context.default_max_tokens ?? 0) >= plan.context_tokens);
+  const dedicated = $derived(!!plan?.dedicated);
+  const automatic = $derived(!dedicated && !!config?.context.auto_memory && (!!plan || planPending || !!planError));
+  const flexibleReply = $derived(!planPending && plan?.output_uses_remaining_context);
   const insufficient = $derived(automatic && plan?.context_tokens === 0);
   const blockedByPlan = $derived(savingPlan || (config?.context.auto_memory &&
     (planPending || insufficient || draftBudget != null)));
-  const inkling = $derived(/inkling[-_ ]?2/i.test(config?.active_model ?? "") ||
-    catalog.recommended.some(m => m.id === config?.active_model && m.family === "inkling2"));
+  const supportsBatch = $derived((planPending ? undefined : plan?.supports_batch) ?? activeModel?.supports_batch ?? true);
   const overrides = $derived(config?.env_overrides ?? {});
   const batchOverride = $derived(overrides.LUMEN_MLX_BATCH_DECODE ??
     (/^(1|on|yes|true)$/i.test(overrides.LUMEN_MLX_SERVER_MODE?.trim() ?? "") ? "1" : undefined));
   const widthOverride = $derived(overrides.LUMEN_MLX_BATCH_MAX ??
     (config?.advanced.mlx_batch_max == null ? overrides.PAGED_MAX_BATCH : undefined));
-  const parallel = $derived(!inkling && (batchOverride != null
+  const parallel = $derived(supportsBatch && (batchOverride != null
     ? /^(1|on|yes|true)$/i.test(batchOverride.trim()) : !!config?.advanced.batched_engine));
 
   // Each save returns a fresh config, including quantization and scheduler changes.
@@ -1355,7 +1354,7 @@
       <div class="min-w-0">
         <div class="flex items-center gap-3">
           <h2 class="font-semibold text-[15px]">{t("memory.title")}</h2>
-          {#if !simple}
+          {#if !simple && !dedicated}
             <label class="flex gap-2 items-center text-[13px]">
               <input type="checkbox" class="accent-accent" checked={config.context.auto_memory}
                 disabled={busy} onchange={(e) => {
@@ -1366,13 +1365,16 @@
               {t("memory.auto")}
             </label>
           {/if}
-          {#if automatic && plan}
+          {#if (automatic || dedicated) && plan}
             <span class="ml-auto text-[12px] text-accent font-semibold" title={t("memory.contextHint")}>
               {planPending ? "…" : fill(t("memory.tokens"), { count: plan.context_tokens.toLocaleString() })}
             </span>
           {/if}
         </div>
-        {#if automatic && plan}
+        {#if (automatic || dedicated) && plan}
+          {#if dedicated}
+            <button class="link my-2" onclick={() => showTab("tuning")}>{t("memory.streamed")} →</button>
+          {:else}
           <div class="flex items-center gap-2 my-2">
             <input type="range" class="flex-1 min-w-0 accent-accent" min="1" max={maxBudget} step="1"
               aria-label={t("memory.title")} value={budget} disabled={busy}
@@ -1384,12 +1386,13 @@
               onchange={(e) => commitBudget(e.currentTarget)}/>
             <span class="dim text-[13px]">GiB</span>
           </div>
+          {/if}
           <div class="text-[12px] flex flex-wrap items-center gap-x-3" aria-live="polite">
             {#if planPending}
               <span class="dim">{t("memory.checking")}</span>
             {:else}
               <span class="dim">{t("memory.weights")} {(plan.weights_bytes / gib).toFixed(1)} GiB</span>
-              <span class="dim">{t("memory.cache")} {plan.cache_bytes / gib} GiB</span>
+              <span class="dim">{dedicated ? t("memory.pool") : t("memory.cache")} {dedicated ? (plan.cache_bytes / gib).toFixed(1) : plan.cache_bytes / gib} GiB</span>
               <span class="dim">{t("memory.overhead")} {(plan.overhead_bytes / gib).toFixed(1)} GiB</span>
               <span class="text-accent">{t("memory.kv")} {(plan.kv_bytes / gib).toFixed(2)} GiB</span>
               {#if plan.prompt_tokens > 0}
@@ -1403,6 +1406,8 @@
           </div>
           {#if insufficient && !planPending}
             <p class="text-warn text-[13px]" role="alert">{t("memory.low")}</p>
+          {:else if plan.exceeds_budget && !planPending}
+            <p class="text-warn text-[13px]" role="alert">{t("memory.streamedWarning")}</p>
           {/if}
         {:else if planPending}
           <p class="dim mt-2">{t("memory.checking")}</p>
@@ -1421,7 +1426,7 @@
           <label class="flex items-center gap-3 text-[15px] font-semibold">
             {t("memory.parallel")}
             <input class="startup" type="checkbox" role="switch" checked={parallel}
-              disabled={busy || inkling || batchOverride != null} onchange={(e) => setParallel(e.currentTarget)}/>
+              disabled={busy || !supportsBatch || batchOverride != null} onchange={(e) => setParallel(e.currentTarget)}/>
           </label>
           {#if parallel}
             <input class="!w-20 !py-1" type="number" min="1" max="32" step="1" placeholder="8"
@@ -1430,8 +1435,8 @@
           {/if}
         </div>
         <p class="text-[12px] text-text-dim mt-1">
-          {#if inkling}
-            {t("memory.inkling")}
+          {#if !supportsBatch}
+            {t("memory.singleOnly")}
           {:else if parallel}
             {planPending ? "…" : fill(t("memory.split"), {
               count: plan?.sessions ?? widthOverride ?? config.advanced.mlx_batch_max ?? 8,
@@ -1439,7 +1444,7 @@
           {:else}
             {t("memory.serial")}
           {/if}
-          {#if !inkling && (batchOverride != null || widthOverride != null)} {t("memory.override")}{/if}
+          {#if supportsBatch && (batchOverride != null || widthOverride != null)} {t("memory.override")}{/if}
         </p>
         <details class="text-[12px] mt-1">
           <summary class="text-accent cursor-pointer">{t("memory.eligible")}</summary>

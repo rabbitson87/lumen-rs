@@ -1318,8 +1318,7 @@ fn pick(
 /// fills the context ends there as a length cut, not past `max_context` where the caches grow
 /// without a bound.
 fn reply_budget(max_context: usize, prompt_len: usize, asked: usize) -> usize {
-    let room = max_context.saturating_sub(prompt_len);
-    if asked == 0 { room } else { asked.min(room) }
+    lumen_core::context::ContextWindow::new(max_context).reply_limit(prompt_len, asked)
 }
 
 /// `turns` with each run of tool results in the order of the calls they answer, and `images` (the

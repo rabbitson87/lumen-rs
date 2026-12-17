@@ -23,6 +23,8 @@ pub struct ModelEntry {
     /// user can flip a debug toggle to see everything.
     #[serde(default)]
     pub supported: bool,
+    #[serde(default)]
+    pub supports_batch: Option<bool>,
     /// Catalog label if matched (e.g., "Qwen 2.5 — 1.5B Instruct"). `None`
     /// means unsupported / unknown.
     #[serde(default)]
@@ -217,6 +219,7 @@ fn scan_hf_hub_cache(catalog: &Catalog) -> Result<Vec<ModelEntry>> {
         let rec = catalog.find_recommended(&id);
         let local_sha = read_sha_marker(&snap);
         out.push(ModelEntry {
+            supports_batch: crate::memory_plan::supports_batch(&snap, rec.map(|r| r.family)),
             id,
             path,
             size_bytes,
@@ -316,6 +319,7 @@ pub fn scan_local(models_dir: &Path, catalog: &Catalog) -> Result<Vec<ModelEntry
         let rec = catalog.find_recommended(&id);
         let local_sha = read_sha_marker(&scan_dir);
         out.push(ModelEntry {
+            supports_batch: crate::memory_plan::supports_batch(&scan_dir, rec.map(|r| r.family)),
             id,
             path,
             size_bytes,

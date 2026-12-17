@@ -6,6 +6,7 @@ mod binfile;
 pub mod bitpack;
 pub mod compressor;
 pub mod config;
+pub mod context;
 pub mod dry;
 pub mod lloyd_max;
 pub mod qjl;
