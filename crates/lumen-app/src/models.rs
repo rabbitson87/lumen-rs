@@ -244,6 +244,10 @@ pub enum Qwen4Layout {
 pub fn qwen4_layout(dir: &Path) -> Option<Qwen4Layout> {
     let config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
+    qwen4_config_layout(&config)
+}
+
+pub(crate) fn qwen4_config_layout(config: &serde_json::Value) -> Option<Qwen4Layout> {
     if config["model_type"] != "qwen4_moe" {
         return None;
     }
@@ -421,6 +425,21 @@ pub fn scan_local(models_dir: &Path, catalog: &Catalog) -> Result<Vec<ModelEntry
 /// Returns `None` on any I/O / parse error so the caller can fall back to
 /// presence-only checks.
 fn expected_safetensors_size(path: &Path) -> Option<u64> {
+    let (header_len, json) = safetensors_header(path)?;
+    let mut max_end = 0;
+    for (key, v) in json.as_object()? {
+        if key != "__metadata__" {
+            let offsets = v.get("data_offsets")?.as_array()?;
+            if offsets.len() != 2 {
+                return None;
+            }
+            max_end = max_end.max(offsets[1].as_u64()?);
+        }
+    }
+    (8 + header_len).checked_add(max_end)
+}
+
+pub(crate) fn safetensors_header(path: &Path) -> Option<(u64, serde_json::Value)> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
     let mut header_len_buf = [0u8; 8];
@@ -434,24 +453,7 @@ fn expected_safetensors_size(path: &Path) -> Option<u64> {
     }
     let mut header_buf = vec![0u8; header_len as usize];
     f.read_exact(&mut header_buf).ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&header_buf).ok()?;
-    let obj = json.as_object()?;
-    let mut max_end: u64 = 0;
-    for (key, v) in obj {
-        // `__metadata__` is an opaque string-keyed dict, not a tensor.
-        if key == "__metadata__" {
-            continue;
-        }
-        let offsets = v.get("data_offsets")?.as_array()?;
-        if offsets.len() != 2 {
-            return None;
-        }
-        let end = offsets[1].as_u64()?;
-        if end > max_end {
-            max_end = end;
-        }
-    }
-    Some(8 + header_len + max_end)
+    Some((header_len, serde_json::from_slice(&header_buf).ok()?))
 }
 
 /// Verify every shard referenced by `model.safetensors.index.json` is

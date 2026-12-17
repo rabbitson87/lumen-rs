@@ -1132,10 +1132,20 @@ fn apply_env(
         // The shared runner plans its expert pool around the longest prompt.
         // Keep manual limits and don't import another model's expert settings.
         if cfg.context.auto_memory && !cfg.env_overrides.contains_key("LUMEN_PREFILL_CHUNK") {
-            cmd.env(
-                "LUMEN_MAX_PROMPT_TOKENS",
-                flash_next::default_prompt_tokens(cfg, device).to_string(),
-            );
+            if let Some(plan) = crate::memory_plan::preview_with_ram(cfg, None, device)
+                && let Some(pool) = plan.expert_pool_bytes
+            {
+                cmd.env("LUMEN_MAX_PROMPT_TOKENS", plan.context_tokens.to_string());
+                cmd.env(
+                    "LUMEN_MOE_EXPERT_CACHE_GB",
+                    format!("{:.9}", pool as f64 / 1e9),
+                );
+            } else {
+                cmd.env(
+                    "LUMEN_MAX_PROMPT_TOKENS",
+                    flash_next::default_prompt_tokens(cfg, device).to_string(),
+                );
+            }
         }
     } else if flash_next::is_flash_next_id(model_id) {
         let typed = cfg.flash_next.env();

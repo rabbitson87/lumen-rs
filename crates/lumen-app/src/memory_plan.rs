@@ -9,9 +9,12 @@ use std::fs;
 
 const GIB: u64 = 1 << 30;
 const CACHE_GB: usize = 2;
+mod qwen4;
 
 #[derive(Debug, Default, Serialize)]
 pub struct MemoryPlan {
+    #[serde(skip)]
+    pub(crate) expert_pool_bytes: Option<u64>,
     pub supports_batch: bool,
     pub output_uses_remaining_context: bool,
     /// A dedicated planner already owns the budget and context at launch.
@@ -34,6 +37,7 @@ enum Family {
     Qwen35,
     Gemma4,
     Inkling2,
+    Qwen4,
     FlashNext,
 }
 
@@ -406,7 +410,7 @@ pub fn preview(cfg: &PersistentConfig, budget: Option<usize>) -> Option<MemoryPl
     )
 }
 
-fn preview_with_ram(
+pub(crate) fn preview_with_ram(
     cfg: &PersistentConfig,
     budget: Option<usize>,
     device: impl Into<DeviceMemory>,
@@ -437,6 +441,10 @@ fn preview_with_ram(
     let budget = budget
         .or(cfg.server.memory_limit_gb)
         .unwrap_or_else(|| sysinfo::ram_defaults((ram.ram / GIB) as usize).memory_limit_gb);
+    let config: Value = serde_json::from_slice(&fs::read(dir.join("config.json")).ok()?).ok()?;
+    if models::qwen4_config_layout(&config) == Some(models::Qwen4Layout::Converted) {
+        return qwen4::plan(cfg, &dir, &config["text_config"], budget, ram);
+    }
     if flash_next::is_flash_next_id(id) {
         if cfg.env_overrides.contains_key("LUMEN_MOE_EXPERT_CACHE_GB")
             || cfg.env_overrides.contains_key("LUMEN_QWEN35_PREFILL_CHUNK")
@@ -454,7 +462,6 @@ fn preview_with_ram(
         let build = flash_next::Build::of_installed(cfg, &dir);
         return Some(ModelProfile::Streamed(build).preview(cfg, budget, ram));
     }
-    let config: Value = serde_json::from_slice(&fs::read(dir.join("config.json")).ok()?).ok()?;
     // Follow individual HF shard links, never walk other snapshots or count blobs twice.
     let mut disk = 0u64;
     for entry in fs::read_dir(dir).ok()? {
@@ -516,6 +523,80 @@ mod tests {
             "sliding_window":1024, "max_position_embeddings":262144
         });
         geometry(cfg, "test", &text, 10 * GIB).unwrap()
+    }
+
+    #[test]
+    fn qwen4_budget_counts_only_resident_weights_and_drives_launch() {
+        use crate::server::{ServeKind, launch_env_on};
+        let root = std::env::temp_dir().join(format!("lumen-4-plan-{}", std::process::id()));
+        let dir = root.join("local-q4");
+        fs::create_dir_all(&dir).unwrap();
+        let config = json!({
+            "model_type":"qwen4_moe", "language_model_only":true, "lumen_layout":"qwen4_moe_affine_v1",
+            "quantization":{"mode":"affine","bits":4,"group_size":64},
+            "text_config":{"model_type":"qwen4_moe_text","output_gate_type":"sigmoid","eos_token_id":7,
+                "num_hidden_layers":4,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],
+                "num_key_value_heads":2,"head_dim":256,"indexer_head_dim":128,"num_attention_heads":16,
+                "linear_num_value_heads":32,"linear_num_key_heads":16,"linear_key_head_dim":128,
+                "linear_value_head_dim":128,"linear_conv_kernel_dim":4,"max_position_embeddings":1048576}
+        });
+        fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let header = json!({
+            "language_model.model.embed_tokens.weight":{"dtype":"U32","data_offsets":[0,64]},
+            "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight":{"dtype":"U32","data_offsets":[64,128]},
+            "language_model.lm_head.scales":{"dtype":"BF16","data_offsets":[128,160]},
+            "language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight":{"dtype":"U32","data_offsets":[160,160+4*GIB]}
+        }).to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        // A sparse file exercises a bank larger than the spare budget.
+        let shard = dir.join("model.safetensors");
+        fs::write(&shard, &bytes).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(shard)
+            .unwrap()
+            .set_len(bytes.len() as u64 + 160 + 4 * GIB)
+            .unwrap();
+        let mut cfg = PersistentConfig {
+            models_dir: root.clone(),
+            active_model: Some("local-q4".into()),
+            ..Default::default()
+        };
+        cfg.context.default_max_tokens = 0;
+        cfg.advanced.batched_engine = false;
+        let calculate = |c: &PersistentConfig, b| preview_with_ram(c, Some(b), 36 * GIB).unwrap();
+        let p = calculate(&cfg, 8);
+        assert!(p.context_tokens > calculate(&cfg, 7).context_tokens);
+        assert_eq!(p.weights_bytes, 2 * GIB + 64);
+        assert_eq!(p.cache_bytes, 2 * GIB);
+        assert_eq!(p.bytes_per_token, 2 * (2 * 2 * 256 + 128) * 2);
+        assert_eq!(calculate(&cfg, 1).context_tokens, 0);
+        assert!(calculate(&cfg, 6).context_tokens < p.context_tokens);
+        let context = p.context_tokens;
+        cfg.env_overrides
+            .insert("LUMEN_QWEN35_PREFILL_CHUNK".into(), "256".into());
+        assert!(calculate(&cfg, 8).context_tokens > context);
+        cfg.env_overrides.remove("LUMEN_QWEN35_PREFILL_CHUNK");
+        apply(&mut cfg, Some(p));
+        let env = launch_env_on(
+            &cfg,
+            &dir.to_string_lossy(),
+            Some(100 * GIB),
+            None,
+            ServeKind::Chat,
+            Some(36 * GIB),
+        );
+        assert_eq!(env["LUMEN_MAX_PROMPT_TOKENS"], context.to_string());
+        assert_eq!(env["LUMEN_MAX_CTX"], context.to_string());
+        assert!(env.contains_key("LUMEN_MOE_EXPERT_CACHE_GB"));
+        cfg.advanced.batched_engine = true;
+        cfg.advanced.mlx_batch_max = Some(4);
+        assert!(calculate(&cfg, 8).context_tokens < context);
+        cfg.env_overrides
+            .insert("LUMEN_MOE_EXPERT_CACHE_GB".into(), "5".into());
+        assert!(preview_with_ram(&cfg, Some(8), 36 * GIB).is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
