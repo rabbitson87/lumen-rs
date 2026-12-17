@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Lumen</title>
+  <path fill="#161922" d="
+    M 376 100 H 648
+    C 744 100 792 100 841 130
+    C 863 144 880 161 894 183
+    C 924 232 924 280 924 376
+    V 648
+    C 924 744 924 792 894 841
+    C 880 863 863 880 841 894
+    C 792 924 744 924 648 924
+    H 376
+    C 280 924 232 924 183 894
+    C 161 880 144 863 130 841
+    C 100 792 100 744 100 648
+    V 376
+    C 100 280 100 232 130 183
+    C 144 161 161 144 183 130
+    C 232 100 280 100 376 100 Z"/>
+  <svg x="192" y="192" width="640" height="640" viewBox="0 0 24 24"
+       fill="none" stroke="#7fb3ff" stroke-width="1.5">
+    <ellipse cx="12" cy="12" rx="4" ry="11"/>
+    <ellipse cx="12" cy="12" rx="4" ry="11" transform="rotate(45 12 12)"/>
+    <ellipse cx="12" cy="12" rx="4" ry="11" transform="rotate(90 12 12)"/>
+    <ellipse cx="12" cy="12" rx="4" ry="11" transform="rotate(135 12 12)"/>
+  </svg>
+</svg>

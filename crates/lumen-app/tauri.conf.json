@@ -31,7 +31,7 @@
     "active": true,
     "targets": ["app", "dmg"],
     "createUpdaterArtifacts": true,
-    "icon": [],
+    "icon": ["icons/icon.icns", "icons/icon.png"],
     "category": "DeveloperTool",
     "shortDescription": "Local LLM control plane",
     "longDescription": "Lumen is a desktop control plane for the lumen-server inference engine — model management, quantization settings, and server lifecycle in one dashboard.",
