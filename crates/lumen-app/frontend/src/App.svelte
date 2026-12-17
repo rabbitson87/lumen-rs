@@ -135,15 +135,35 @@
   let updateOpen = $state(false);
 
   const tabs = {
-    dashboard: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
     main: "m12 3 10 5-10 5L2 8z M2 12l10 5 10-5 M2 16l10 5 10-5",
     tuning: "M3 7h4m4 0h10M3 17h10m4 0h4 M7 5h4v4H7z M13 15h4v4h-4z",
     api: "m8 7-5 5 5 5m8-10 5 5-5 5M14 4l-4 16",
     debug: "M4 5h16v14H4z M7 9l3 3-3 3m6 0h4",
     language: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M3 12h18 M12 3q-8 9 0 18 8-9 0-18",
   };
-  type TopTab = keyof typeof tabs;
+  type TopTab = "dashboard" | keyof typeof tabs;
   let activeTab = $state<TopTab>("dashboard");
+  const simple = $derived(activeTab === "dashboard");
+
+  function showTab(tab: TopTab) {
+    if (tab === "dashboard") {
+      logsOpen = false;
+      envOpen = false;
+      updateOpen = false;
+    }
+    activeTab = tab;
+    window.scrollTo(0, 0);
+  }
+
+  function showDoctor(open: boolean) {
+    doctorOpen = open;
+    if (open) {
+      logsOpen = false;
+      envOpen = false;
+      updateOpen = false;
+    }
+  }
+
   // Memory calculator card (Tuning tab) — collapsed by default.
   let calcOpen = $state(false);
   // SvelteMap (not plain Map) so `.set()`/`.delete()` mutations trigger UI
@@ -576,9 +596,7 @@
       const r = await api.doctorRun();
       doctorReport = r;
       if (r.overall === "blocked" || r.overall === "degraded") {
-        doctorOpen = true;
-        logsOpen = false;
-        envOpen = false;
+        showDoctor(true);
       }
     } catch (e) {
       console.error("doctor run failed:", e);
@@ -1297,6 +1315,7 @@
 </script>
 
 <!-- ── Top bar ──────────────────────────────────────────────────── -->
+<div class="sticky top-0 z-10">
 <header class="flex items-center gap-4 px-4 py-2.5 bg-panel border-b border-border shrink-0">
   <div class="flex items-center gap-2 font-semibold text-xl tracking-tight">
     <svg width="26" height="26" viewBox="0 0 24 24" class="text-accent" aria-hidden="true">
@@ -1306,7 +1325,11 @@
     </svg>
     Lumen
   </div>
-  {#if activeTab !== "dashboard"}
+  <div class="mode-switch" role="group" aria-label={t("mode.label")}>
+    <button aria-pressed={simple} onclick={() => showTab("dashboard")}>{t("mode.simple")}</button>
+    <button aria-pressed={!simple} onclick={() => { if (simple) showTab("main"); }}>{t("mode.advanced")}</button>
+  </div>
+  {#if !simple}
   <div class="flex items-center gap-1.5">
     <span class="dot {status.state}"></span>
     <span class="mono">{t(`status.${status.state}`)}</span>
@@ -1332,7 +1355,7 @@
         >{statusAction.label}</button>
       {/if}
     {/if}
-    {#if memoryUsage && activeTab !== "dashboard"}
+    {#if memoryUsage && !simple}
       {@const usedGb = memoryUsage.used_bytes / 1024 ** 3}
       {@const totalGb = memoryUsage.total_bytes / 1024 ** 3}
       {@const pct = (usedGb / totalGb) * 100}
@@ -1359,13 +1382,7 @@
     {/if}
     <button
       class="inline-flex items-center gap-1.5 text-xs"
-      onclick={() => {
-        doctorOpen = !doctorOpen;
-        if (doctorOpen) {
-          logsOpen = false;
-          envOpen = false;
-        }
-      }}
+      onclick={() => showDoctor(!doctorOpen)}
       title={doctorReport ? `${doctorCounts.pass} pass · ${doctorCounts.warn} warn · ${doctorCounts.fail} fail` : "Run preflight checks"}
     >
       <span class={`w-2 h-2 rounded-full ${
@@ -1382,7 +1399,7 @@
         </span>
       {/if}
     </button>
-    {#if activeTab !== "dashboard"}
+    {#if !simple}
     <button
       class={status.state === "running" || status.state === "starting" ? "danger" : "primary"}
       onclick={toggleServer}
@@ -1404,11 +1421,12 @@
 </header>
 
 <!-- ── Tab bar (top-level grouping) ─────────────────────────────── -->
-<nav class="flex gap-1 px-4 bg-panel border-b border-border sticky top-0 z-9">
+{#if !simple}
+<nav class="flex gap-1 px-4 bg-panel border-b border-border">
   {#each Object.entries(tabs) as [tab, path]}
     <button
       aria-current={activeTab === tab ? "page" : undefined}
-      onclick={() => { activeTab = tab as TopTab; window.scrollTo(0, 0); }}
+      onclick={() => showTab(tab as TopTab)}
     >
       <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
         <path d={path}/>
@@ -1417,10 +1435,12 @@
     </button>
   {/each}
 </nav>
+{/if}
+</div>
 
 <!-- ── Card grid ───────────────────────────────────────────────── -->
 <main class={`grid gap-4 p-4.5 ${activeTab === "tuning" ? "grid-cols-6" : "grid-cols-3"}`}>
-  {#if activeTab === "dashboard"}
+  {#if simple}
     {@const setup = !running && !transitioning && needsModel}
     {@const canPick = noModelSelected && readyModels.length > 0}
     {@const ram = memoryUsage && memoryUsage.total_bytes > 0 ? memoryUsage : null}
@@ -1446,7 +1466,7 @@
           </p>
         </div>
         {#if running}
-          <button class="link" onclick={() => activeTab = "api"}>{t("home.connect")} →</button>
+          <button class="link" onclick={() => showTab("api")}>{t("home.connect")} →</button>
         {/if}
         <button
           class="launch" class:danger={running}
@@ -1454,7 +1474,7 @@
           onclick={() => {
             if (!setup) return toggleServer();
             if (canPick) openModelPicker();
-            else activeTab = "main";
+            else showTab("main");
           }}
         >
           {#if setup}
@@ -1495,7 +1515,7 @@
       <section class="{cardBase} min-w-0">
         <div class="flex items-center justify-between mb-4">
           <h2 class="text-lg font-semibold">{t("home.model")}</h2>
-          <button class="link" onclick={() => activeTab = "main"}>{t("home.manage")} →</button>
+          <button class="link" onclick={() => showTab("main")}>{t("home.manage")} →</button>
         </div>
         <label for="home-model" class="text-text-dim text-[13px]">{t(running ? "home.next" : "home.chat")}</label>
         <select id="home-model" class="mt-2" disabled={!config || !readyModels.length || savingStartup || switching || transitioning || serverBusy}
@@ -1521,7 +1541,7 @@
       <section class={cardBase}>
         <div class="flex items-center justify-between mb-2">
           <h2 class="text-lg font-semibold">{t("home.easy")}</h2>
-          <button class="link" onclick={() => activeTab = "tuning"}>{t("home.advanced")} →</button>
+          <button class="link" onclick={() => showTab("tuning")}>{t("home.advanced")} →</button>
         </div>
         {#each ["launchAtLogin", "autoStart"] as key}
           <label class="flex items-center justify-between gap-4 py-2 border-b border-border last:border-0 cursor-pointer">
@@ -2545,7 +2565,7 @@
         <button onclick={() => (oomError = null)}>{t("oom.action.dismiss")}</button>
         <button
           class="primary"
-          onclick={() => { activeTab = "tuning"; oomError = null; }}
+          onclick={() => { showTab("tuning"); oomError = null; }}
         >
           {t("oom.action.tuning")}
         </button>
@@ -2555,6 +2575,7 @@
 {/if}
 
 <!-- ── Footer panel: logs + env overrides ──────────────────────── -->
+{#if !simple || doctorOpen}
 <footer class="border-t border-border bg-panel flex flex-col fixed left-0 right-0 bottom-0 z-8">
   {#if logsOpen}
     <div
@@ -2607,6 +2628,9 @@
       <UpdatePanel serverRunning={status.state === "running" || status.state === "starting"} />
     </div>
   {/if}
+  {#if simple}
+    <button class="self-end" onclick={() => showDoctor(false)}>{t("action.close")}</button>
+  {:else}
   <div class="flex items-center h-9 shrink-0 border-t border-border bg-panel">
     <button
       class={`${footerTabBase} ${logsOpen ? footerTabActive : ""}`}
@@ -2637,14 +2661,7 @@
     </button>
     <button
       class={`${footerTabBase} ${doctorOpen ? footerTabActive : ""}`}
-      onclick={() => {
-        doctorOpen = !doctorOpen;
-        if (doctorOpen) {
-          logsOpen = false;
-          envOpen = false;
-          updateOpen = false;
-        }
-      }}
+      onclick={() => showDoctor(!doctorOpen)}
     >
       {t("footer.doctor")} {doctorOpen ? "▾" : "▸"}
       {#if doctorReport}
@@ -2667,9 +2684,32 @@
       {t("footer.update")} {updateOpen ? "▾" : "▸"}
     </button>
   </div>
+  {/if}
 </footer>
+{/if}
 
 <style>
+  .mode-switch {
+    display: inline-flex;
+    padding: 4px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .mode-switch button {
+    background: transparent;
+    border: 0;
+    color: var(--text-dim);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 4px 16px;
+  }
+  .mode-switch button:hover { color: var(--text); }
+  .mode-switch button[aria-pressed="true"] {
+    background: var(--panel-2);
+    color: var(--accent);
+  }
+
   nav button, button.link {
     display: inline-flex;
     align-items: center;

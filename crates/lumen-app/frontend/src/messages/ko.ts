@@ -4,7 +4,9 @@
  */
 export const ko: Record<string, string> = {
   // ── 탭바 ────────────────────────────────────────────────────────
-  "tabs.dashboard": "대시보드",
+  "mode.label": "화면 모드",
+  "mode.simple": "간편 모드",
+  "mode.advanced": "고급 모드",
   "home.running": "서버가 실행 중입니다",
   "home.stopped": "서버가 꺼져 있습니다",
   "home.crashed": "서버가 예기치 않게 종료되었습니다",

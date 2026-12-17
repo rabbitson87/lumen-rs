@@ -9,7 +9,9 @@
  */
 export const en: Record<string, string> = {
   // ── Tab bar ─────────────────────────────────────────────────────
-  "tabs.dashboard": "Dashboard",
+  "mode.label": "Interface mode",
+  "mode.simple": "Simple",
+  "mode.advanced": "Advanced",
   "home.running": "Server is running",
   "home.stopped": "Server is off",
   "home.crashed": "Server stopped unexpectedly",
