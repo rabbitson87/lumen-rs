@@ -1739,14 +1739,10 @@
     {@const ram = memoryUsage && memoryUsage.total_bytes > 0 ? memoryUsage : null}
     {@const pct = ram ? Math.round(100 * ram.used_bytes / ram.total_bytes) : 0}
     <div class="dashboard col-span-full grid grid-cols-2 gap-4 max-w-350 mx-auto w-full">
-      <section class="{cardBase} col-span-full flex items-center gap-6 min-h-34">
-        <svg class={running ? "text-ok" : status.state === "crashed" ? "text-err" : "text-accent"} width="80" height="80" viewBox="0 0 80 80" fill="none" stroke="currentColor" aria-hidden="true">
-          <circle cx="40" cy="40" r="38" stroke-dasharray="1 4" stroke-width="3"/>
-          <circle cx="40" cy="40" r="31" fill="currentColor" fill-opacity=".09" stroke-opacity=".25"/>
-          <path d="M40 24v16M31 29a15 15 0 1 0 18 0" stroke-width="3" stroke-linecap="round"/>
-        </svg>
+      <section class="{cardBase} col-span-full flex items-center gap-6 min-h-34" data-state={status.state}>
+        <span class="power-icon" aria-hidden="true"></span>
         <div class="min-w-0 flex-1">
-          <h1 class="text-[26px] font-semibold tracking-tight" data-state={status.state} aria-live="polite">{t("home." + status.state)}</h1>
+          <h1 class="text-[26px] font-semibold tracking-tight" aria-live="polite">{t("home." + status.state)}</h1>
           <p class="mt-1 text-text-dim truncate" title={status.last_error ?? status.model_id ?? ""}>
             {#if running}
               {status.model_id ?? "—"} · {status.host}:{status.port}
@@ -2983,7 +2979,7 @@
     main.simple { padding-block: 8px; }
     .dashboard { gap: 8px; }
     .dashboard > section { padding-block: 8px; }
-    .dashboard > section:first-child svg { width: 64px; height: 64px; }
+    .dashboard .power-icon { width: 64px; }
     .dashboard > section:last-child > label { padding-block: 4px; }
     .dashboard > section:nth-last-child(2) > div:first-child { margin-bottom: 4px; }
     .dashboard .gpu-row { margin-top: 4px; padding-top: 4px; }
@@ -2994,27 +2990,54 @@
     main.simple { padding-block: 4px; }
   }
 
-  h1[data-state="running"] { --status-color: var(--ok); }
-  h1[data-state="starting"] { --status-color: var(--accent); }
-  h1:is([data-state="running"], [data-state="starting"]) {
+  [data-state="running"] { --status-color: var(--ok); }
+  [data-state="starting"] { --status-color: var(--accent); }
+  [data-state="crashed"] { --status-color: var(--err); }
+  /* Keep the glyph upright while the color layer turns behind it. */
+  .power-icon {
+    flex: none;
+    width: 80px;
+    aspect-ratio: 1;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 80 80' fill='none' stroke='currentColor'%3E%3Ccircle cx='40' cy='40' r='38' stroke-dasharray='1 4' stroke-width='3'/%3E%3Ccircle cx='40' cy='40' r='31' fill='currentColor' fill-opacity='.09' stroke-opacity='.25'/%3E%3Cpath d='M40 24v16M31 29a15 15 0 1 0 18 0' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  }
+  .power-icon::before {
+    content: "";
+    display: block;
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    background: var(--status-color, var(--accent));
+  }
+  :is([data-state="running"], [data-state="starting"]) h1 {
     width: fit-content;
     color: var(--status-color);
   }
   @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
     @supports (background-clip: text) and (color: color-mix(in srgb, currentColor, white)) {
-      h1:is([data-state="running"], [data-state="starting"]) {
-        background-image: linear-gradient(90deg,
+      :is([data-state="running"], [data-state="starting"]) {
+        --status-cycle: 4s linear infinite;
+        --status-stops:
           var(--status-color) 0%,
           color-mix(in srgb, var(--status-color) 80%, var(--text)) 28%,
           color-mix(in srgb, var(--status-color) 25%, var(--text)) 46%,
           var(--status-color) 72%,
-          var(--status-color) 100%);
+          var(--status-color) 100%;
+      }
+      :is([data-state="running"], [data-state="starting"]) .power-icon::before {
+        background-image: conic-gradient(var(--status-stops));
+        animation: power-flow var(--status-cycle);
+      }
+      :is([data-state="running"], [data-state="starting"]) h1 {
+        background-image: linear-gradient(90deg, var(--status-stops));
         background-size: 200% 100%;
         background-clip: text;
         color: transparent;
-        animation: status-flow 4s linear infinite;
+        animation: status-flow var(--status-cycle);
       }
     }
+  }
+  @keyframes power-flow {
+    to { transform: rotate(1turn); }
   }
   @keyframes status-flow {
     to { background-position: -200% 0; }
