@@ -548,6 +548,38 @@
   let unlistenPack: (() => void) | undefined;
   let unlistenMeasure: (() => void) | undefined;
   let pollHandle: ReturnType<typeof setInterval> | undefined;
+  let polling = false;
+  let statusRevision = 0;
+
+  function applyStatus(next: ServerStatus) {
+    statusRevision++;
+    if (next.state !== "running" || next.pid !== status.pid) latestMetrics = emptyMetrics;
+    status = next;
+  }
+
+  async function readStatus(request: () => Promise<ServerStatus>) {
+    const revision = ++statusRevision;
+    const next = await request();
+    // A lifecycle event or a newer command supersedes an in-flight poll.
+    if (revision === statusRevision) applyStatus(next);
+  }
+
+  async function pollServer() {
+    if (polling || serverBusy) return;
+    polling = true;
+    try {
+      await readStatus(api.serverStatus);
+      const revision = statusRevision;
+      if (!serverBusy && status.state === "running") {
+        const sample = await api.serverMetrics();
+        if (statusRevision === revision) latestMetrics = sample;
+      }
+    } catch (e) {
+      console.error("Server status refresh failed", e);
+    } finally {
+      polling = false;
+    }
+  }
 
   onMount(async () => {
     config = await api.getConfig();
@@ -555,8 +587,8 @@
     // Background revision check — fire-and-forget so app boot isn't blocked
     // on HF Hub round-trip. Result drives the "Update available" UI state.
     refreshOutdated();
-    status = await api.serverStatus();
-    latestMetrics = await api.serverMetrics();
+    unlistenStatus = await onStatus(applyStatus);
+    await pollServer();
     typedEnvKeys = new Set(await api.typedEnvKeys());
     try {
       catalog = await api.getCatalog();
@@ -603,10 +635,6 @@
           };
         }
       }
-    });
-    unlistenStatus = await onStatus((s) => {
-      if (s.state !== "running" || s.pid !== status.pid) latestMetrics = emptyMetrics;
-      status = s;
     });
     unlistenDownload = await onDownload((p) => {
       const key = `${p.repo_id}/${p.file}`;
@@ -693,11 +721,7 @@
     }
 
     pollHandle = setInterval(async () => {
-      if (status.state === "running") {
-        const pid = status.pid;
-        const sample = await api.serverMetrics();
-        if (status.state === "running" && status.pid === pid) latestMetrics = sample;
-      }
+      void pollServer();
       try {
         memoryUsage = await api.getMemoryUsage();
       } catch {}
@@ -743,6 +767,7 @@
 
   // ── Mutators ─────────────────────────────────────────────────────
   const running = $derived(status.state === "running");
+  const canStop = $derived(running || status.state === "starting");
   const gib = 1024 ** 3;
   const savedBudget = $derived(config?.server.memory_limit_gb ?? systemInfo?.recommended.memory_limit_gb ?? 32);
   const maxBudget = $derived(Math.max(savedBudget, systemInfo?.ram_gb ?? 512));
@@ -950,15 +975,11 @@
   }
 
   async function toggleServer() {
-    if (serverBusy || transitioning || (!running && (needsModel || switching || blockedByPlan))) return;
+    if (serverBusy || status.state === "stopping" || (!canStop && (needsModel || switching || blockedByPlan))) return;
     serverBusy = true;
     statusMessage = null;
     try {
-      if (running) {
-        status = await api.stopServer();
-      } else {
-        status = await api.startServer();
-      }
+      await readStatus(canStop ? api.stopServer : api.startServer);
     } catch (e) {
       statusMessage = String(e);
     } finally {
@@ -978,12 +999,13 @@
   // the drain wait, `startServer` would race the still-tearing-down
   // supervisor and surface a stale state.
   async function restartServer() {
-    if (blockedByPlan) return;
+    if (blockedByPlan || serverBusy || status.state === "stopping") return;
+    serverBusy = true;
     statusMessage = t("config.restarting");
     statusAction = null;
     try {
-      if (status.state === "running" || status.state === "starting") {
-        status = await api.stopServer();
+      if (canStop) {
+        await readStatus(api.stopServer);
         let waited = 0;
         const POLL_MS = 200;
         const TIMEOUT_MS = 30_000;
@@ -996,16 +1018,18 @@
           waited < TIMEOUT_MS
         ) {
           await new Promise((r) => setTimeout(r, POLL_MS));
-          status = await api.serverStatus();
+          await readStatus(api.serverStatus);
           waited += POLL_MS;
         }
       }
-      status = await api.startServer();
+      await readStatus(api.startServer);
       statusMessage = t("config.restarted");
       setTimeout(() => (statusMessage = null), 2000);
     } catch (e) {
       statusMessage = String(e);
       setTimeout(() => (statusMessage = null), 4000);
+    } finally {
+      serverBusy = false;
     }
   }
 
@@ -1664,10 +1688,10 @@
     </button>
     {#if !simple}
     <button
-      class={status.state === "running" || status.state === "starting" ? "danger" : "primary"}
+      class={canStop ? "danger" : "primary"}
       onclick={toggleServer}
-      disabled={serverBusy || transitioning || (!running && (needsModel || switching || blockedByPlan))}
-      title={status.state === "running"
+      disabled={serverBusy || status.state === "stopping" || (!canStop && (needsModel || switching || blockedByPlan))}
+      title={canStop
         ? ""
         : noModelSelected
           ? t("header.title.noModel")
@@ -1677,7 +1701,7 @@
               ? t("header.title.outdatedActive")
               : ""}
     >
-      {status.state === "running" || status.state === "starting" ? t("header.stop") : t("header.start")}
+      {canStop ? t("header.stop") : status.state === "stopping" ? t("header.stopping") : t("header.start")}
     </button>
     {/if}
   </div>
@@ -1734,8 +1758,8 @@
           <button class="link" onclick={() => showTab("api")}>{t("home.connect")} →</button>
         {/if}
         <button
-          class="launch" class:danger={running}
-          disabled={serverBusy || transitioning || (!running && (switching || (!setup && blockedByPlan)))}
+          class="launch" class:danger={canStop}
+          disabled={serverBusy || status.state === "stopping" || (!canStop && (switching || (!setup && blockedByPlan)))}
           onclick={() => {
             if (!setup) return toggleServer();
             if (canPick) openModelPicker();
@@ -1745,7 +1769,7 @@
           {#if setup}
             {t(canPick ? "home.choose" : activeBroken || activeOutdated ? "home.manage" : "home.get")} →
           {:else}
-            {t(transitioning ? "header." + status.state : running ? "home.stop" : "home.start")}
+            {t(canStop ? "home.stop" : status.state === "stopping" ? "header.stopping" : "home.start")}
           {/if}
         </button>
       </section>

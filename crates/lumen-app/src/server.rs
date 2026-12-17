@@ -471,7 +471,7 @@ impl ServerSupervisor {
     ) -> Result<ServerStatus> {
         {
             let g = self.inner.lock().await;
-            if matches!(g.state, LifecycleState::Running | LifecycleState::Starting) {
+            if !matches!(g.state, LifecycleState::Stopped | LifecycleState::Crashed) {
                 anyhow::bail!("server already {:?}", g.state);
             }
         }
@@ -547,8 +547,8 @@ impl ServerSupervisor {
             );
         }
 
-        // Probe `/v1/models` to flip state → Running once the HTTP listener
-        // is up. Times out after 60 s (cold weight load takes 10-40 s).
+        // A cold load can exceed a minute. Only the reaper knows that the
+        // process exited; until then the user can still stop a slow startup.
         let host = cfg.server.host.clone();
         let port = cfg.server.port;
         // `/v1/models` needs the key once one is configured; without it the
@@ -557,18 +557,14 @@ impl ServerSupervisor {
         let app_probe = app.clone();
         let sup = Arc::clone(self);
         tokio::spawn(async move {
-            let healthy =
-                probe_until_ready(&host, port, api_key.as_deref(), Duration::from_secs(60)).await;
+            if !probe_until_ready(&sup, started_at, &host, port, api_key.as_deref()).await {
+                return;
+            }
             let mut g = sup.inner.lock().await;
             if g.started_at != Some(started_at) || g.state != LifecycleState::Starting {
                 return;
             }
-            if healthy {
-                g.state = LifecycleState::Running;
-            } else {
-                g.state = LifecycleState::Crashed;
-                g.last_error = Some("health check timed out".into());
-            }
+            g.state = LifecycleState::Running;
             let status = ServerStatus {
                 state: g.state.clone(),
                 pid: g.pid,
@@ -804,18 +800,24 @@ fn now_ms() -> u128 {
 }
 
 async fn probe_until_ready(
+    supervisor: &ServerSupervisor,
+    started_at: Instant,
     host: &str,
     port: u16,
     api_key: Option<&str>,
-    timeout: Duration,
 ) -> bool {
     let url = format!("http://{}:{}/v1/models", host, port);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(800))
         .build()
         .expect("reqwest client");
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+    loop {
+        {
+            let g = supervisor.inner.lock().await;
+            if g.started_at != Some(started_at) || g.state != LifecycleState::Starting {
+                return false;
+            }
+        }
         let mut probe = client.get(&url);
         if let Some(key) = api_key {
             probe = probe.bearer_auth(key.trim());
@@ -827,7 +829,53 @@ async fn probe_until_ready(
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    false
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_failed_probe_can_recover_but_cannot_follow_a_replacement_process() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sup = ServerSupervisor::new();
+        let start = Instant::now();
+        {
+            let mut g = sup.inner.lock().await;
+            g.started_at = Some(start);
+            g.state = LifecycleState::Starting;
+        }
+        let serve = tokio::spawn(async move {
+            for status in ["503 Unavailable", "200 OK"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut stream).lines();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let probe = || probe_until_ready(&sup, start, "127.0.0.1", port, None);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), probe())
+                .await
+                .unwrap()
+        );
+        serve.await.unwrap();
+        sup.inner.lock().await.started_at = Some(Instant::now());
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(2), probe())
+                .await
+                .unwrap()
+        );
+    }
 }
 
 /// Map `PersistentConfig` → subprocess env. Typed fields are emitted first;
