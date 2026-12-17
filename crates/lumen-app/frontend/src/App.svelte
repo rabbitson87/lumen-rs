@@ -738,18 +738,20 @@
   const maxBudget = $derived(Math.max(savedBudget, systemInfo?.ram_gb ?? 512));
   let draftBudget = $state<number | null>(null);
   const budget = $derived(draftBudget ?? savedBudget);
-  let plan = $state<MemoryPlan | null>(null);
+  let preview = $state<{ model: string; plan: MemoryPlan } | null>(null);
+  const plan = $derived(preview && preview.model === config?.active_model ? preview.plan : null);
   let planPending = $state(false);
   let planError = $state("");
+  let previewRetry = $state(0);
   let planSaveError = $state("");
   let savingPlan = $state(false);
   const dedicated = $derived(!!plan?.dedicated);
   const automatic = $derived(!dedicated && !!config?.context.auto_memory && (!!plan || planPending || !!planError));
-  const flexibleReply = $derived(!planPending && plan?.output_uses_remaining_context);
+  const flexibleReply = $derived(plan?.output_uses_remaining_context);
   const insufficient = $derived(automatic && plan?.context_tokens === 0);
   const blockedByPlan = $derived(savingPlan || (config?.context.auto_memory &&
-    (planPending || insufficient || draftBudget != null)));
-  const supportsBatch = $derived((planPending ? undefined : plan?.supports_batch) ?? activeModel?.supports_batch ?? true);
+    (planPending || !!planError || insufficient || draftBudget != null)));
+  const supportsBatch = $derived(plan?.supports_batch ?? activeModel?.supports_batch ?? true);
   const overrides = $derived(config?.env_overrides ?? {});
   const batchOverride = $derived(overrides.LUMEN_MLX_BATCH_DECODE ??
     (/^(1|on|yes|true)$/i.test(overrides.LUMEN_MLX_SERVER_MODE?.trim() ?? "") ? "1" : undefined));
@@ -758,36 +760,65 @@
   const parallel = $derived(supportsBatch && (batchOverride != null
     ? /^(1|on|yes|true)$/i.test(batchOverride.trim()) : !!config?.advanced.batched_engine));
 
-  // Each save returns a fresh config, including quantization and scheduler changes.
-  // Ignore obsolete responses from earlier slider positions or model selections.
+  // Keep the last complete estimate visible while dragging. Only the latest
+  // input waits behind an in-flight IPC call, and saves refresh immediately.
+  let previewBusy = false;
+  let nextPreview: (() => void) | null = null;
+  let draftSource: PersistentConfig | null = null;
   $effect(() => {
-    const selected = config?.active_model;
+    void previewRetry;
+    const source = config;
+    const selected = source?.active_model;
     const amount = budget;
     let stale = false;
     planError = "";
     if (!selected) {
-      plan = null;
+      preview = null;
       draftBudget = null;
       planPending = false;
       return;
     }
+
     planPending = true;
-    api.previewMemoryPlan(amount).then((result) => {
-      if (!stale) {
-        plan = result;
+    draftSource = draftBudget == null ? null : source;
+    const run = async () => {
+      previewBusy = true;
+      try {
+        const result = await api.previewMemoryPlan(amount);
+        // Requests run serially, so a slower slider sample can still advance
+        // the display during a drag, but never across a save or model switch.
+        if (stale && (!result || draftSource !== source || savingPlan)) return;
+        preview = result ? { model: selected, plan: result } : null;
         if (!result) draftBudget = null;
+      } catch (error) {
+        if (!stale) planError = String(error);
+      } finally {
+        if (!stale) planPending = false;
+        previewBusy = false;
+        const next = nextPreview;
+        nextPreview = null;
+        next?.();
       }
-    }).catch((error) => {
-      if (!stale) {
-        plan = null;
-        draftBudget = null;
-        planError = String(error);
-      }
-    }).finally(() => {
-      if (!stale) planPending = false;
-    });
-    return () => { stale = true; };
+    };
+    const schedule = () => {
+      if (previewBusy) nextPreview = run;
+      else void run();
+    };
+    const frame = draftBudget == null ? null : requestAnimationFrame(schedule);
+    if (frame == null) schedule();
+    return () => {
+      stale = true;
+      draftSource = null;
+      if (frame != null) cancelAnimationFrame(frame);
+      nextPreview = null;
+    };
   });
+
+  function previewBudget(input: HTMLInputElement) {
+    if (input.validity.valid) {
+      draftBudget = input.valueAsNumber === savedBudget ? null : input.valueAsNumber;
+    }
+  }
 
   async function savePlan(update: (current: PersistentConfig) => Promise<PersistentConfig>) {
     if (!config || savingPlan) return;
@@ -1350,7 +1381,7 @@
 {#snippet allowance()}
   {#if config}
     {@const busy = savingPlan || savingStartup || switching}
-    <div class="grid grid-cols-[1.45fr_1fr] gap-6">
+    <div class="grid grid-cols-[1.45fr_1fr] gap-6 tabular-nums" aria-busy={planPending || savingPlan}>
       <div class="min-w-0">
         <div class="flex items-center gap-3">
           <h2 class="font-semibold text-[15px]">{t("memory.title")}</h2>
@@ -1367,7 +1398,7 @@
           {/if}
           {#if (automatic || dedicated) && plan}
             <span class="ml-auto text-[12px] text-accent font-semibold" title={t("memory.contextHint")}>
-              {planPending ? "…" : fill(t("memory.tokens"), { count: plan.context_tokens.toLocaleString() })}
+              {fill(t("memory.tokens"), { count: plan.context_tokens.toLocaleString() })}
             </span>
           {/if}
         </div>
@@ -1378,35 +1409,31 @@
           <div class="flex items-center gap-2 my-2">
             <input type="range" class="flex-1 min-w-0 accent-accent" min="1" max={maxBudget} step="1"
               aria-label={t("memory.title")} value={budget} disabled={busy}
-              oninput={(e) => draftBudget = e.currentTarget.valueAsNumber}
+              oninput={(e) => previewBudget(e.currentTarget)}
               onchange={(e) => commitBudget(e.currentTarget)}/>
             <input type="number" class="!w-22 !py-1" min="1" max={maxBudget} step="1" required
               aria-label={t("memory.title") + " (GiB)"} value={budget} disabled={busy}
-              oninput={(e) => { if (e.currentTarget.validity.valid) draftBudget = e.currentTarget.valueAsNumber; }}
+              oninput={(e) => previewBudget(e.currentTarget)}
               onchange={(e) => commitBudget(e.currentTarget)}/>
             <span class="dim text-[13px]">GiB</span>
           </div>
           {/if}
           <div class="text-[12px] flex flex-wrap items-center gap-x-3" aria-live="polite">
-            {#if planPending}
-              <span class="dim">{t("memory.checking")}</span>
-            {:else}
-              <span class="dim">{t("memory.weights")} {(plan.weights_bytes / gib).toFixed(1)} GiB</span>
-              <span class="dim">{dedicated ? t("memory.pool") : t("memory.cache")} {dedicated ? (plan.cache_bytes / gib).toFixed(1) : plan.cache_bytes / gib} GiB</span>
-              <span class="dim">{t("memory.overhead")} {(plan.overhead_bytes / gib).toFixed(1)} GiB</span>
-              <span class="text-accent">{t("memory.kv")} {(plan.kv_bytes / gib).toFixed(2)} GiB</span>
-              {#if plan.prompt_tokens > 0}
-                <span class="dim">{fill(t("memory.prompt"), { count: plan.prompt_tokens.toLocaleString() })}</span>
-                {#if flexibleReply}<span class="dim">{t("memory.flexibleReply")}</span>{/if}
-              {/if}
-              {#if plan.effective_budget_bytes < plan.budget_gb * gib}
-                <span class="text-warn">{t("memory.gpu")} {(plan.effective_budget_bytes / gib).toFixed(1)} GiB</span>
-              {/if}
+            <span class="dim">{t("memory.weights")} {(plan.weights_bytes / gib).toFixed(1)} GiB</span>
+            <span class="dim">{dedicated ? t("memory.pool") : t("memory.cache")} {dedicated ? (plan.cache_bytes / gib).toFixed(1) : plan.cache_bytes / gib} GiB</span>
+            <span class="dim">{t("memory.overhead")} {(plan.overhead_bytes / gib).toFixed(1)} GiB</span>
+            <span class="text-accent">{t("memory.kv")} {(plan.kv_bytes / gib).toFixed(2)} GiB</span>
+            {#if plan.prompt_tokens > 0}
+              <span class="dim">{fill(t("memory.prompt"), { count: plan.prompt_tokens.toLocaleString() })}</span>
+              {#if flexibleReply}<span class="dim">{t("memory.flexibleReply")}</span>{/if}
+            {/if}
+            {#if plan.effective_budget_bytes < plan.budget_gb * gib}
+              <span class="text-warn">{t("memory.gpu")} {(plan.effective_budget_bytes / gib).toFixed(1)} GiB</span>
             {/if}
           </div>
-          {#if insufficient && !planPending}
+          {#if insufficient}
             <p class="text-warn text-[13px]" role="alert">{t("memory.low")}</p>
-          {:else if plan.exceeds_budget && !planPending}
+          {:else if plan.exceeds_budget}
             <p class="text-warn text-[13px]" role="alert">{t("memory.streamedWarning")}</p>
           {/if}
         {:else if planPending}
@@ -1438,7 +1465,7 @@
           {#if !supportsBatch}
             {t("memory.singleOnly")}
           {:else if parallel}
-            {planPending ? "…" : fill(t("memory.split"), {
+            {planPending && !plan ? "…" : fill(t("memory.split"), {
               count: plan?.sessions ?? widthOverride ?? config.advanced.mlx_batch_max ?? 8,
             })}
           {:else}
@@ -1454,7 +1481,12 @@
     </div>
     {#if running}<p class="dim text-[12px] mt-2">{t("memory.restart")}</p>{/if}
     {#if planError || planSaveError}
-      <p class="text-err text-[13px] break-words" role="alert">{planError || planSaveError}</p>
+      <div class="flex items-center gap-3">
+        <p class="text-err text-[13px] break-words" role="alert">{planError || planSaveError}</p>
+        {#if planError}
+          <button class="link" disabled={busy} onclick={() => previewRetry++}>{t("models.access.recheck")}</button>
+        {/if}
+      </div>
     {/if}
   {/if}
 {/snippet}
@@ -1901,7 +1933,7 @@
             <span class="dim">{t("context.kvQuant.offHint")}</span>
           {/if}
         </div>
-        {#if plan && !planPending}
+        {#if plan}
           <div class="dim">
             {t("memory.title")} · {plan.budget_gb} GiB · {fill(t("memory.tokens"), { count: plan.context_tokens.toLocaleString() })}
           </div>
@@ -1943,11 +1975,11 @@
       {:else}
         <div class={kvRow}>
           <span class="dim">{t("context.max")}</span>
-          <output>{planPending ? "…" : plan?.context_tokens.toLocaleString() ?? "—"}</output>
+          <output class="tabular-nums" aria-busy={planPending}>{plan?.context_tokens.toLocaleString() ?? "—"}</output>
         </div>
         <div class={kvRow}>
           <span class="dim">{t("context.prefill")}</span>
-          <output>{planPending ? "…" : plan?.prompt_tokens.toLocaleString() ?? "—"}</output>
+          <output class="tabular-nums" aria-busy={planPending}>{plan?.prompt_tokens.toLocaleString() ?? "—"}</output>
         </div>
         {#if flexibleReply}<div class={ctxHint}>{t("memory.flexibleReply")}</div>{/if}
       {/if}
