@@ -1532,6 +1532,64 @@ fn replica_copy() -> tempfile::TempDir {
     tmp
 }
 
+#[test]
+fn qwen4_moe_raw_or_unverified_layout_requires_conversion() {
+    let dir = replica_copy();
+    let path = dir.path().join("config.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cfg["model_type"] = "qwen4_moe".into();
+    cfg["text_config"]["model_type"] = "qwen4_moe_text".into();
+    for key in ["quantization_config", "quantization"] {
+        cfg.as_object_mut().unwrap().remove(key);
+        std::fs::write(&path, cfg.to_string()).unwrap();
+        assert_eq!(
+            super::runner_name(dir.path()),
+            Some("qwen4_moe (Qwen4 MoE)")
+        );
+        let error = Qwen4ExpConfig::load(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("scripts/convert_qwen4.py"));
+    }
+}
+
+#[test]
+fn qwen4_moe_affine_text_preserves_hash_boundary_stops_and_logits() {
+    f32_kv(|| {
+        let dir = replica_copy();
+        let path = dir.path().join("config.json");
+        let mut cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        cfg["model_type"] = "qwen4_moe".into();
+        cfg["text_config"]["model_type"] = "qwen4_moe_text".into();
+        cfg["lumen_layout"] = "qwen4_moe_affine_v1".into();
+        cfg["eos_token_id"] = serde_json::json!([9, 7]);
+        std::fs::write(path, cfg.to_string()).unwrap();
+
+        // Restore HF zero-centered norms. DeltaNet's sigmoid-gated norm is already direct.
+        let mut weights = Array::load_safetensors(fixture_dir().join("model.safetensors")).unwrap();
+        for (key, weight) in &mut weights {
+            if (key.ends_with("norm.weight") || key.contains(".ple.norm_"))
+                && !key.ends_with(".linear_attn.norm.weight")
+            {
+                *weight = mlx_rs::ops::subtract(&*weight, Array::from_f32(1.0)).unwrap();
+            }
+        }
+        Array::save_safetensors(&weights, None, dir.path().join("model.safetensors")).unwrap();
+        let model = Qwen4ExpModel::load(dir.path(), None).unwrap();
+        assert!(model.config().norms_centered);
+        assert_eq!(model.config().eos_token_id, 7);
+        assert_eq!(model.config().eos_tokens, [7, 9]);
+        let ids = fixture_ids(&fixture_dir());
+        let mut cache = model.make_cache();
+        let got = host_f32(&model.forward(&ids, &mut cache, false).unwrap());
+        let expected = host_f32(&reference(&fixture_dir())["logits_full"]);
+        let vocab = model.config().vocab_size;
+        let (max_abs, min_cos) = compare(&got, &expected, vocab);
+        assert_eq!(argmax_rows(&got, vocab), argmax_rows(&expected, vocab));
+        assert!(min_cos > 0.9999 && max_abs < 5e-3, "{min_cos}, {max_abs}");
+    });
+}
+
 /// [`replica_copy`], with the draft head.
 fn replica_with_head() -> tempfile::TempDir {
     let tmp = replica_copy();

@@ -261,7 +261,24 @@ impl Qwen4ExpConfig {
     pub fn from_json(root: &Value) -> Result<Self> {
         match root.get("model_type").and_then(Value::as_str) {
             Some("qwen4_exp") => {}
-            other => bail!("config.json: model_type {other:?} is not `qwen4_exp`"),
+            Some("qwen4_moe") => {
+                // Upstream BF16 has fused experts, unquantized PLE shards and HF tensor names.
+                // Other MLX conversions can have the same model type but incompatible layouts.
+                let text = &root["text_config"];
+                if root["lumen_layout"] != "qwen4_moe_affine_v1"
+                    || root["language_model_only"] != true
+                    || !root["quantization"].is_object()
+                    || text["model_type"] != "qwen4_moe_text"
+                    || text["output_gate_type"] != "sigmoid"
+                    || !text["eos_token_id"].is_u64()
+                {
+                    bail!(
+                        "Qwen4 MoE requires a Lumen affine text checkpoint. Convert the official \
+                         Qwen/Qwen4-35B-A3B BF16 weights with scripts/convert_qwen4.py"
+                    );
+                }
+            }
+            other => bail!("config.json: unsupported Qwen4 model_type {other:?}"),
         }
         let t = root
             .get("text_config")

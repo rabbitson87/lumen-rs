@@ -4580,14 +4580,13 @@ impl MlxQwen35Backend {
     /// (containing `config.json` plus `*.safetensors` shards) and a
     /// HuggingFace Hub repo id (e.g. `mlx-community/Qwen3.6-35B-A3B-mxfp4`);
     /// the latter is downloaded into the standard HF cache on first use.
-    /// The runner for `model_id`: Flash-Next when the checkpoint's `model_type` says
-    /// so, the Qwen3.5/3.6 native runner otherwise.
+    /// Flash-Next and Qwen4 MoE share a runner selected by checkpoint metadata.
     fn load_runner(model_id: &str) -> Result<(RunnerImpl, Vec<u32>, usize)> {
         #[cfg(feature = "mlx-native")]
-        if let Ok(dir) = crate::runner_native::resolve_model_dir(model_id)
-            && crate::qwen4_exp::is_qwen4_exp(&dir)
-        {
-            eprintln!("[mlx] runner=qwen4_exp (Qwen3.8-Flash-Next)");
+        let dir = crate::runner_native::resolve_model_dir(model_id)?;
+        #[cfg(feature = "mlx-native")]
+        if let Some(name) = crate::qwen4_exp::runner_name(&dir) {
+            eprintln!("[mlx] runner={name}");
             let (r, info) = crate::qwen4_exp::runner::Qwen4ExpRunner::load(&dir)?;
             return Ok((
                 RunnerImpl::Qwen4Exp(Box::new(r)),

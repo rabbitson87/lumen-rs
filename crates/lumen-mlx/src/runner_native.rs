@@ -632,6 +632,11 @@ mod imp {
             })?
             .to_path_buf();
 
+        // Check Qwen4's layout before downloading the full BF16 checkpoint.
+        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
+        if config["model_type"] == "qwen4_moe" {
+            crate::qwen4_exp::Qwen4ExpConfig::from_json(&config)?;
+        }
         for fname in &safetensors {
             crate::hf_download(&repo, fname, sha.as_deref()).with_context(|| {
                 format!("native mlx-rs runner: download `{fname}` from `{model_id}`")
