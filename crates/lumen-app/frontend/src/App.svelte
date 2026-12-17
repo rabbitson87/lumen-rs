@@ -605,14 +605,9 @@
     } catch (e) {
       console.error("get_launch_at_login failed:", e);
     }
-    // Auto-run preflight diagnostics. Open the Doctor tab automatically if
-    // anything is blocking or degraded so the issue is visible without a click.
+    // Refresh the Doctor badge without interrupting the dashboard.
     try {
-      const r = await api.doctorRun();
-      doctorReport = r;
-      if (r.overall === "blocked" || r.overall === "degraded") {
-        showDoctor(true);
-      }
+      doctorReport = await api.doctorRun();
     } catch (e) {
       console.error("doctor run failed:", e);
     }
@@ -1517,19 +1512,28 @@
         {/if}
       </div>
       <div class="border-l border-border pl-6">
-        <div class="flex gap-3 items-center justify-between">
-          <label class="flex items-center gap-3 text-[15px] font-semibold">
+        <div class="flex flex-wrap gap-2 items-center justify-between">
+          <label class="flex items-center gap-3 text-[15px] font-semibold" class:dim={!supportsBatch} class:unsupported={!supportsBatch}>
             {t("memory.parallel")}
             <input class="startup" type="checkbox" role="switch" checked={parallel}
+              aria-describedby={supportsBatch ? undefined : "single-reply-hint"}
               disabled={busy || !supportsBatch || batchOverride != null} onchange={(e) => setParallel(e.currentTarget)}/>
           </label>
-          {#if parallel}
+          {#if !supportsBatch}
+            <span class="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-panel-2 border border-border text-xs font-medium">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <rect x="5" y="10" width="14" height="11" rx="2"/>
+                <path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/>
+              </svg>
+              {t("memory.unsupported")}
+            </span>
+          {:else if parallel}
             <input class="!w-20 !py-1" type="number" min="1" max="32" step="1" placeholder="8"
               aria-label={t("memory.width")} disabled={busy || widthOverride != null}
               value={widthOverride ?? config.advanced.mlx_batch_max ?? ""} onchange={(e) => setWidth(e.currentTarget)}/>
           {/if}
         </div>
-        <p class="text-[12px] text-text-dim mt-1">
+        <p class="text-[12px] text-text-dim mt-1" id="single-reply-hint">
           {#if !supportsBatch}
             {t("memory.singleOnly")}
           {:else if parallel}
@@ -1541,10 +1545,12 @@
           {/if}
           {#if supportsBatch && (batchOverride != null || widthOverride != null)} {t("memory.override")}{/if}
         </p>
-        <details class="text-[12px] mt-1">
-          <summary class="text-accent cursor-pointer">{t("memory.eligible")}</summary>
-          <p class="dim mt-1">{t("memory.rules")}</p>
-        </details>
+        {#if supportsBatch}
+          <details class="text-[12px] mt-1">
+            <summary class="text-accent cursor-pointer">{t("memory.eligible")}</summary>
+            <p class="dim mt-1">{t("memory.rules")}</p>
+          </details>
+        {/if}
       </div>
     </div>
     {#if systemInfo}
@@ -3040,6 +3046,7 @@
   .startup:checked { background: var(--accent); }
   .startup:checked::after { transform: translateX(16px); background: var(--bg); }
   .startup:disabled { opacity: .6; }
+  .unsupported, .unsupported .startup { cursor: not-allowed; }
   .startup:focus-visible, #home-model:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   /* Tooltip portal: appended to <body> by the `tooltip` action so it
