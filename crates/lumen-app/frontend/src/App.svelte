@@ -134,8 +134,16 @@
   let doctorReport = $state<DoctorReport | null>(null);
   let updateOpen = $state(false);
 
-  type TopTab = "main" | "tuning" | "api" | "debug" | "language";
-  let activeTab = $state<TopTab>("main");
+  const tabs = {
+    dashboard: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+    main: "m12 3 10 5-10 5L2 8z M2 12l10 5 10-5 M2 16l10 5 10-5",
+    tuning: "M3 7h4m4 0h10M3 17h10m4 0h4 M7 5h4v4H7z M13 15h4v4h-4z",
+    api: "m8 7-5 5 5 5m8-10 5 5-5 5M14 4l-4 16",
+    debug: "M4 5h16v14H4z M7 9l3 3-3 3m6 0h4",
+    language: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M3 12h18 M12 3q-8 9 0 18 8-9 0-18",
+  };
+  type TopTab = keyof typeof tabs;
+  let activeTab = $state<TopTab>("dashboard");
   // Memory calculator card (Tuning tab) — collapsed by default.
   let calcOpen = $state(false);
   // SvelteMap (not plain Map) so `.set()`/`.delete()` mutations trigger UI
@@ -736,16 +744,53 @@
   });
 
   // ── Mutators ─────────────────────────────────────────────────────
+  const running = $derived(status.state === "running");
+  const needsModel = $derived(noModelSelected || activeOutdated || activeBroken);
+  const transitioning = $derived(status.state === "starting" || status.state === "stopping");
+  const readyModels = $derived(visibleModels.filter((m) =>
+    m.ready && !outdatedModels.has(m.id) && !downloadByRepo.get(m.id)?.active
+  ));
+  let switching = $state(false);
+  let serverBusy = $state(false);
+
+  function openModelPicker() {
+    const select = document.getElementById("home-model");
+    if (!(select instanceof HTMLSelectElement) || select.disabled) return;
+    select.focus();
+    try {
+      select.showPicker?.();
+    } catch {
+      // Some webviews restrict native pickers. Keep keyboard focus on the select.
+    }
+  }
+
+  async function chooseModel(select: HTMLSelectElement) {
+    if (!config || !select.value || select.value === config.active_model) return;
+    switching = true;
+    try {
+      await setActive(select.value);
+    } catch (e) {
+      select.value = config.active_model ?? "";
+      statusMessage = String(e);
+    } finally {
+      switching = false;
+    }
+  }
+
   async function toggleServer() {
+    if (serverBusy || transitioning || (!running && (needsModel || switching))) return;
+    serverBusy = true;
     statusMessage = null;
     try {
-      if (status.state === "running" || status.state === "starting") {
+      if (running) {
         status = await api.stopServer();
       } else {
         status = await api.startServer();
       }
     } catch (e) {
       statusMessage = String(e);
+    } finally {
+      serverBusy = false;
     }
   }
 
@@ -863,20 +908,33 @@
     }, 2000);
   }
 
-  async function saveAutoStartServer() {
+  let savingStartup = $state(false);
+
+  async function saveAutoStartServer(input: HTMLInputElement) {
     if (!config) return;
-    config = await api.updateServerConfig(config.server);
-    launchSavedToast();
+    savingStartup = true;
+    try {
+      config = await api.updateServerConfig({ ...config.server, auto_start_server: input.checked });
+      launchSavedToast();
+    } catch (e) {
+      input.checked = config.server.auto_start_server;
+      statusMessage = String(e);
+    } finally {
+      savingStartup = false;
+    }
   }
 
-  async function toggleLaunchAtLogin(enabled: boolean) {
+  async function toggleLaunchAtLogin(input: HTMLInputElement) {
+    savingStartup = true;
     try {
-      launchAtLogin = await api.setLaunchAtLogin(enabled);
+      launchAtLogin = await api.setLaunchAtLogin(input.checked);
       launchSavedToast();
     } catch (e) {
       statusMessage = String(e);
-      // The checkbox already flipped; put it back to what the OS says.
-      launchAtLogin = await api.getLaunchAtLogin().catch(() => !enabled);
+      launchAtLogin = await api.getLaunchAtLogin().catch(() => launchAtLogin);
+    } finally {
+      input.checked = launchAtLogin;
+      savingStartup = false;
     }
   }
 
@@ -1212,9 +1270,6 @@
   const kvRow = "grid grid-cols-[120px_1fr] items-center gap-2.5 py-1.5";
   const helpIcon = "inline-flex items-center justify-center w-3.5 h-3.5 ml-1 rounded-full border border-border text-text-dim text-[10px] leading-none cursor-help select-none transition-[color,border-color] duration-120 hover:text-text hover:border-text";
   const toggleLabel = "flex items-center gap-2 cursor-pointer";
-  const tabBase = "bg-transparent border-0 border-b-2 px-4 py-2 text-[13px] rounded-none transition-[color,border-color] duration-120";
-  const tabActive = "text-text border-b-accent font-medium";
-  const tabIdle = "text-text-dim border-b-transparent hover:text-text";
   const ctxHint = "dim -mt-0.5 mb-2 ml-32.5 text-[11px] leading-[1.55]";
   const inlineCode = "px-1 bg-bg border border-border rounded-[3px] text-[10.5px]";
   const cardSection = "mt-4 mb-1.5 text-[11px] font-semibold tracking-[0.06em] text-text-dim uppercase border-t border-border pt-2.5";
@@ -1242,8 +1297,16 @@
 </script>
 
 <!-- ── Top bar ──────────────────────────────────────────────────── -->
-<header class="flex items-center gap-4 px-4 py-2.5 bg-panel border-b border-border shrink-0 sticky top-0 z-10">
-  <div class="font-semibold text-sm text-accent">● Lumen</div>
+<header class="flex items-center gap-4 px-4 py-2.5 bg-panel border-b border-border shrink-0">
+  <div class="flex items-center gap-2 font-semibold text-xl tracking-tight">
+    <svg width="26" height="26" viewBox="0 0 24 24" class="text-accent" aria-hidden="true">
+      {#each [0, 45, 90, 135] as angle}
+        <ellipse cx="12" cy="12" rx="4" ry="11" transform="rotate({angle} 12 12)" stroke="currentColor" stroke-width="1.5" fill="none"/>
+      {/each}
+    </svg>
+    Lumen
+  </div>
+  {#if activeTab !== "dashboard"}
   <div class="flex items-center gap-1.5">
     <span class="dot {status.state}"></span>
     <span class="mono">{t(`status.${status.state}`)}</span>
@@ -1258,9 +1321,10 @@
       <span class="text-err" title={status.last_error}>{t("header.statusError")}</span>
     {/if}
   </div>
-  <div class="ml-auto flex items-center gap-2.5">
+  {/if}
+  <div class="ml-auto flex min-w-0 items-center gap-2.5">
     {#if statusMessage}
-      <span class="dim">{statusMessage}</span>
+      <span class="dim truncate" title={statusMessage}>{statusMessage}</span>
       {#if statusAction}
         <button
           class="text-[11px] px-2 py-0.5 border border-accent text-accent rounded-md hover:bg-accent/6 transition-colors"
@@ -1268,7 +1332,7 @@
         >{statusAction.label}</button>
       {/if}
     {/if}
-    {#if memoryUsage}
+    {#if memoryUsage && activeTab !== "dashboard"}
       {@const usedGb = memoryUsage.used_bytes / 1024 ** 3}
       {@const totalGb = memoryUsage.total_bytes / 1024 ** 3}
       {@const pct = (usedGb / totalGb) * 100}
@@ -1318,11 +1382,11 @@
         </span>
       {/if}
     </button>
+    {#if activeTab !== "dashboard"}
     <button
       class={status.state === "running" || status.state === "starting" ? "danger" : "primary"}
       onclick={toggleServer}
-      disabled={status.state === "starting" || status.state === "stopping" ||
-        (status.state !== "running" && (noModelSelected || activeOutdated || activeBroken))}
+      disabled={serverBusy || transitioning || (!running && (needsModel || switching))}
       title={status.state === "running"
         ? ""
         : noModelSelected
@@ -1335,35 +1399,141 @@
     >
       {status.state === "running" || status.state === "starting" ? t("header.stop") : t("header.start")}
     </button>
+    {/if}
   </div>
 </header>
 
 <!-- ── Tab bar (top-level grouping) ─────────────────────────────── -->
-<nav class="flex gap-1 px-4 py-1.5 bg-bg border-b border-border sticky top-13.25 z-9">
-  <button
-    class={`${tabBase} ${activeTab === "main" ? tabActive : tabIdle}`}
-    onclick={() => (activeTab = "main")}
-  >{t("tabs.main")}</button>
-  <button
-    class={`${tabBase} ${activeTab === "tuning" ? tabActive : tabIdle}`}
-    onclick={() => (activeTab = "tuning")}
-  >{t("tabs.tuning")}</button>
-  <button
-    class={`${tabBase} ${activeTab === "api" ? tabActive : tabIdle}`}
-    onclick={() => (activeTab = "api")}
-  >{t("tabs.api")}</button>
-  <button
-    class={`${tabBase} ${activeTab === "debug" ? tabActive : tabIdle}`}
-    onclick={() => (activeTab = "debug")}
-  >{t("tabs.debug")}</button>
-  <button
-    class={`${tabBase} ${activeTab === "language" ? tabActive : tabIdle}`}
-    onclick={() => (activeTab = "language")}
-  >{t("tabs.language")}</button>
+<nav class="flex gap-1 px-4 bg-panel border-b border-border sticky top-0 z-9">
+  {#each Object.entries(tabs) as [tab, path]}
+    <button
+      aria-current={activeTab === tab ? "page" : undefined}
+      onclick={() => { activeTab = tab as TopTab; window.scrollTo(0, 0); }}
+    >
+      <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+        <path d={path}/>
+      </svg>
+      {t("tabs." + tab)}
+    </button>
+  {/each}
 </nav>
 
 <!-- ── Card grid ───────────────────────────────────────────────── -->
 <main class={`grid gap-4 p-4.5 ${activeTab === "tuning" ? "grid-cols-6" : "grid-cols-3"}`}>
+  {#if activeTab === "dashboard"}
+    {@const setup = !running && !transitioning && needsModel}
+    {@const canPick = noModelSelected && readyModels.length > 0}
+    {@const ram = memoryUsage && memoryUsage.total_bytes > 0 ? memoryUsage : null}
+    {@const pct = ram ? Math.round(100 * ram.used_bytes / ram.total_bytes) : 0}
+    <div class="col-span-full grid grid-cols-2 gap-4 max-w-350 mx-auto w-full">
+      <section class="{cardBase} col-span-full flex items-center gap-6 min-h-34">
+        <svg class={running ? "text-ok" : status.state === "crashed" ? "text-err" : "text-accent"} width="80" height="80" viewBox="0 0 80 80" fill="none" stroke="currentColor" aria-hidden="true">
+          <circle cx="40" cy="40" r="38" stroke-dasharray="1 4" stroke-width="3"/>
+          <circle cx="40" cy="40" r="31" fill="currentColor" fill-opacity=".09" stroke-opacity=".25"/>
+          <path d="M40 24v16M31 29a15 15 0 1 0 18 0" stroke-width="3" stroke-linecap="round"/>
+        </svg>
+        <div class="min-w-0 flex-1">
+          <h1 class="text-[26px] font-semibold tracking-tight" aria-live="polite">{t("home." + status.state)}</h1>
+          <p class="mt-1 text-text-dim truncate" title={status.last_error ?? status.model_id ?? ""}>
+            {#if running}
+              {status.model_id ?? "—"} · {status.host}:{status.port}
+            {:else if status.last_error}
+              {status.last_error}
+            {:else if !transitioning}
+              {t(activeBroken ? "header.title.brokenActive" : activeOutdated ? "header.title.outdatedActive" :
+                noModelSelected ? (canPick ? "home.pickHint" : "home.downloadHint") : "home.ready")}
+            {/if}
+          </p>
+        </div>
+        {#if running}
+          <button class="link" onclick={() => activeTab = "api"}>{t("home.connect")} →</button>
+        {/if}
+        <button
+          class="launch" class:danger={running}
+          disabled={serverBusy || transitioning || (!running && switching)}
+          onclick={() => {
+            if (!setup) return toggleServer();
+            if (canPick) openModelPicker();
+            else activeTab = "main";
+          }}
+        >
+          {#if setup}
+            {t(canPick ? "home.choose" : activeBroken || activeOutdated ? "home.manage" : "home.get")} →
+          {:else}
+            {t(transitioning ? "header." + status.state : running ? "home.stop" : "home.start")}
+          {/if}
+        </button>
+      </section>
+
+      <section class="{cardBase} col-span-full grid grid-cols-4 divide-x divide-border">
+        {#each [
+          ["speed", running ? metrics.tokens_per_sec?.toFixed(1) : null, "metrics.tokensPerSec", "M3 17a9 9 0 0 1 18 0M12 16l5-6"],
+          ["requests", running ? metrics.requests_per_min : null, "metrics.requestsPerMin", "M2 12h5l3-8 4 16 3-8h5"],
+          ["uptime", running && status.uptime_secs != null ? duration(status.uptime_secs) : null, "", "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2"],
+          ["memory", ram ? pct + "%" : null, "", "M3 6h18v11H3zM7 10v3m5-3v3m5-3v3M6 17v2m6-2v2m6-2v2"]
+        ] as [label, value, unit, path]}
+          <div class="px-6 first:pl-0 last:pr-0">
+            <h2 class="flex items-center gap-2 text-text-dim text-[13px]">
+              <svg width="18" height="18" class="text-accent" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none" aria-hidden="true">
+                <path d={String(path)}/>
+              </svg>
+              {t("home." + label)}
+            </h2>
+            <div class="flex items-baseline gap-2 mt-2">
+              <strong class="text-3xl font-semibold tabular-nums">{value ?? "—"}</strong>
+              <span class="text-text-dim text-[12px]">{unit ? t(String(unit)) : label === "memory" && ram ? bytes(ram.used_bytes) + " / " + bytes(ram.total_bytes) : ""}</span>
+            </div>
+            {#if label === "memory" && ram}
+              <div class="h-1 rounded-full bg-border overflow-hidden mt-1">
+                <div class="h-full {pct >= 92 ? 'bg-err' : pct >= 80 ? 'bg-warn' : 'bg-accent'}" style:width={Math.min(100, pct) + "%"}></div>
+              </div>
+            {/if}
+          </div>
+        {/each}
+      </section>
+
+      <section class="{cardBase} min-w-0">
+        <div class="flex items-center justify-between mb-4">
+          <h2 class="text-lg font-semibold">{t("home.model")}</h2>
+          <button class="link" onclick={() => activeTab = "main"}>{t("home.manage")} →</button>
+        </div>
+        <label for="home-model" class="text-text-dim text-[13px]">{t(running ? "home.next" : "home.chat")}</label>
+        <select id="home-model" class="mt-2" disabled={!config || !readyModels.length || savingStartup || switching || transitioning || serverBusy}
+          value={config?.active_model ?? ""} onchange={(e) => chooseModel(e.currentTarget)}>
+          <option value="" disabled>{t(readyModels.length ? "home.choose" : "home.empty")}</option>
+          {#if config?.active_model && !readyModels.some(m => m.id === config?.active_model)}
+            <option value={config.active_model} disabled>{config.active_model}</option>
+          {/if}
+          {#each readyModels as model}
+            <option value={model.id}>{model.id}</option>
+          {/each}
+        </select>
+        <p class="mt-3 truncate text-[13px] text-text-dim" title={config?.active_image_model ?? ""}>
+          {#if config?.active_image_model}
+            {t("home.image")} · {config.active_image_model}
+          {:else if activeModel}
+            {bytes(activeModel.size_bytes)} · {activeModel.label || activeModel.id}
+          {:else}
+            {t(readyModels.length ? "home.pickHint" : "home.downloadHint")}
+          {/if}
+        </p>
+      </section>
+      <section class={cardBase}>
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-lg font-semibold">{t("home.easy")}</h2>
+          <button class="link" onclick={() => activeTab = "tuning"}>{t("home.advanced")} →</button>
+        </div>
+        {#each ["launchAtLogin", "autoStart"] as key}
+          <label class="flex items-center justify-between gap-4 py-2 border-b border-border last:border-0 cursor-pointer">
+            <span>{t("server." + key)}<span class="block text-[12px] text-text-dim">{t("server." + key + ".hint")}</span></span>
+            <input type="checkbox" role="switch" class="startup" disabled={!config || savingStartup || switching}
+              checked={key === "launchAtLogin" ? launchAtLogin : config?.server.auto_start_server ?? false}
+              onchange={(e) => key === "launchAtLogin" ? toggleLaunchAtLogin(e.currentTarget) : saveAutoStartServer(e.currentTarget)}/>
+          </label>
+        {/each}
+      </section>
+    </div>
+  {/if}
   {#if activeTab === "tuning"}
   <!-- QUANT -->
   <section class="{cardBase} col-span-3">
@@ -2066,7 +2236,8 @@
             class="w-3.5 h-3.5 m-0 accent-accent"
             type="checkbox"
             checked={launchAtLogin}
-            onchange={(e) => toggleLaunchAtLogin((e.target as HTMLInputElement).checked)}
+            disabled={savingStartup || switching}
+            onchange={(e) => toggleLaunchAtLogin(e.currentTarget)}
           />
           <span class="dim">{t("server.launchAtLogin.hint")}</span>
         </label>
@@ -2077,8 +2248,9 @@
           <input
             class="w-3.5 h-3.5 m-0 accent-accent"
             type="checkbox"
-            bind:checked={config.server.auto_start_server}
-            onchange={saveAutoStartServer}
+            checked={config.server.auto_start_server}
+            disabled={savingStartup || switching}
+            onchange={(e) => saveAutoStartServer(e.currentTarget)}
           />
           <span class="dim">{t("server.autoStart.hint")}</span>
         </label>
@@ -2498,6 +2670,54 @@
 </footer>
 
 <style>
+  nav button, button.link {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    background: transparent;
+    border: 0;
+    color: var(--text-dim);
+    padding: 12px 16px;
+    border-radius: 0;
+  }
+  nav button:hover, button.link:hover { color: var(--text); }
+  nav button[aria-current] {
+    box-shadow: inset 0 -2px var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  button.link { color: var(--accent); padding: 4px 0; }
+  button.launch {
+    padding: 12px 24px;
+    border-radius: 8px;
+    font-weight: 600;
+  }
+  button.launch:not(.danger) { background: var(--accent); color: var(--bg); }
+  button.launch:hover { filter: brightness(1.1); }
+  .startup {
+    appearance: none;
+    width: 38px;
+    height: 22px;
+    border-radius: 16px;
+    flex-shrink: 0;
+    background: var(--border);
+    cursor: pointer;
+    padding: 3px;
+  }
+  .startup::after {
+    content: "";
+    display: block;
+    width: 16px;
+    height: 16px;
+    background: var(--text);
+    border-radius: 50%;
+  }
+  .startup:checked { background: var(--accent); }
+  .startup:checked::after { transform: translateX(16px); background: var(--bg); }
+  .startup:disabled { opacity: .6; }
+  .startup:focus-visible, #home-model:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
   /* Tooltip portal: appended to <body> by the `tooltip` action so it
      escapes ancestor overflow / stacking clipping. Must be :global() since
      the element lives outside this component's scoped CSS. */
