@@ -12,6 +12,9 @@ tauri-build = { version = "2.7.4", features = [] }
 [lints]
 workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-metal = { workspace = true }
+
 [dependencies]
 lumen-core = { workspace = true }
 tauri = { version = "2.12.5", features = [] }

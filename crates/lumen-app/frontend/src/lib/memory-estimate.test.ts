@@ -87,6 +87,8 @@ const {
   flashNextSettingsEnv,
   flashNextShadowedKeys,
   flashNextUsableBytes,
+  gpuCapBytes,
+  gpuCapPercent,
   flashNextLiveHeadroom,
   flashNextUsableNow,
   geometryForModel,
@@ -165,6 +167,23 @@ test("a model's name says which build, and the copy only shrinks the expert", ()
   assert.equal(MIXED_COPY.expertBytes, FLASH_NEXT_COPY_EXPERT_BYTES);
   // The copy is the same checkpoint on disk; its own file is counted where it is known.
   assert.equal(MIXED_COPY.diskModelBytes, MIXED.diskModelBytes);
+});
+
+test("Metal working-set percentages match launch byte rounding and invalid override defaults", () => {
+  const measured = 30_150_672_389;
+  for (const percent of [1, 87, 88, 89, 100]) {
+    const cap = gpuCapBytes(36, measured, percent);
+    assert.equal(cap, Math.floor(measured * percent / 100));
+    assert.equal(flashNextUsableBytes(36, Math.ceil(cap / GIB), cap), cap);
+  }
+  for (const raw of ["", "0", "-1", "101", "0x10", "1e2", "88.5", "NaN"]) {
+    assert.equal(gpuCapPercent(raw), 88);
+  }
+  assert.equal(gpuCapPercent(" +99 "), 99);
+  assert.equal(gpuCapBytes(36, null, 100), 27 * GIB);
+  assert.equal(flashNextUsableBytes(36, 12, measured), 12 * GIB);
+  assert.equal(flashNextFits(UNIFORM, 36, null, gpuCapBytes(36, measured, 1)), false);
+  assert.equal(flashNextFits(UNIFORM, 36, null, gpuCapBytes(36, measured, 100)), true);
 });
 
 test("usable memory is 2/3 of RAM up to 32 GiB and 3/4 above, times 0.88", () => {
@@ -773,7 +792,7 @@ test("the sizes, plan constants and speed tables match src/flash_next.rs", () =>
   assert.equal(num("WORKING_SET_SHARE_SMALL"), F.workingSetShareSmall);
   assert.equal(num("WORKING_SET_SHARE_LARGE"), F.workingSetShareLarge);
   assert.equal(num("SMALL_RAM_BYTES"), F.smallRamGib * GIB);
-  assert.equal(num("WORKING_SET_FILLABLE"), F.fillableShare);
+  assert.equal(num("WORKING_SET_FILLABLE"), F.defaultGpuPercent / 100);
   assert.equal(num("LIVE_HEADROOM_BYTES"), F.liveHeadroomBytes);
   assert.equal(num("LIVE_HEADROOM_RAM_SHARE"), F.liveHeadroomRamShare);
 

@@ -792,8 +792,8 @@ fn plan_line(device: u64, choice: &PoolChoice, plan: &MemoryPlan, use_head: bool
 
 impl Qwen4ExpRunner {
     pub(crate) fn load(dir: &Path) -> Result<(Self, LoadInfo)> {
-        let ws = crate::metal_memory::working_set_limit().unwrap_or(16_000_000_000) as f64;
-        let mut device = (ws * crate::metal_memory::WORKING_SET_SHARE) as u64;
+        let ws = crate::metal_memory::working_set_limit().unwrap_or(16_000_000_000);
+        let mut device = crate::metal_memory::clamp_memory_limit(usize::MAX, Some(ws)) as u64;
         // An operator who capped MLX's memory plans within it. The server applies
         // `LUMEN_MEMORY_LIMIT_GB` (GiB) after the model is loaded, so read it here as well.
         let capped = std::env::var("LUMEN_MEMORY_LIMIT_GB")

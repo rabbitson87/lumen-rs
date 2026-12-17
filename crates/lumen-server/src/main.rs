@@ -329,10 +329,9 @@ async fn main() -> Result<(), SendableError> {
     //   memory_limit — soft total cap. MLX starts evicting cache more
     //                  aggressively above this. Acts as a guard rail before
     //                  the hard wired ceiling. Whatever is asked for, it is
-    //                  lowered to 88% of the GPU's working set (see
-    //                  `metal_memory::WORKING_SET_SHARE`): above that, a long
-    //                  prefill fills the buffer cache past what the device can
-    //                  hold and dies with `Insufficient Memory`.
+    //                  capped at LUMEN_GPU_CAP_PERCENT of the GPU's recommended
+    //                  working set (default 88%). Larger percentages leave less
+    //                  headroom for other apps and long prefills.
     //
     // Defaults assume 36 GB M3 Max dev box. For 24 GB Mac Mini, set
     // `LUMEN_WIRED_LIMIT_GB=12 LUMEN_CACHE_LIMIT_GB=4 LUMEN_MEMORY_LIMIT_GB=14`.
@@ -423,8 +422,8 @@ async fn main() -> Result<(), SendableError> {
                         )
                     } else if memory_bytes < want_bytes {
                         format!(
-                            ", lowered from {memory_gb} GB to {:.0}% of the {:.1} GB GPU working set",
-                            lumen_mlx::metal_memory::WORKING_SET_SHARE * 100.0,
+                            ", lowered from {memory_gb} GB to {}% of the {:.1} GB GPU working set",
+                            lumen_mlx::metal_memory::working_set_percent(),
                             gib(ws.unwrap_or(0)),
                         )
                     } else {

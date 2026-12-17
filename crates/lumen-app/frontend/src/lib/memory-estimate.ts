@@ -538,12 +538,11 @@ export const FLASH_NEXT = {
    *  indexer's 128-dim key), bf16: the server's default (`LUMEN_QWEN4_KV_BF16`). */
   kvBytesPerToken: 29_952,
   attentionHeads: 24,
-  /** GPU working set as a share of RAM (Apple reports ~2/3 up to 32 GiB, ~3/4 above) and the
-   *  share of it the server lets itself fill (`WORKING_SET_SHARE` in lumen-mlx). */
+  /** Estimate only when Metal cannot report its recommended working set. */
   workingSetShareSmall: 2 / 3,
   workingSetShareLarge: 0.75,
   smallRamGib: 32,
-  fillableShare: 0.88,
+  defaultGpuPercent: 88,
   /** What the server leaves the rest of the machine when it plans within the memory free at its
    *  load (`LUMEN_MEMORY_PLAN_RECLAIMABLE`, on by default): 2 GB, or 5% of RAM if more. */
   liveHeadroomBytes: 2e9,
@@ -559,14 +558,26 @@ export function isFlashNextModelId(id: string | null | undefined): boolean {
   return s.includes("flash-next") || s.includes("qwen4_exp") || s.includes("qwen4-exp");
 }
 
-/** The part of `ramGb` GiB of RAM the server may fill, lowered to `memoryLimitGb` (GiB, what
- *  `LUMEN_MEMORY_LIMIT_GB` allows) when there is one. */
-export function flashNextUsableBytes(ramGb: number, memoryLimitGb?: number | null): number {
+/** Mirrors lumen_core::gpu::parse_percent, including malformed overrides. */
+export function gpuCapPercent(value?: number | string): number {
+  const n = typeof value === "string"
+    ? (/^\+?[0-9]+$/.test(value.trim()) ? Number(value) : NaN)
+    : value;
+  return n != null && Number.isInteger(n) && n >= 1 && n <= 100 ? n : FLASH_NEXT.defaultGpuPercent;
+}
+
+export function gpuCapBytes(ramGb: number, workingSetBytes?: number | null, percent?: number): number {
   const F = FLASH_NEXT;
-  const ram = ramGb * GB;
-  const share = ram <= F.smallRamGib * GB ? F.workingSetShareSmall : F.workingSetShareLarge;
-  const usable = ram * share * F.fillableShare;
-  return memoryLimitGb != null && memoryLimitGb > 0 ? Math.min(usable, memoryLimitGb * GB) : usable;
+  const share = ramGb <= F.smallRamGib ? F.workingSetShareSmall : F.workingSetShareLarge;
+  const workingSet = workingSetBytes && workingSetBytes > 0 ? workingSetBytes : ramGb * GB * share;
+  return Math.floor(workingSet * gpuCapPercent(percent) / 100);
+}
+
+/** The smaller of Metal's byte cap and the configured GiB allowance. */
+export function flashNextUsableBytes(
+  ramGb: number, memoryLimitGb?: number | null, capBytes = gpuCapBytes(ramGb),
+): number {
+  return memoryLimitGb != null && memoryLimitGb > 0 ? Math.min(capBytes, memoryLimitGb * GB) : capBytes;
 }
 
 /** What the server leaves the rest of the machine when it plans within what is free at its load
@@ -712,8 +723,10 @@ export function flashNextLaunchContext(
 }
 
 /** Whether a Mac with `ramGb` GiB runs `build` at its default plan. */
-export function flashNextFits(build: FlashNextBuild, ramGb: number, memoryLimitGb?: number | null): boolean {
-  return flashNextPlanFits(flashNextPlan(build, flashNextUsableBytes(ramGb, memoryLimitGb)));
+export function flashNextFits(
+  build: FlashNextBuild, ramGb: number, memoryLimitGb?: number | null, capBytes?: number,
+): boolean {
+  return flashNextPlanFits(flashNextPlan(build, flashNextUsableBytes(ramGb, memoryLimitGb, capBytes)));
 }
 
 /** RAM (GiB) below which `build` cannot run at its default plan. */

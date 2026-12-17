@@ -121,7 +121,7 @@ pub const KV_BYTES_PER_TOKEN: u64 = 29_952;
 const ATTENTION_HEADS: u64 = 24;
 /// The GPU working set as a share of RAM (Apple reports about 2/3 up to 32 GiB and 3/4 above;
 /// a 36 GB Mac is really ~0.78), and the share of it the server lets itself fill
-/// (`WORKING_SET_SHARE` in lumen-mlx).
+/// (the default in lumen-core).
 const WORKING_SET_SHARE_SMALL: f64 = 2.0 / 3.0;
 const WORKING_SET_SHARE_LARGE: f64 = 0.75;
 const SMALL_RAM_BYTES: u64 = 32 << 30;
@@ -146,15 +146,52 @@ pub const COPY_BYTES: u64 = 54_300_000_000;
 /// A copy smaller than this is an interrupted file copy, which the server would refuse to load.
 pub const COPY_COMPLETE_MIN_BYTES: u64 = 48_000_000_000;
 
-/// The part of `ram_bytes` the server may fill, lowered to `memory_limit` (what
-/// `LUMEN_MEMORY_LIMIT_GB` allows) when there is one.
-pub fn usable_bytes(ram_bytes: u64, memory_limit: Option<u64>) -> u64 {
+/// A real device supplies its working set. RAM-only estimates are used for
+/// hypothetical machines and when Metal cannot report a value.
+#[derive(Clone, Copy)]
+pub struct DeviceMemory {
+    pub ram: u64,
+    working_set: Option<u64>,
+}
+
+impl From<u64> for DeviceMemory {
+    fn from(ram: u64) -> Self {
+        Self {
+            ram,
+            working_set: None,
+        }
+    }
+}
+
+impl DeviceMemory {
+    pub fn current(ram: u64) -> Self {
+        Self {
+            ram,
+            working_set: crate::sysinfo::gpu_working_set_bytes(),
+        }
+    }
+
+    pub fn cap(self, cfg: &PersistentConfig) -> u64 {
+        let percent = cfg.gpu_cap_percent();
+        match self.working_set {
+            Some(bytes) => lumen_core::gpu::cap_bytes(bytes, percent),
+            None => (estimated_working_set(self.ram) * f64::from(percent) / 100.0) as u64,
+        }
+    }
+}
+
+fn estimated_working_set(ram_bytes: u64) -> f64 {
     let share = if ram_bytes <= SMALL_RAM_BYTES {
         WORKING_SET_SHARE_SMALL
     } else {
         WORKING_SET_SHARE_LARGE
     };
-    let usable = (ram_bytes as f64 * share * WORKING_SET_FILLABLE) as u64;
+    ram_bytes as f64 * share
+}
+
+/// Default budget for a hypothetical machine, for catalog sizing.
+pub fn usable_bytes(ram_bytes: u64, memory_limit: Option<u64>) -> u64 {
+    let usable = (estimated_working_set(ram_bytes) * WORKING_SET_FILLABLE) as u64;
     memory_limit.map_or(usable, |limit| usable.min(limit))
 }
 
@@ -318,6 +355,7 @@ pub fn planned_context(prompt_cap: Option<u64>, max_ctx: Option<u64>) -> Option<
 /// of the same name wins over the typed setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchPlan {
+    pub gpu_limit: u64,
     /// The build the launch runs (see [`Build::of_installed`]).
     pub build: Build,
     pub memory_limit: Option<u64>,
@@ -352,36 +390,54 @@ fn env_value(cfg: &PersistentConfig, key: &str) -> Option<u64> {
 /// The cap on MLX memory (bytes) a launch carries: an override, else the SERVER card's value,
 /// else the server's own 32 GiB; `None` when the caps are disabled.
 fn memory_limit(cfg: &PersistentConfig) -> Option<u64> {
-    let gib = cfg
-        .env_overrides
-        .get("LUMEN_MEMORY_LIMIT_GB")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .or(if cfg.server.disable_wired_limit {
-            None
-        } else {
-            Some(
-                cfg.server
-                    .memory_limit_gb
-                    .map_or(MEMORY_LIMIT_DEFAULT_GIB, |g| g as u64),
-            )
-        });
-    gib.map(|g| g << 30)
+    let gib = if let Some(raw) = cfg.env_overrides.get("LUMEN_MEMORY_LIMIT_GB") {
+        // Overrides replace the typed value. Malformed values fall back to
+        // the server's default, never to the shadowed value.
+        raw.trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .or_else(|| cfg.typed_memory_caps().then_some(MEMORY_LIMIT_DEFAULT_GIB))
+    } else {
+        cfg.typed_memory_caps().then(|| {
+            cfg.server
+                .memory_limit_gb
+                .map_or(MEMORY_LIMIT_DEFAULT_GIB, |g| g as u64)
+        })
+    };
+    gib.map(|g| g.saturating_mul(1 << 30))
 }
 
 /// The `LUMEN_MAX_PROMPT_TOKENS` the app sends a Flash-Next server on a Mac with `ram_bytes`,
 /// when the user has not set one: the longest prompt the server plans for by default.
-pub fn default_prompt_tokens(cfg: &PersistentConfig, ram_bytes: u64) -> u64 {
-    default_context(usable_bytes(ram_bytes, memory_limit(cfg)))
+pub fn default_prompt_tokens(cfg: &PersistentConfig, device: impl Into<DeviceMemory>) -> u64 {
+    default_context(
+        device
+            .into()
+            .cap(cfg)
+            .min(memory_limit(cfg).unwrap_or(u64::MAX)),
+    )
 }
 
-pub fn launch_plan(cfg: &PersistentConfig, ram_bytes: u64, build: Build) -> LaunchPlan {
+impl LaunchPlan {
+    pub fn usable_bytes(&self) -> u64 {
+        self.gpu_limit.min(self.memory_limit.unwrap_or(u64::MAX))
+    }
+}
+
+pub fn launch_plan(
+    cfg: &PersistentConfig,
+    device: impl Into<DeviceMemory>,
+    build: Build,
+) -> LaunchPlan {
+    let gpu_limit = device.into().cap(cfg);
     let memory_limit = memory_limit(cfg);
     let prompt_cap = env_value(cfg, "LUMEN_MAX_PROMPT_TOKENS")
-        .unwrap_or_else(|| default_context(usable_bytes(ram_bytes, memory_limit)));
+        .unwrap_or_else(|| default_context(gpu_limit.min(memory_limit.unwrap_or(u64::MAX))));
     let max_ctx =
         env_value(cfg, "LUMEN_MAX_CTX").or(Some(cfg.context.max as u64).filter(|&c| c > 0));
     LaunchPlan {
+        gpu_limit,
         build,
         memory_limit,
         chunk: env_value(cfg, "LUMEN_QWEN35_PREFILL_CHUNK"),
@@ -1014,6 +1070,35 @@ mod tests {
             threads: 3,
             budget: Duration::from_secs(5),
         }
+    }
+
+    #[test]
+    fn device_working_set_drives_launch_and_respects_a_lower_allowance() {
+        let mut cfg = PersistentConfig::default();
+        cfg.server.memory_limit_gb = Some(32);
+        let ws = 30_150_672_384;
+        let device = DeviceMemory {
+            ram: 36 * GIB,
+            working_set: Some(ws),
+        };
+        assert_eq!(
+            DeviceMemory::from(36 * GIB).cap(&cfg),
+            usable_bytes(36 * GIB, None)
+        );
+        for percent in [1, 88, 89, 100] {
+            cfg.server.gpu_cap_percent = percent;
+            let plan = launch_plan(&cfg, device, Build::UNIFORM);
+            assert_eq!(plan.usable_bytes(), ws * u64::from(percent) / 100);
+            assert_eq!(
+                default_prompt_tokens(&cfg, device),
+                default_context(plan.usable_bytes())
+            );
+        }
+        cfg.server.memory_limit_gb = Some(22);
+        assert_eq!(
+            launch_plan(&cfg, device, Build::UNIFORM).usable_bytes(),
+            22 * GIB
+        );
     }
 
     #[test]
@@ -1724,6 +1809,17 @@ mod tests {
             launch_plan(&cfg, 36 * GIB, Build::UNIFORM).ctx_tokens,
             Some(8_192)
         );
+    }
+
+    #[test]
+    fn invalid_memory_override_never_reinstates_a_shadowed_allowance() {
+        let mut cfg = app_config();
+        cfg.server.memory_limit_gb = Some(5);
+        cfg.env_overrides
+            .insert("LUMEN_MEMORY_LIMIT_GB".into(), "bad".into());
+        assert_eq!(memory_limit(&cfg), Some(32 * GIB));
+        cfg.server.disable_wired_limit = true;
+        assert_eq!(memory_limit(&cfg), None);
     }
 
     /// The settings card's typed fields plan the launch exactly as the overrides above do, and

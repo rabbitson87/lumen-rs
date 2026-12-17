@@ -6,6 +6,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export type CorsMode = "off" | "localhost" | "all";
 
 export interface ServerConfig {
+  gpu_cap_percent: number;
   host: string;
   port: number;
   cors: CorsMode;
@@ -250,6 +251,7 @@ export interface MemoryDefaults {
 }
 
 export interface SystemInfo {
+  gpu_working_set_bytes: number | null;
   ram_gb: number;
   arch: string;
   recommended: MemoryDefaults;
@@ -419,8 +421,8 @@ export interface UpdateProgress {
 
 export const api = {
   getConfig: () => invoke<PersistentConfig>("get_config"),
-  previewMemoryPlan: (memoryGb: number) =>
-    invoke<MemoryPlan | null>("preview_memory_plan", { memoryGb }),
+  previewMemoryPlan: (memoryGb: number, gpuCapPercent?: number) =>
+    invoke<MemoryPlan | null>("preview_memory_plan", { memoryGb, gpuCapPercent }),
   updateServerConfig: (server: ServerConfig) =>
     invoke<PersistentConfig>("update_server_config", { server }),
   updateQuantConfig: (quant: QuantConfig) =>

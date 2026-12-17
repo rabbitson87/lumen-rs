@@ -3026,6 +3026,7 @@ dependencies = [
  "libc",
  "lumen-core",
  "nix",
+ "objc2-metal",
  "reqwest",
  "serde",
  "serde_json",

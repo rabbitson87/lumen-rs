@@ -138,7 +138,10 @@ pub mod metal_memory {
     /// prefill whose temporary buffers differ in size from one chunk to the next
     /// fills the cache up to the trigger and then fails with `Insufficient
     /// Memory` instead of recycling it.
-    pub const WORKING_SET_SHARE: f64 = 0.88;
+    pub fn working_set_percent() -> u8 {
+        use lumen_core::gpu;
+        std::env::var(gpu::CAP_ENV).map_or(gpu::DEFAULT_PERCENT, |s| gpu::parse_percent(&s))
+    }
 
     /// The memory a model's plan was made within when that is less than the working set's
     /// share (Flash-Next plans its expert pool from what other apps leave free at load): 0
@@ -160,11 +163,16 @@ pub mod metal_memory {
         }
     }
 
-    /// `configured` lowered to [`WORKING_SET_SHARE`] of `working_set`; unchanged
-    /// when the working set is unknown.
+    /// Unknown devices retain the configured memory limit.
     pub fn clamp_memory_limit(configured: usize, working_set: Option<usize>) -> usize {
+        clamp_to_percent(configured, working_set, working_set_percent())
+    }
+
+    fn clamp_to_percent(configured: usize, working_set: Option<usize>, percent: u8) -> usize {
         match working_set {
-            Some(ws) if ws > 0 => configured.min((ws as f64 * WORKING_SET_SHARE) as usize),
+            Some(ws) if ws > 0 => {
+                configured.min(lumen_core::gpu::cap_bytes(ws as u64, percent) as usize)
+            }
             _ => configured,
         }
     }
@@ -178,7 +186,8 @@ pub mod metal_memory {
         fn a_limit_above_the_device_is_pulled_down_to_its_share() {
             // The 36 GB Mac this was found on: 28.1 GiB working set, 32 GiB asked for.
             let ws = (28.1 * GIB as f64) as usize;
-            let got = clamp_memory_limit(32 * GIB, Some(ws));
+            let got = clamp_to_percent(32 * GIB, Some(ws), 88);
+            assert_eq!(clamp_to_percent(32 * GIB, Some(ws), 100), ws);
             assert_eq!(got, (ws as f64 * 0.88) as usize);
             assert!(got < ws, "must leave room for other apps");
         }
@@ -186,7 +195,7 @@ pub mod metal_memory {
         #[test]
         fn a_limit_already_below_the_share_is_left_alone() {
             let ws = 100 * GIB;
-            assert_eq!(clamp_memory_limit(32 * GIB, Some(ws)), 32 * GIB);
+            assert_eq!(clamp_to_percent(32 * GIB, Some(ws), 88), 32 * GIB);
         }
 
         #[test]

@@ -41,6 +41,8 @@
     flashNextMaxContext,
     flashNextSettingsEnabled,
     flashNextUsableBytes,
+    gpuCapBytes,
+    gpuCapPercent,
     isFlashNextModelId,
     type ModelFamily,
   } from "./lib/memory-estimate";
@@ -156,7 +158,10 @@
   const simple = $derived(activeTab === "dashboard");
 
   function showTab(tab: TopTab) {
-    if (!savingPlan) draftBudget = null;
+    if (!savingPlan) {
+      draftBudget = null;
+      draftGpu = null;
+    }
     if (tab === "dashboard") {
       logsOpen = false;
       envOpen = false;
@@ -467,9 +472,14 @@
   // wins, then the SERVER card's value, then the server's own 32. `null` when the caps are off.
   let flashNextMemoryLimitGb = $derived.by(() => {
     if (!config) return null;
-    const over = Number(config.env_overrides.LUMEN_MEMORY_LIMIT_GB);
-    if (over > 0) return over;
-    return config.server.disable_wired_limit ? null : (config.server.memory_limit_gb ?? 32);
+    const raw = config.env_overrides.LUMEN_MEMORY_LIMIT_GB?.trim();
+    if (raw != null) {
+      // A malformed override still shadows the configured allowance.
+      const value = /^\+?[0-9]+$/.test(raw) ? BigInt(raw) : 0n;
+      if (value > 0n && value <= 0xffff_ffff_ffff_ffffn) return Number(value);
+      return gpuBypassed ? null : 32;
+    }
+    return gpuBypassed ? null : (config.server.memory_limit_gb ?? 32);
   });
 
   // Only Flash-Next uses the dedicated streaming-expert planner.
@@ -485,7 +495,7 @@
         flashStatus,
       );
       const chunk = Number(launchEnv.LUMEN_QWEN35_PREFILL_CHUNK) || null;
-      const usable = flashNextUsableBytes(systemInfo.ram_gb, flashNextMemoryLimitGb);
+      const usable = flashNextUsableBytes(systemInfo.ram_gb, flashNextMemoryLimitGb, capBytes);
       const build = flashNextLaunchBuild(activeModel.id, launchEnv);
       return Math.round(flashNextMaxContext(build, usable, chunk) / 1024);
     }
@@ -502,7 +512,7 @@
   function recFits(r: RecommendedModel): boolean {
     if (!systemInfo) return true;
     return r.family === "qwen4-exp"
-      ? flashNextFits(flashNextBuildOf(r.id), systemInfo.ram_gb)
+      ? flashNextFits(flashNextBuildOf(r.id), systemInfo.ram_gb, flashNextMemoryLimitGb, capBytes)
       : r.min_ram_gb <= systemInfo.ram_gb;
   }
 
@@ -749,10 +759,23 @@
   const automatic = $derived(!dedicated && !!config?.context.auto_memory && (!!plan || planPending || !!planError));
   const flexibleReply = $derived(plan?.output_uses_remaining_context);
   const insufficient = $derived(automatic && plan?.context_tokens === 0);
-  const blockedByPlan = $derived(savingPlan || (config?.context.auto_memory &&
-    (planPending || !!planError || insufficient || draftBudget != null)));
   const supportsBatch = $derived(plan?.supports_batch ?? activeModel?.supports_batch ?? true);
   const overrides = $derived(config?.env_overrides ?? {});
+  const gpuBypassed = $derived(!!config?.active_image_model || !!config?.server.disable_wired_limit ||
+    overrides.LUMEN_DISABLE_WIRED_LIMIT === "1");
+  const gpuOverride = $derived(overrides.LUMEN_GPU_CAP_PERCENT);
+  const savedGpu = $derived(gpuCapPercent(gpuOverride ?? (gpuBypassed ? undefined : config?.server.gpu_cap_percent)));
+  let draftGpu = $state<number | null>(null);
+  const gpuPercent = $derived(draftGpu ?? savedGpu);
+  const drafting = $derived(draftBudget != null || draftGpu != null);
+  const blockedByPlan = $derived(savingPlan || drafting || (config?.context.auto_memory &&
+    (planPending || !!planError || insufficient)));
+  const workingSet = $derived(systemInfo?.gpu_working_set_bytes);
+  const maxGpuBytes = $derived(gpuCapBytes(systemInfo?.ram_gb ?? 16, workingSet, 100));
+  const capBytes = $derived(gpuCapBytes(systemInfo?.ram_gb ?? 16, workingSet, gpuPercent));
+  const allowanceGb = $derived(draftBudget ?? flashNextMemoryLimitGb ?? savedBudget);
+  const effectiveBytes = $derived(Math.min(allowanceGb * gib, capBytes));
+
   const batchOverride = $derived(overrides.LUMEN_MLX_BATCH_DECODE ??
     (/^(1|on|yes|true)$/i.test(overrides.LUMEN_MLX_SERVER_MODE?.trim() ?? "") ? "1" : undefined));
   const widthOverride = $derived(overrides.LUMEN_MLX_BATCH_MAX ??
@@ -770,6 +793,7 @@
     const source = config;
     const selected = source?.active_model;
     const amount = budget;
+    const percent = gpuPercent;
     let stale = false;
     planError = "";
     if (!selected) {
@@ -780,11 +804,11 @@
     }
 
     planPending = true;
-    draftSource = draftBudget == null ? null : source;
+    draftSource = drafting ? source : null;
     const run = async () => {
       previewBusy = true;
       try {
-        const result = await api.previewMemoryPlan(amount);
+        const result = await api.previewMemoryPlan(amount, percent);
         // Requests run serially, so a slower slider sample can still advance
         // the display during a drag, but never across a save or model switch.
         if (stale && (!result || draftSource !== source || savingPlan)) return;
@@ -804,7 +828,7 @@
       if (previewBusy) nextPreview = run;
       else void run();
     };
-    const frame = draftBudget == null ? null : requestAnimationFrame(schedule);
+    const frame = drafting ? requestAnimationFrame(schedule) : null;
     if (frame == null) schedule();
     return () => {
       stale = true;
@@ -833,8 +857,31 @@
       planSaveError = String(error);
     } finally {
       draftBudget = null;
+      draftGpu = null;
       savingPlan = false;
     }
+  }
+
+  function previewGpu(input: HTMLInputElement) {
+    if (input.validity.valid) {
+      draftGpu = input.valueAsNumber === savedGpu ? null : input.valueAsNumber;
+    }
+  }
+
+  function commitGpu(input: HTMLInputElement) {
+    planSaveError = "";
+    const percent = input.valueAsNumber;
+    if (!input.checkValidity() || !Number.isInteger(percent)) {
+      draftGpu = null;
+      input.value = String(savedGpu);
+      planSaveError = t("gpu.range");
+      return;
+    }
+    if (percent === savedGpu) {
+      draftGpu = null;
+      return;
+    }
+    void savePlan(c => api.updateServerConfig({ ...c.server, gpu_cap_percent: percent }));
   }
 
   function commitBudget(input: HTMLInputElement) {
@@ -1427,9 +1474,6 @@
               <span class="dim">{fill(t("memory.prompt"), { count: plan.prompt_tokens.toLocaleString() })}</span>
               {#if flexibleReply}<span class="dim">{t("memory.flexibleReply")}</span>{/if}
             {/if}
-            {#if plan.effective_budget_bytes < plan.budget_gb * gib}
-              <span class="text-warn">{t("memory.gpu")} {(plan.effective_budget_bytes / gib).toFixed(1)} GiB</span>
-            {/if}
           </div>
           {#if insufficient}
             <p class="text-warn text-[13px]" role="alert">{t("memory.low")}</p>
@@ -1479,6 +1523,48 @@
         </details>
       </div>
     </div>
+    {#if systemInfo}
+      {#if gpuBypassed}
+        <p class="text-[12px] dim mt-2">{t("gpu.bypass")}</p>
+      {:else}
+        {@const gpuLocked = busy || gpuOverride != null}
+        {@const high = gpuPercent >= 88}
+        {@const canRaise = overrides.LUMEN_MEMORY_LIMIT_GB == null && allowanceGb * gib < capBytes}
+        <div class="gpu-row border-t border-border mt-2 pt-2 tabular-nums">
+          <div class="flex items-center gap-3">
+            <label for="gpu-percent" class="font-semibold text-[13px]">{t("gpu.title")}</label>
+            <input type="range" id="gpu-percent" class="flex-1 min-w-0 {high ? 'accent-warn' : 'accent-accent'}"
+              min="1" max="100" step="1" disabled={gpuLocked} value={gpuPercent}
+              oninput={(e) => previewGpu(e.currentTarget)} onchange={(e) => commitGpu(e.currentTarget)}/>
+            <div class="flex items-center gap-1" class:text-warn={high}>
+              <input type="number" min="1" max="100" step="1" required
+                class="!w-20 !py-1 {high ? '!text-warn !border-warn' : ''}" aria-label={t("gpu.title") + " (%)"}
+                disabled={gpuLocked} value={gpuPercent}
+                oninput={(e) => previewGpu(e.currentTarget)} onchange={(e) => commitGpu(e.currentTarget)}/>
+              %
+            </div>
+            <span class="text-[12px]">
+              {#if !workingSet}<span class="dim">{t("gpu.estimated")}</span>{/if}
+              {(capBytes / gib).toFixed(2)} GiB <span class="dim">/ {t("gpu.max")} {(maxGpuBytes / gib).toFixed(2)} GiB</span>
+            </span>
+            <strong class="text-[13px] text-accent">{t("gpu.effective")} {(effectiveBytes / gib).toFixed(2)} GiB</strong>
+          </div>
+          <div class="flex flex-wrap items-center gap-x-3 text-[12px] mt-1 min-h-6">
+            <span class="dim">{t("gpu.default")}</span>
+            {#if high}<span class="text-warn">{t("gpu.warning")}</span>{/if}
+            {#if gpuOverride != null || overrides.LUMEN_MEMORY_LIMIT_GB != null}
+              <span class="dim">{t("memory.override")}</span>
+            {/if}
+            {#if canRaise}
+              <button class="link ml-auto !py-0" disabled={busy || drafting}
+                onclick={() => savePlan(c => api.updateServerConfig({ ...c.server, memory_limit_gb: Math.ceil(capBytes / gib) }))}>
+                {t("gpu.use")} · {Math.ceil(capBytes / gib)} GiB
+              </button>
+            {/if}
+          </div>
+        </div>
+      {/if}
+    {/if}
     {#if running}<p class="dim text-[12px] mt-2">{t("memory.restart")}</p>{/if}
     {#if planError || planSaveError}
       <div class="flex items-center gap-3">
@@ -1872,6 +1958,7 @@
       enabled={flashNextEnabled}
       ramGb={systemInfo?.ram_gb}
       memoryLimitGb={flashNextMemoryLimitGb}
+      {capBytes}
       contextMax={config.context.max}
       memoryNow={memoryUsage}
       status={flashStatus}
@@ -1910,6 +1997,7 @@
           contextPrefill={config?.context.prefill}
           defaultMaxTokens={config?.context.default_max_tokens}
           ramGb={systemInfo?.ram_gb}
+          capBytes={gpuBypassed ? undefined : capBytes}
           budgetDefault={config?.server.memory_limit_gb ?? undefined}
           availableGb={availableGb}
           activeModelBytes={activeModel?.size_bytes}

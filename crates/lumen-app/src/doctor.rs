@@ -585,7 +585,7 @@ fn flash_next_checks(cfg: &PersistentConfig) -> Vec<CheckResult> {
     if let Some(ram) = sysinfo::total_ram_bytes() {
         out.push(flash_next_ram_check(
             ram,
-            &flash_next::launch_plan(cfg, ram, build),
+            &flash_next::launch_plan(cfg, flash_next::DeviceMemory::current(ram), build),
         ));
     }
     out.push(flash_next_disk_check(
@@ -614,7 +614,7 @@ fn flash_next_checks(cfg: &PersistentConfig) -> Vec<CheckResult> {
 fn flash_next_ram_check(ram_bytes: u64, launch: &LaunchPlan) -> CheckResult {
     const NAME: &str = "Flash-Next memory";
     let ram_gb = ram_bytes >> 30;
-    let usable = flash_next::usable_bytes(ram_bytes, launch.memory_limit);
+    let usable = launch.usable_bytes();
     let plan = flash_next::plan_memory(launch.build, usable, launch.chunk, launch.ctx_tokens);
     let trunk = gb(launch.build.trunk_bytes);
     if plan.fits() {
@@ -959,8 +959,12 @@ pub fn probe_flash_next_ssd(
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     // The pool this Mac's launch would get, and whether the server would read the pack.
     let pool_gb = sysinfo::total_ram_bytes().map_or(FALLBACK_POOL_GB, |ram| {
-        let launch = flash_next::launch_plan(cfg, ram, flash_next::Build::of_installed(cfg, &dir));
-        let usable = flash_next::usable_bytes(ram, launch.memory_limit);
+        let launch = flash_next::launch_plan(
+            cfg,
+            flash_next::DeviceMemory::current(ram),
+            flash_next::Build::of_installed(cfg, &dir),
+        );
+        let usable = launch.usable_bytes();
         let plan = flash_next::plan_memory(launch.build, usable, launch.chunk, launch.ctx_tokens);
         gb(plan.pool_bytes())
     });
@@ -1168,8 +1172,9 @@ mod flash_next_tests {
     }
 
     /// What a launch with the memory plan's own defaults hands the server.
-    fn default_launch() -> LaunchPlan {
+    fn default_launch(gib: u64) -> LaunchPlan {
         LaunchPlan {
+            gpu_limit: flash_next::usable_bytes(gib * GIB, None),
             build: flash_next::Build::UNIFORM,
             memory_limit: None,
             chunk: None,
@@ -1179,7 +1184,7 @@ mod flash_next_tests {
 
     #[test]
     fn a_16_gb_mac_is_told_its_pool_and_an_8_gb_one_what_it_needs() {
-        let ok = flash_next_ram_check(16 * GIB, &default_launch());
+        let ok = flash_next_ram_check(16 * GIB, &default_launch(16));
         assert_eq!(ok.status, CheckStatus::Pass);
         // 16 GB is a tight machine: 8K prompts, 512-token chunks, a ~5.4 GB pool.
         assert_eq!(ok.message, "16 GB RAM: expert pool ~5.4 GB at 8192 tokens");
@@ -1191,7 +1196,7 @@ mod flash_next_tests {
             "{detail}"
         );
 
-        let short = flash_next_ram_check(8 * GIB, &default_launch());
+        let short = flash_next_ram_check(8 * GIB, &default_launch(8));
         assert_eq!(short.status, CheckStatus::Warn);
         assert_eq!(short.message, "8 GB RAM, Flash-Next needs ~12 GB");
         assert!(short.fix_hint.is_some());
@@ -1203,7 +1208,7 @@ mod flash_next_tests {
     fn the_mixed_build_is_planned_with_its_own_resident_weights() {
         let launch = LaunchPlan {
             build: flash_next::Build::MIXED,
-            ..default_launch()
+            ..default_launch(16)
         };
         let ok = flash_next_ram_check(16 * GIB, &launch);
         assert_eq!(ok.status, CheckStatus::Pass);
@@ -1214,7 +1219,13 @@ mod flash_next_tests {
             "{detail}"
         );
         assert!(detail.contains("one staging region only"), "{detail}");
-        let short = flash_next_ram_check(12 * GIB, &launch);
+        let short = flash_next_ram_check(
+            12 * GIB,
+            &LaunchPlan {
+                build: launch.build,
+                ..default_launch(12)
+            },
+        );
         assert_eq!(short.message, "12 GB RAM, Flash-Next needs ~16 GB");
         assert!(
             short
@@ -1228,14 +1239,14 @@ mod flash_next_tests {
     fn a_pool_under_4_2_gb_gets_the_one_staging_region_note_and_still_passes() {
         // An 11 GB Mac: pool ~2.6 GB is under the floor, so it does not fit at all ...
         assert_eq!(
-            flash_next_ram_check(11 * GIB, &default_launch()).status,
+            flash_next_ram_check(11 * GIB, &default_launch(11)).status,
             CheckStatus::Warn
         );
         // ... and one with a pool between the floor and 4.2 GB (an 8 GiB memory limit on a
         // big Mac: ~3.9 GB) runs, with the note.
         let launch = LaunchPlan {
             memory_limit: Some(8 * GIB),
-            ..default_launch()
+            ..default_launch(36)
         };
         let c = flash_next_ram_check(36 * GIB, &launch);
         assert_eq!(c.status, CheckStatus::Pass, "{}", c.message);
@@ -1248,7 +1259,7 @@ mod flash_next_tests {
         // Mac no longer fits, though a shorter prompt would.
         let launch = LaunchPlan {
             ctx_tokens: Some(98_304),
-            ..default_launch()
+            ..default_launch(16)
         };
         let c = flash_next_ram_check(16 * GIB, &launch);
         assert_eq!(c.status, CheckStatus::Warn);
@@ -1260,7 +1271,13 @@ mod flash_next_tests {
         assert!(hint.contains("LUMEN_MAX_PROMPT_TOKENS"));
         assert!(hint.contains("comes out of the GPU's share of RAM"));
         // On a 36 GB Mac the same prompt fits, with a smaller pool than the default's.
-        let big = flash_next_ram_check(36 * GIB, &launch);
+        let big = flash_next_ram_check(
+            36 * GIB,
+            &LaunchPlan {
+                ctx_tokens: launch.ctx_tokens,
+                ..default_launch(36)
+            },
+        );
         assert_eq!(
             big.message,
             "36 GB RAM: expert pool ~16.8 GB at 98304 tokens"

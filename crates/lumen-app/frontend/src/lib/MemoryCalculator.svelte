@@ -25,6 +25,7 @@
     defaultMaxTokens?: number;
     /** Machine RAM (GB) — caps the budget and warns on over-allocation. */
     ramGb?: number;
+    capBytes?: number;
     /** Current server `memory_limit_gb` — seeds the budget (clamped to RAM). */
     budgetDefault?: number;
     /** Live memory free for the model = RAM − other processes (from the poll). */
@@ -59,6 +60,7 @@
     contextPrefill,
     defaultMaxTokens,
     ramGb,
+    capBytes,
     budgetDefault,
     availableGb,
     activeModelBytes,
@@ -91,6 +93,8 @@
     v != null && ["1", "true", "on", "yes"].includes(v.trim().toLowerCase());
 
   let budgetGB = $state(31);
+  const effectiveBytes = $derived(Math.min(budgetGB * GB, capBytes ?? Infinity));
+  const effectiveLabel = $derived((effectiveBytes / GB).toLocaleString(undefined, { maximumFractionDigits: 2 }));
   let kvMode = $state<KvMode>("bf16");
   let bits = $state(8); // LUMEN_QWEN35_TQ_KV_BITS — quality (storage unaffected)
   let packed = $state(false); // preview: uint4 packing (not yet wired)
@@ -169,7 +173,7 @@
     effGeom
       ? {
           geometry: effGeom,
-          budgetBytes: budgetGB * GB,
+          budgetBytes: effectiveBytes,
           kvMode: effMode,
           chunkTokens: chunk,
           prefixCache,
@@ -225,7 +229,7 @@
   let recoNote = $state<"" | "ok" | "aggressive" | "tooSmall">("");
   function optimize() {
     if (!effGeom) return;
-    const r = recommendForBudget(effGeom, budgetGB * GB);
+    const r = recommendForBudget(effGeom, effectiveBytes);
     kvMode = r.kvMode;
     bits = r.bits;
     packed = false;
@@ -340,6 +344,9 @@
       >{t("memcalc.optimize")}</button>
     </div>
     <div class="dim text-[10px] mb-2 leading-snug">{t("memcalc.budget.hint")}</div>
+    {#if effectiveBytes < budgetGB * GB}
+      <p class="dim text-xs">{t("gpu.effective")} {effectiveLabel} GiB</p>
+    {/if}
     {#if ramGb && budgetGB > ramGb}
       <div class="text-err text-[10px] mb-2 leading-snug">
         {t("memcalc.budget.overRam")
@@ -354,7 +361,7 @@
         class:text-warn={recoNote === "aggressive"}
         class:text-err={recoNote === "tooSmall"}
       >
-        {t(`memcalc.reco.${recoNote}`).replace("{budget}", String(budgetGB))}
+        {t(`memcalc.reco.${recoNote}`).replace("{budget}", effectiveLabel)}
       </div>
     {/if}
 
@@ -469,7 +476,7 @@
       <div class="flex items-baseline justify-between gap-2 mb-1.5">
         <span class="dim text-[10px] shrink-0">{t("memcalc.peak")}</span>
         <span class="mono text-[11px] whitespace-nowrap {breakdown.fits ? '' : 'text-err'}">
-          {fmt(breakdown.peakBytes)} / {budgetGB.toFixed(0)} GB · {(breakdown.utilization * 100).toFixed(0)}%{breakdown.fits ? "" : " ⚠"}
+          {fmt(breakdown.peakBytes)} / {effectiveLabel} GiB · {(breakdown.utilization * 100).toFixed(0)}%{breakdown.fits ? "" : " ⚠"}
         </span>
       </div>
       <!-- Component breakdown -->
@@ -491,7 +498,7 @@
 
     <!-- Comparison table -->
     <div class="text-[10px] text-text-dim uppercase tracking-wider mb-1">
-      {t("memcalc.table.title").replace("{budget}", String(budgetGB))}
+      {t("memcalc.table.title").replace("{budget}", effectiveLabel)}
     </div>
     <div class="overflow-x-auto">
       <table class="text-[10.5px] mono border-collapse">

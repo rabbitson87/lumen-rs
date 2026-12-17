@@ -35,6 +35,7 @@
   interface Props {
     /** Installed RAM (GB, from the system probe). */
     ramGb?: number;
+    capBytes?: number;
     /** The cap on MLX memory in GiB the launch will carry (`LUMEN_MEMORY_LIMIT_GB`); `null` = none. */
     memoryLimitGb?: number | null;
     /** The build that launch runs (`flashNextLaunchBuild` of the model shown and `env`). */
@@ -55,6 +56,7 @@
   }
   let {
     ramGb,
+    capBytes,
     memoryLimitGb = null,
     build,
     env,
@@ -69,7 +71,7 @@
 
   // The system probe falls back to 16 GB when it cannot read the RAM; so does this.
   const ram = $derived(ramGb && ramGb > 0 ? ramGb : 16);
-  const usable = $derived(flashNextUsableBytes(ram, memoryLimitGb));
+  const usable = $derived(flashNextUsableBytes(ram, memoryLimitGb, capBytes));
   // What the server does on this Mac when nothing is overridden.
   const defaults = $derived(flashNextPlan(build, usable));
   // This Mac's measured memory and SSD speeds; without both there is no estimate for it.
@@ -109,7 +111,7 @@
   const capped = $derived(
     memoryLimitGb != null &&
       memoryLimitGb > 0 &&
-      flashNextUsableBytes(ram) > flashNextUsableBytes(ram, memoryLimitGb),
+      flashNextUsableBytes(ram, null, capBytes) > usable,
   );
 
   // The server plans its pool within what other apps leave free when it loads: what a server

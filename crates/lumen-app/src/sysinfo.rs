@@ -14,6 +14,8 @@ use serde::Serialize;
 pub struct SystemInfo {
     /// Total installed RAM in GB (rounded).
     pub ram_gb: usize,
+    /// Metal's recommended working set, before the user's percentage and memory allowance.
+    pub gpu_working_set_bytes: Option<u64>,
     /// CPU architecture as reported by `std::env::consts::ARCH` (`aarch64` /
     /// `x86_64`).
     pub arch: &'static str,
@@ -171,6 +173,20 @@ pub fn current_memory_usage(server_pid: Option<u32>) -> Option<MemoryUsage> {
     })
 }
 
+pub fn gpu_working_set_bytes() -> Option<u64> {
+    static BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
+            let bytes = MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize();
+            (bytes > 0).then_some(bytes)
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
+    })
+}
+
 pub fn probe() -> SystemInfo {
     // Fall back to a conservative 16 GB assumption if the syscall fails. We'd
     // rather over-evict than starve the OS — 16 GB is the floor for any
@@ -178,6 +194,7 @@ pub fn probe() -> SystemInfo {
     let ram_gb = total_ram_gb().unwrap_or(16);
     SystemInfo {
         ram_gb,
+        gpu_working_set_bytes: gpu_working_set_bytes(),
         arch: std::env::consts::ARCH,
         recommended: ram_defaults(ram_gb),
     }

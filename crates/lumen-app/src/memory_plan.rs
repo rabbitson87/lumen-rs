@@ -1,5 +1,6 @@
 //! One model-specific budget for the preview, saved configuration and server launch.
 use crate::config::{ManualContext, PersistentConfig, QuantKvMode};
+use crate::flash_next::DeviceMemory;
 use crate::{catalog::ModelFamily, flash_next, models, sysinfo};
 use lumen_core::context::ContextWindow;
 use serde::Serialize;
@@ -80,7 +81,12 @@ enum ModelProfile {
 }
 
 impl ModelProfile {
-    fn preview(self, cfg: &PersistentConfig, budget_gb: usize, ram: u64) -> MemoryPlan {
+    fn preview(
+        self,
+        cfg: &PersistentConfig,
+        budget_gb: usize,
+        ram: impl Into<DeviceMemory>,
+    ) -> MemoryPlan {
         match self {
             Self::Resident(g) => plan(cfg, g, budget_gb, ram),
             Self::Streamed(build) => streamed_plan(cfg, build, ram),
@@ -279,8 +285,16 @@ fn sessions(cfg: &PersistentConfig, family: Family) -> u64 {
         .into()
 }
 
-fn plan(cfg: &PersistentConfig, g: Geometry, budget_gb: usize, ram: u64) -> MemoryPlan {
-    let effective = flash_next::usable_bytes(ram, Some((budget_gb as u64).saturating_mul(GIB)));
+fn plan(
+    cfg: &PersistentConfig,
+    g: Geometry,
+    budget_gb: usize,
+    ram: impl Into<DeviceMemory>,
+) -> MemoryPlan {
+    let effective = ram
+        .into()
+        .cap(cfg)
+        .min((budget_gb as u64).saturating_mul(GIB));
     let cache = CACHE_GB as u64 * GIB;
     let free = effective.saturating_sub(g.weights).saturating_sub(cache);
     let sessions = sessions(cfg, g.family);
@@ -329,10 +343,14 @@ fn plan(cfg: &PersistentConfig, g: Geometry, budget_gb: usize, ram: u64) -> Memo
     .with_window(cfg, g.family, low)
 }
 
-fn streamed_plan(cfg: &PersistentConfig, build: flash_next::Build, ram: u64) -> MemoryPlan {
+fn streamed_plan(
+    cfg: &PersistentConfig,
+    build: flash_next::Build,
+    ram: impl Into<DeviceMemory>,
+) -> MemoryPlan {
     let launch = flash_next::launch_plan(cfg, ram, build);
     let budget_gb = cfg.server.memory_limit_gb.unwrap_or(32);
-    let effective = flash_next::usable_bytes(ram, launch.memory_limit);
+    let effective = launch.usable_bytes();
     let p = flash_next::plan_memory(build, effective, launch.chunk, launch.ctx_tokens);
     let overhead = p
         .reserve
@@ -381,10 +399,19 @@ fn streamed_plan(cfg: &PersistentConfig, build: flash_next::Build, ram: u64) -> 
 pub fn preview(cfg: &PersistentConfig, budget: Option<usize>) -> Option<MemoryPlan> {
     // Installed RAM is invariant across slider input events.
     static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    preview_with_ram(cfg, budget, (*RAM.get_or_init(sysinfo::total_ram_bytes))?)
+    preview_with_ram(
+        cfg,
+        budget,
+        DeviceMemory::current((*RAM.get_or_init(sysinfo::total_ram_bytes))?),
+    )
 }
 
-fn preview_with_ram(cfg: &PersistentConfig, budget: Option<usize>, ram: u64) -> Option<MemoryPlan> {
+fn preview_with_ram(
+    cfg: &PersistentConfig,
+    budget: Option<usize>,
+    device: impl Into<DeviceMemory>,
+) -> Option<MemoryPlan> {
+    let ram = device.into();
     let id = cfg.active_model.as_deref()?;
     if cfg.active_image_model.is_some()
         || cfg.server.disable_wired_limit
@@ -409,7 +436,7 @@ fn preview_with_ram(cfg: &PersistentConfig, budget: Option<usize>, ram: u64) -> 
     let dir = models::selected_weights_dir(&cfg.models_dir, id)?;
     let budget = budget
         .or(cfg.server.memory_limit_gb)
-        .unwrap_or_else(|| sysinfo::ram_defaults((ram / GIB) as usize).memory_limit_gb);
+        .unwrap_or_else(|| sysinfo::ram_defaults((ram.ram / GIB) as usize).memory_limit_gb);
     if flash_next::is_flash_next_id(id) {
         if cfg.env_overrides.contains_key("LUMEN_MOE_EXPERT_CACHE_GB")
             || cfg.env_overrides.contains_key("LUMEN_QWEN35_PREFILL_CHUNK")

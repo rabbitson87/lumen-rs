@@ -80,6 +80,39 @@ pub struct PersistentConfig {
     pub models_dir: PathBuf,
 }
 
+fn default_gpu_cap() -> u8 {
+    lumen_core::gpu::DEFAULT_PERCENT
+}
+
+fn read_gpu_cap<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    Ok(lumen_core::gpu::percent(i64::deserialize(d)?))
+}
+
+impl PersistentConfig {
+    pub fn typed_memory_caps(&self) -> bool {
+        self.active_image_model.is_none()
+            && !self.server.disable_wired_limit
+            && !self
+                .env_overrides
+                .get("LUMEN_DISABLE_WIRED_LIMIT")
+                .is_some_and(|v| v == "1")
+    }
+
+    pub fn gpu_cap_percent(&self) -> u8 {
+        use lumen_core::gpu;
+        self.env_overrides.get(gpu::CAP_ENV).map_or_else(
+            || {
+                if self.typed_memory_caps() {
+                    gpu::percent(self.server.gpu_cap_percent.into())
+                } else {
+                    gpu::DEFAULT_PERCENT
+                }
+            },
+            |raw| gpu::parse_percent(raw),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     pub host: String,
@@ -94,6 +127,9 @@ pub struct ServerConfig {
     pub cache_limit_gb: Option<usize>,
     /// → `LUMEN_MEMORY_LIMIT_GB` — soft total cap (default 32 GB).
     pub memory_limit_gb: Option<usize>,
+    /// Share of Metal's recommended working set (1–100 percent).
+    #[serde(default = "default_gpu_cap", deserialize_with = "read_gpu_cap")]
+    pub gpu_cap_percent: u8,
     /// → `LUMEN_DISABLE_WIRED_LIMIT=1` — skip all three caps (mlx defaults).
     #[serde(default)]
     pub disable_wired_limit: bool,
@@ -571,6 +607,7 @@ impl Default for PersistentConfig {
                 wired_limit_gb: Some(mem.wired_limit_gb),
                 cache_limit_gb: Some(mem.cache_limit_gb),
                 memory_limit_gb: Some(mem.memory_limit_gb),
+                gpu_cap_percent: default_gpu_cap(),
                 disable_wired_limit: false,
                 embedding_model_id: None,
                 local_model_dir: None,

@@ -498,7 +498,7 @@ impl ServerSupervisor {
             active_model_bytes,
             image_model_id,
             serve,
-            sysinfo::total_ram_bytes(),
+            flash_next::DeviceMemory::current(sysinfo::total_ram_bytes().unwrap_or(16 << 30)),
         );
 
         let mut child = cmd
@@ -832,8 +832,7 @@ async fn probe_until_ready(
 
 /// Map `PersistentConfig` → subprocess env. Typed fields are emitted first;
 /// `env_overrides` is applied last so it wins on collision (the UI surfaces a
-/// "shadowed by override" warning when this happens). `ram_bytes` is the machine's RAM, which
-/// decides the one value the app derives from it (see the Flash-Next block below).
+/// "shadowed by override" warning when this happens).
 fn apply_env(
     cmd: &mut Command,
     cfg: &PersistentConfig,
@@ -841,7 +840,7 @@ fn apply_env(
     active_model_bytes: Option<u64>,
     image_model_id: Option<&str>,
     serve: ServeKind,
-    ram_bytes: Option<u64>,
+    device: flash_next::DeviceMemory,
 ) {
     // ── Core ────────────────────────────────────────────────────────
     // MODEL_ID selects the LLM; omit it for image-only launches (empty id), which
@@ -890,7 +889,7 @@ fn apply_env(
     // the OOM, so leave all caps unset and let the server pick its defaults.
     if serve.loads_diffusion() {
         // no-op: server-side image/hybrid memory defaults apply.
-    } else if cfg.server.disable_wired_limit {
+    } else if !cfg.typed_memory_caps() {
         cmd.env("LUMEN_DISABLE_WIRED_LIMIT", "1");
     } else {
         // Wired limit precedence:
@@ -908,6 +907,7 @@ fn apply_env(
             // refused a limit larger than the machine).
             cmd.env("LUMEN_WIRED_LIMIT_BYTES", b.to_string());
         }
+        cmd.env(lumen_core::gpu::CAP_ENV, cfg.gpu_cap_percent().to_string());
         if let Some(g) = cfg.server.cache_limit_gb {
             cmd.env("LUMEN_CACHE_LIMIT_GB", g.to_string());
         }
@@ -1000,10 +1000,9 @@ fn apply_env(
     if flash_next::is_flash_next_id(model_id) {
         let typed = cfg.flash_next.env();
         if !typed.iter().any(|(k, _)| *k == "LUMEN_MAX_PROMPT_TOKENS") {
-            let ram = ram_bytes.unwrap_or(16 << 30);
             cmd.env(
                 "LUMEN_MAX_PROMPT_TOKENS",
-                flash_next::default_prompt_tokens(cfg, ram).to_string(),
+                flash_next::default_prompt_tokens(cfg, device).to_string(),
             );
         }
         for (key, value) in typed {
@@ -1079,13 +1078,13 @@ pub fn launch_env(
     image_model_id: Option<&str>,
     serve: ServeKind,
 ) -> BTreeMap<String, String> {
-    launch_env_on(
+    launch_env_for_device(
         cfg,
         model_id,
         active_model_bytes,
         image_model_id,
         serve,
-        sysinfo::total_ram_bytes(),
+        flash_next::DeviceMemory::current(sysinfo::total_ram_bytes().unwrap_or(16 << 30)),
     )
 }
 
@@ -1098,6 +1097,24 @@ pub fn launch_env_on(
     serve: ServeKind,
     ram_bytes: Option<u64>,
 ) -> BTreeMap<String, String> {
+    launch_env_for_device(
+        cfg,
+        model_id,
+        active_model_bytes,
+        image_model_id,
+        serve,
+        ram_bytes.unwrap_or(16 << 30).into(),
+    )
+}
+
+fn launch_env_for_device(
+    cfg: &PersistentConfig,
+    model_id: &str,
+    active_model_bytes: Option<u64>,
+    image_model_id: Option<&str>,
+    serve: ServeKind,
+    device: flash_next::DeviceMemory,
+) -> BTreeMap<String, String> {
     let mut cmd = Command::new("/usr/bin/true");
     apply_env(
         &mut cmd,
@@ -1106,7 +1123,7 @@ pub fn launch_env_on(
         active_model_bytes,
         image_model_id,
         serve,
-        ram_bytes,
+        device,
     );
     cmd.as_std()
         .get_envs()
@@ -1126,6 +1143,73 @@ mod launch_env_tests {
         FlashNextConfig, FlashNextCopy, FlashNextDraftHead, FlashNextIoMode, FlashNextPack,
         QuantKvMode,
     };
+
+    #[test]
+    fn gpu_cap_round_trips_and_respects_environment_overrides() {
+        let mut cfg = PersistentConfig::default();
+        let raw = toml::to_string(&cfg.server).unwrap();
+        let legacy = raw.replace("gpu_cap_percent = 88", "");
+        let old: crate::config::ServerConfig = toml::from_str(&legacy).unwrap();
+        assert_eq!(old.gpu_cap_percent, 88);
+        for value in [-1, 0, 89, 100, 101, 999] {
+            let saved = raw.replace(
+                "gpu_cap_percent = 88",
+                &format!("gpu_cap_percent = {value}"),
+            );
+            cfg.server = toml::from_str(&saved).unwrap();
+            let env = launch_env_on(&cfg, "model", None, None, ServeKind::Chat, None);
+            assert_eq!(
+                env[lumen_core::gpu::CAP_ENV],
+                lumen_core::gpu::percent(value).to_string()
+            );
+        }
+        cfg.env_overrides
+            .insert(lumen_core::gpu::CAP_ENV.into(), "95".into());
+        let env = launch_env_on(&cfg, "model", None, None, ServeKind::Chat, None);
+        assert_eq!(env[lumen_core::gpu::CAP_ENV], "95");
+        assert_eq!(cfg.gpu_cap_percent(), 95);
+    }
+
+    #[test]
+    fn bypassed_caps_match_the_streamed_models_launch() {
+        use lumen_core::gpu::{CAP_ENV, DEFAULT_PERCENT};
+        for mode in ["hybrid", "disabled", "override"] {
+            let mut cfg = PersistentConfig::default();
+            cfg.server.gpu_cap_percent = 100;
+            cfg.server.memory_limit_gb = Some(5);
+            let mut serve = ServeKind::Chat;
+            match mode {
+                "hybrid" => {
+                    cfg.active_image_model = Some("image".into());
+                    serve = ServeKind::Hybrid;
+                }
+                "disabled" => cfg.server.disable_wired_limit = true,
+                _ => {
+                    cfg.env_overrides
+                        .insert("LUMEN_DISABLE_WIRED_LIMIT".into(), "1".into());
+                }
+            }
+            let launch = |cfg: &PersistentConfig| {
+                launch_env_on(
+                    cfg,
+                    FLASH_NEXT_ID,
+                    None,
+                    cfg.active_image_model.as_deref(),
+                    serve,
+                    Some(36 * GIB),
+                )
+            };
+            assert!(!launch(&cfg).contains_key(CAP_ENV));
+            assert_eq!(cfg.gpu_cap_percent(), DEFAULT_PERCENT);
+            assert_eq!(
+                flash_next::launch_plan(&cfg, 36 * GIB, flash_next::Build::UNIFORM).memory_limit,
+                None
+            );
+            cfg.env_overrides.insert(CAP_ENV.into(), "95".into());
+            assert_eq!(launch(&cfg)[CAP_ENV], "95");
+            assert_eq!(cfg.gpu_cap_percent(), 95);
+        }
+    }
 
     /// The env a default-config UI launch hands the server.
     fn ui_launch_env(model_id: &str) -> BTreeMap<String, String> {
@@ -1742,6 +1826,7 @@ pub const TYPED_ENV_KEYS: &[&str] = &[
     "LUMEN_WIRED_LIMIT_GB",
     "LUMEN_CACHE_LIMIT_GB",
     "LUMEN_MEMORY_LIMIT_GB",
+    lumen_core::gpu::CAP_ENV,
     "EMBEDDING_MODEL_ID",
     "LUMEN_GEMMA4_DIR",
     "SKIP_WARMUP",

@@ -56,6 +56,7 @@
     /** The Flash-Next model is the selected one: the controls work. */
     enabled: boolean;
     ramGb?: number;
+    capBytes?: number;
     /** The memory cap (GiB) the launch carries; `null` = none. */
     memoryLimitGb?: number | null;
     /** The Max context card. */
@@ -84,6 +85,7 @@
     modelId,
     enabled,
     ramGb,
+    capBytes,
     memoryLimitGb = null,
     contextMax,
     memoryNow = null,
@@ -100,7 +102,7 @@
   }: Props = $props();
 
   const ram = $derived(ramGb && ramGb > 0 ? ramGb : 16);
-  const usable = $derived(flashNextUsableBytes(ram, memoryLimitGb));
+  const usable = $derived(flashNextUsableBytes(ram, memoryLimitGb, capBytes));
   // What a launch carries: the settings (and the 3-bit copy once it is built), replaced by
   // overrides of the same name.
   const env = $derived(flashNextEnv(settings, overrides, status));
@@ -493,6 +495,7 @@
       <FlashNextCalculator
         {ramGb}
         {memoryLimitGb}
+        {capBytes}
         {build}
         {env}
         {contextMax}

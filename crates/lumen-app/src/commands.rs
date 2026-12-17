@@ -55,8 +55,12 @@ async fn update_with(
 pub async fn preview_memory_plan(
     state: State<'_, AppState>,
     memory_gb: usize,
+    gpu_cap_percent: Option<i64>,
 ) -> CmdResult<Option<MemoryPlan>> {
-    let cfg = state.config.lock().await.clone();
+    let mut cfg = state.config.lock().await.clone();
+    if let Some(percent) = gpu_cap_percent {
+        cfg.server.gpu_cap_percent = lumen_core::gpu::percent(percent);
+    }
     Ok(memory_plan::preview(&cfg, Some(memory_gb)))
 }
 
@@ -163,6 +167,7 @@ pub async fn reset_memory_caps(state: State<'_, AppState>) -> CmdResult<Persiste
         g.server.cache_limit_gb = Some(info.recommended.cache_limit_gb);
         g.server.memory_limit_gb = Some(info.recommended.memory_limit_gb);
         g.server.disable_wired_limit = false;
+        g.server.gpu_cap_percent = lumen_core::gpu::DEFAULT_PERCENT;
     })
     .await
 }
