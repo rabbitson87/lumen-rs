@@ -77,7 +77,8 @@ lumen_flags::flag! {
     /// stands in for would, and a sequence decoded beside others exactly what it would alone.
     /// A projection the kernels do not read (a checkpoint's 8-bit layers, other group sizes, or
     /// every projection under `LUMEN_NATIVE_DECODE_QMV=0`) runs such matvecs on MLX one row at a
-    /// time, which is what its decode step runs.
+    /// time, which is what its decode step runs. Qwen4's router gate is one of those: its block is
+    /// projected a row at a time in the composed routing graph and by the router kernels alike.
     ///
     /// M3 Max, 17408x5120, bench wall time: one vector 183 us; two, three, four 186 / 244 / 320 us
     /// here, 258 / 387 / 543 us as `qmv_wide` on the f32 activation. A Qwen3.6-27B forward of two,
@@ -99,7 +100,7 @@ const SIMDGROUPS: i32 = 2;
 const ROWS_SIMDGROUPS: i32 = 4;
 /// Vectors one pass over the weights takes: a `qmv_fast` matvec of up to this many runs them
 /// together (`decode_qmv_rows`, or MLX's choice below GPU generation 15), more one each.
-const MAX_ROW_VECTORS: i32 = 4;
+pub(crate) const MAX_ROW_VECTORS: i32 = 4;
 
 /// Vectors the row kernels dot with each decoded weight at a time: at 4 bits all of them up to
 /// three, four in two passes of two, as a lane holding four vectors' 16 values spills (M3 Max,

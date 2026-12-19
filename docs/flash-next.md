@@ -49,15 +49,24 @@ pool has room for only one staging region, so prefill cannot read the next layer
 current one; a 5.8K-token prompt prefilled at 209 tok/s there, with a peak resident size of 7.2 GB.
 The table's plans were made with an f32 KV cache; bf16 (the default now) leaves the pool more.
 
-When the pool the plan grants covers every routed expert of the checkpoint, the runner does not build a
-pool at all: it holds the experts as ordinary resident weights (`[qwen4_exp] every expert fits the plan:
-holding all ...`). A pool reads each layer's routing back to the host before it can gather the experts,
-which stalls the GPU once a layer even when every expert is already in the pool; resident experts need no
-readback and the step is one lazy graph. On a 12-layer cut of the Qwen4-35B-A3B checkpoint (all of its
+Holding every routed expert in memory is the default, and the choice is the user's: `LUMEN_QWEN4_RESIDENT_EXPERTS`
+(on by default; the app's **Expert memory** setting, Resident or Pool). Resident means the runner does not
+build a pool at all: it holds the experts as ordinary resident weights (`[qwen4_exp] every expert fits the
+plan: holding all ...`). A pool reads each layer's routing back to the host before it can gather the
+experts, which stalls the GPU once a layer even when every expert is already in the pool; resident experts
+need no readback and the step is one lazy graph. On a 12-layer cut of the Qwen4-35B-A3B checkpoint (all of its
 5.4 GB of experts in the pool, hit rate 0.92, no SSD wait) that was 66-75 tok/s in the pool and 105-110
-tok/s resident, with the same text. The full model's experts are 18.1 GB, so this needs about 22.5 GB
-free for the plan; a Mac with less keeps the pool. `LUMEN_QWEN4_RESIDENT_EXPERTS=0` always uses the pool,
-and a 3-bit expert copy or the draft head also keeps it.
+tok/s resident, with the same text; the full model is 71-73 against 33-35 tok/s (below).
+
+Resident is planned within the GPU's working set, not within the memory free now, even when other apps are
+holding it: the system compresses or swaps them to make room, once, at load (`[qwen4_exp] resident experts:
+planning within the GPU's ... GB working set`). The full model's experts are 18.1 GB, so the working set
+needs about 22.5 GB for the plan at the default prompt reserve (a 36 GB Mac has 26.6). A Mac whose working
+set is smaller serves from the pool as it always did, and so does a load that asks for a pool smaller than
+every expert (`LUMEN_MOE_EXPERT_CACHE_GB`), a 3-bit expert copy, or the draft head. **`LUMEN_QWEN4_RESIDENT_EXPERTS=0`
+selects the pool path**: its size is fitted to the memory free at load (`LUMEN_MEMORY_PLAN_RECLAIMABLE`),
+which leaves the other apps alone and more room for a long prompt, at about half the speed. The pool's size
+cannot change while the server runs, so the choice is made at launch.
 
 ### The hyper-connection kernels (`LUMEN_QWEN4_HC_KERNELS`, on by default)
 
@@ -72,9 +81,11 @@ on random and edge states. On the full 35B-A3B with the pool pinned at 12 GB it 
 against 21.5 with the ops (+28%, +19% without one disturbed run) before the MLX v0.32.5 migration; on
 the migrated tree the same flag alone measures 30.4 against 29.7 tok/s with all three kernel flags off
 (+2%, six runs a side, in separate sessions), the whole set's gain being the next two sections. The
-300-token greedy text is identical with the flag on and off. A prefill chunk, a verify block, a
-checkpoint whose scales are not f32 and the final mixer (it has no inject projection) keep the ops.
-`LUMEN_QWEN4_HC_KERNELS=0` restores them.
+300-token greedy text is identical with the flag on and off. A verify block of two to four rows
+(MTP) runs the same kernels with a row dimension, each row with the one-row arithmetic, so every row
+equals the composed ops and its own decode step (`a_verify_block_equals_the_composed_ops_and_each_row_its_own_mix`);
+a prefill chunk, a checkpoint whose scales are not f32 and the final mixer (it has no inject
+projection) keep the ops. `LUMEN_QWEN4_HC_KERNELS=0` restores them.
 
 ### The gated-delta mixer kernels (`LUMEN_QWEN4_GDN_KERNELS`, on by default)
 
@@ -87,9 +98,13 @@ Metal kernels around the recurrence, which is unchanged: the four in-projections
 state and the two gates (one threadgroup a head), the recurrence, and the gated output norm. Each step
 is MLX's own `qmv_fast`, `sum`, `rms_norm` and unary arithmetic, so the output, the convolution state and
 the recurrent state equal the ops' **in every bit**: `qwen4_exp::model::gdn::tests` compares all three on
-several weight spreads. A prefill chunk, a verify block and a checkpoint with other dimensions (head
-width 128, a hidden size that is a multiple of 512, f32 scales) keep the ops, and a layer the kernels
-decline leaves its state untouched. `LUMEN_QWEN4_GDN_KERNELS=0` restores the ops.
+several weight spreads. The two-row verify pass of MTP runs them too (each row's arithmetic is a step's;
+the convolution window and the state after the first row, which a rejected draft resumes from, come out
+of the same kernels, and the recurrence runs once a row; the in-projections' weights, 12 MB a layer,
+are read once for both rows, each dotted with both activations and added as for one row: 30 mixers take
+6.7 ms for two rows read separately, 5.85 ms read once, 3.6 ms for one row); a prefill chunk and a checkpoint with other
+dimensions (head width 128, a hidden size that is a multiple of 512, f32 scales) keep the ops, and a layer
+the kernels decline leaves its state untouched. `LUMEN_QWEN4_GDN_KERNELS=0` restores the ops.
 
 ### The router kernels (`LUMEN_QWEN4_ROUTER_KERNELS`, on by default)
 
@@ -100,6 +115,10 @@ that is the same text the 35B-A3B kernels fold into their gate/up kernel (softma
 the top eight in MLX's sort order with equal probabilities taking the higher index first, the renormalising
 sum from the smallest). The experts, their order and their scores equal the graph's in every bit
 (`native_moe_decode::tests` run it on 256 and 512 experts and on routers with tied probabilities).
+A verify block of two to four rows takes them too: one simdgroup a row and gate row, one select threadgroup
+a row, and the composed graph projects such a block through the gate one row at a time (MLX's matmul over
+two to four rows is another kernel, 400-900 logit bits off a decode step's), so each row of a block routes as
+its own decode step and the kernels still equal the graph in every bit (`a_verify_block_routes_as_each_row_alone_and_as_the_composed_block`).
 Needs `LUMEN_NATIVE_FUSED_MOE_ROUTER` on too. `LUMEN_QWEN4_ROUTER_KERNELS=0` restores the graph.
 
 Measured on this tree (M3 Max, greedy, 200 tokens, same prompt): on the 12-layer cut with every expert
@@ -109,6 +128,65 @@ token-to-token gap. On the full model with the pool pinned at 12 GB, where every
 readback and a segment's launches are exposed, the three kernel sets together give 34.5 tok/s against 30.4
 with the hyper-connection kernels alone (+13.7%) and 34.1 against 29.7 with all three flags off (+14.6%).
 The 300-token greedy text is identical in every arm.
+
+### Resident experts in slices (`LUMEN_QWEN4_EARLY_EVAL`, on by default)
+
+A resident step is one lazy graph: the host builds all 40 layers, and only then does `eval` start
+encoding it, so the GPU idles for the whole build. With every expert in memory the step now hands the
+graph to the GPU in slices (`async_eval` after the second layer and every fourth after it), the pattern
+Inkling 2 uses. The graph, the kernels and their order are the same, so the output is **identical to the
+bit**. A pool step already submits once a layer and keeps its own order. Measured on real-weights cuts
+of the checkpoint with every expert resident, greedy text identical in every run: 12 layers 141.1 against
+152.1 tok/s (+7.8%, six runs a side), 24 layers 88.3 against 98.6 (+11.7%). Where the first slice goes
+(after one or two layers) and how often the next follow (every 2 to 8) changed the 24-layer step by under
+0.6%. On the same 24-layer cut the pool path with all of the cut's experts in the pool runs 54.5 tok/s, so
+holding the experts resident is +81% over the pool with the slices and +62% without them.
+
+A straight line through the two cuts (2.85 ms + 0.353 ms a layer without the slices, 3.01 ms + 0.297 ms
+with them) put the full 40 layers at about 59 tok/s without and 67 tok/s with the slices. The full
+model, every one of its 18.12 GB of experts resident, measured **71.2 and 73.0 tok/s** (600 greedy tokens
+after three warm-up rounds at 68.8-72.5), against 33.2-35.1 tok/s for a 12 GB pool: about 2.1 times as
+fast, and the greedy text is the same as the pool's (same md5). That run needed the plan's room: about
+22.5 GB at the default prompt reserve. On the 36 GB M3 Max with other apps open (about 17 GB held),
+making that room first pushes the other apps' pages to swap: three loads were stopped after 2.4, 4.8 and
+4.8 GB of swap growth (the stop was a guard of the measurement, not of the server), and the fourth, with
+those pages already out, loaded without growing it and served at the figure above. That cost is why the
+choice is the user's and not the plan's: resident is faster per token, the pool leaves the other apps
+alone and the context room. `LUMEN_QWEN4_EARLY_EVAL=0` builds the whole step
+first.
+
+### The pool path's pipelined decode (`LUMEN_QWEN4_BUILD_AHEAD`, `LUMEN_QWEN4_SHARED_AHEAD`, on by default)
+
+With a pool, every MoE layer ends in a segment that reads the routing back to the host. The host builds
+the next segment's graph while the GPU runs this one (`BUILD_AHEAD`: 12 GB pool 33.1 against 34.2 tok/s,
++3.3%; 6 GB +3.4%; 16 GB +5.0%), and `SHARED_AHEAD` also submits the layer's shared expert as a command
+buffer of its own right after the routing, so the GPU runs it while the host plans and reads the
+experts. It reads only the layer's input, so the same kernels run on the same bytes: the output is
+**identical to the bit** and the greedy text is the same. At a 12 GB pool, fresh servers in ABBA and BAAB
+order, 600 tokens: 33.20 against 34.04 tok/s (+2.5%, twelve runs a side). The GPU wait of a layer call
+falls from about 370 to 320 us. (The two pairs were measured in different sessions, and the machine's
+baseline moved by about 1 tok/s between them; each pair is one session's interleaved runs.) Each flag set
+to `0` restores the plain order. `LUMEN_MOE_OVERLAP`, which hides an SSD read behind resident experts, is
+not reached by a one-row step in this order; set `LUMEN_QWEN4_BUILD_AHEAD=0` to use it.
+
+### Smaller command buffers (`LUMEN_QWEN4_SMALL_COMMAND_BUFFERS`, on by default)
+
+MLX cuts a command buffer, and hands it to the GPU, after 50 operations on this GPU. A pool layer's
+segment is about that long, so its first kernel waited for the host to finish encoding the whole of
+it. The runner now sets `MLX_MAX_OPS_PER_BUFFER=20` when the operator has not (an operator's value
+stands, and `LUMEN_QWEN4_SMALL_COMMAND_BUFFERS=0` leaves MLX's own), so a segment's first kernels run
+while the rest is still being encoded. Same kernels, same order: the text is identical. At a 12 GB
+pool, 600 greedy tokens: 33.7 against 35.5 tok/s (+5.3%, six runs a side, the limit set by hand) and, as
+the runner sets it with the flag switched on and off between fresh servers, 33.17 against 35.08
+(+5.8%, six runs a side); prefill of a 4.9K-token
+prompt did not slow (725-751 against 756-763 tok/s); the 24-layer resident cut 98.3 against 99.2
+(+0.9%, within noise). The limit is the process's, so another MLX model in the same server sees it too,
+and it was measured only on an M3 Max, where MLX's own limit is 50. Other limits on the pool path: 30 gave +2.5%, 400 was slower, and 5 gave +6.0% there
+but 7.9% less on the resident cut, which is why 20 is the default.
+
+What did not help, so it is not in the tree: building the next layer's router graph before reading the
+routing back (34.32 against 34.07 tok/s, within noise). On the pool path the host already waits about
+360 us a layer for the GPU, so work moved earlier on the host buys nothing; only a shorter GPU segment does.
 
 ### The KV cache in bf16 (`LUMEN_QWEN4_KV_BF16`, on by default)
 
@@ -490,14 +568,14 @@ named all three, in 14 s for a 334-token prompt, and again with an 11K-character
 | Variable | Default | What it does |
 |---|---|---|
 | `LUMEN_MOE_EXPERT_CACHE_GB` | `auto` | Size of the expert pool: `auto`, or a size such as `4g`, `8GB`, `12.5g`, `512m` (a plain number is GB). `auto` takes what the GPU's working set (or what other apps leave free at load, when that is less) leaves after the resident weights (sized from the checkpoint: 5.1 GB on the mixed build, about 3.0 GB on the uniform one, the token embedding read from disk) and the prefill reserve. A size that does not fit beside them (at the longest prompt the plan allows) is lowered to what does, and the log says so; a shorter `LUMEN_MAX_PROMPT_TOKENS` makes room. Measured on a 36 GB M3 Max with the pack and direct reads, 300 tokens: 4.2 GB 6.1 tok/s, 6.7 GB 7.2, 10 GB 9.0, 15 GB 11.2, 19.8 GB 13.0. |
-| `LUMEN_QWEN4_RESIDENT_EXPERTS` | on | Hold every expert as a resident weight, with no pool and no routing readback, when the plan has room for all of them. `0` always serves from the pool. See How the memory is planned. |
+| `LUMEN_QWEN4_RESIDENT_EXPERTS` | on | Hold every expert as a resident weight, with no pool and no routing readback, when the GPU's working set has room for all of them, planned within the working set even when other apps hold the memory now (they are compressed or swapped). `0` serves from a pool sized to the memory free at load. See How the memory is planned. |
 | `LUMEN_QWEN4_HC_KERNELS` | on | Run the hyper-connection mix of a one-row decode step as three Metal kernels, bit for bit what the MLX ops give. `0` restores the ops. See The hyper-connection kernels. |
 | `LUMEN_QWEN4_GDN_KERNELS` | on | Run the gated-delta mixer of a one-row decode step as four Metal kernels around the recurrence, bit for bit what the MLX ops give. `0` restores the ops. See The gated-delta mixer kernels. |
 | `LUMEN_QWEN4_ROUTER_KERNELS` | on | Run a layer's router (gate logits, softmax, top eight, renormalised scores) of a one-row decode step as two Metal kernels, bit for bit what the MLX graph gives. Needs `LUMEN_NATIVE_FUSED_MOE_ROUTER`. `0` restores the graph. See The router kernels. |
 | `LUMEN_QWEN35_PREFILL_CHUNK` | 1024 (512 under 11 GB) | Tokens per prefill chunk. Prefill speed does not depend on it; its activations come out of the pool. |
 | `LUMEN_MAX_PROMPT_TOKENS` | 16384 (8192 under 11 GB) | Longest prompt; the KV cache for it is planned out of the pool. |
 | `LUMEN_MEMORY_LIMIT_GB` | 32 | Cap on MLX's memory in GiB; the pool is planned within it. |
-| `LUMEN_MEMORY_PLAN_RECLAIMABLE` | on | Plan the pool within what is free at load: this process, free, file-backed and purgeable pages, less 2 GB or 5% of RAM (see What other apps hold). MLX's memory limit is lowered to the same figure. `0` plans from the working set alone, and the system makes room by compressing and swapping other apps. |
+| `LUMEN_MEMORY_PLAN_RECLAIMABLE` | on | Plan the pool within what is free at load: this process, free, file-backed and purgeable pages, less 2 GB or 5% of RAM (see What other apps hold). MLX's memory limit is lowered to the same figure. `0` plans from the working set alone, and the system makes room by compressing and swapping other apps. A load that holds every expert resident (above) plans that way whatever this says. |
 | `LUMEN_MOE_EVICTION` | `bias` | Which expert leaves the pool when it is full: `bias` (learned, see below), `gclock` or `clock`. Never changes the output. |
 | `LUMEN_MOE_READ_AHEAD` | on | Read up to 3 of the next layer's likely experts into the pool while a layer computes. +7% to +18% decode, never changes the output. See above. |
 | `LUMEN_MOE_IO_MODE` | `auto` | `direct` bypasses the page cache for expert reads, `buffered` uses it, `auto` uses it while the machine has more than 12 GB of memory to spare. |
@@ -522,8 +600,29 @@ python3 scripts/qwen4_mtp_fetch.py ~/.slotstream/models/qwen38-flash-next-gs64
 That downloads only the head's tensors from a public conversion (about 1.5 GB, a couple of minutes),
 and writes `mtp.safetensors` and `mtp.json` into the model directory. The server finds them there.
 
-- The head's routed experts are served from the expert pool like the trunk's, so it keeps only about
-  50 MB resident.
+- The head's routed experts are held in memory beside the pool while they are at most a sixteenth of
+  it (the pool gives up their bytes, so the total is the same; `LUMEN_QWEN4_MTP_HEAD_RESIDENT=0` serves
+  them from the pool). Held, the head's layer is one graph with no routing readback: a draft takes 2.3 ms
+  where from the pool it took 2.8 ms with the SSD's page cache warm and 4.7 ms with it cold (the head's
+  experts are different tokens' every round). Beside a smaller pool, or with a low-bit copy, they are
+  served from the pool like the trunk's and the head keeps only about 50 MB resident.
+- **The verify pass costs 1.28 plain steps on a 12 GB pool** (35.7 ms against 27.9; it was 1.45 before the
+  hyper-connection, gated-delta and router kernels took a verify block of two rows, one row's arithmetic
+  each, bit for bit). Rounds of oracle drafts, so every draft is accepted, on the experimental head: 19.4
+  to 20.4 ms a token against 27.1 to 27.6 plain (a round is a 2.3 ms draft, a 35.5 ms verify and 0.6 ms
+  to settle the head). At the 82% acceptance measured on the same head that projects to 1.29 times a plain
+  step's speed on that pool. Reading the gated-delta in-projections' weights once for both rows took a further
+  0.9 ms off the pass (34.5 to 33.6 ms, three processes each, interleaved; a plain step 26.3 to 28.0 ms).
+- **On the server, with that head and the whole expert bank held in the pool** (greedy, `LUMEN_QWEN4_MTP=on`,
+  `LUMEN_QWEN4_MTP_FLOOR=0`; the acceptance is the server's own count, at every 512 rounds): 83.0% of drafts
+  accepted over the first 512 rounds of 1,800 tokens of code (84% at 1,536 rounds), 64% over 1,024 rounds of
+  English prose and 58–60% over 1,024 rounds of Korean prose. Code ran 41.0 and 43.6 tokens/s on a fresh server
+  against 38.8 and 35.8 plain, and 46.2 and 42.7 on a second request against 40.4 and 40.3 (1.06 to 1.22
+  times over the four pairs of launches). A round there is a 2.3 ms draft and a 36–37 ms verify, which is
+  1.4–1.5 plain steps of about 25 ms
+  because with every expert held a plain step got cheaper (it was 27.9 ms at 12 GB) and the verify did not. The
+  governor starts the first rounds cold (it measured 100 ms a token with drafts against 43 plain, switched
+  off, and switched on again at 21 against 27), so a 600-token run gains less than a long one.
 - **What it buys here is little, so it is off unless you ask for it.** A verify pass needs about twice
   the experts of a plain step, and expert reads are what limits decode, so drafting saves only the GPU
   part of one step. Measured on a 36 GB M3 Max with the pack and direct reads (median of three 400-token

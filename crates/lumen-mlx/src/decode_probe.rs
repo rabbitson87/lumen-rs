@@ -272,6 +272,16 @@ fn ensure_sync_floor() {
     with_totals(|t| t.sync_floor_ns = Some(median));
 }
 
+/// Forget everything profiled so far (the measured sync floor stays).
+pub(crate) fn reset() {
+    with_totals(|t| {
+        *t = Totals {
+            sync_floor_ns: t.sync_floor_ns,
+            ..Totals::default()
+        };
+    });
+}
+
 /// The cumulative report, `None` when nothing was profiled.
 pub(crate) fn report() -> Option<String> {
     with_totals(|t| (t.steps > 0).then(|| render(t)))

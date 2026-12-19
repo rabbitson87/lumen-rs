@@ -1,4 +1,5 @@
-//! The gated-delta mixer of a one-row decode step as four Metal kernels and the out-projection.
+//! The gated-delta mixer of a decode step, or of a two-row verify pass, as four Metal kernels and
+//! the out-projection.
 //!
 //! Composed from MLX ops a linear-attention layer is 29 dispatches in a dependent chain: four
 //! quantized in-projections, a concat and a copy for the convolution window, the convolution and
@@ -19,29 +20,34 @@
 //! The out-projection stays a composed matvec. Every step is MLX's own arithmetic, transcribed from
 //! the pinned `quantized.h`, `reduce_row.h`, `unary_ops.h` and `rms_norm.metal`, so the outputs
 //! equal the composed ops in every bit; the tests compare them. That is why the flag is an
-//! `Optimization`. One decode row only (MLX runs more rows as `qmv_wide` on this GPU generation,
-//! and the verify path's two-row bookkeeping is the ops'), of the shapes [`plan`] states.
+//! `Optimization`. A one-row step, and the two-row verify pass while `decode_qmv_rows` makes every
+//! projection row equal its one-row matvec (the kernels run each row's arithmetic as a step does,
+//! in the same threadgroups, and keep the state after the first row for a rejected draft), of the
+//! shapes [`plan`] states.
 
 use std::cell::OnceCell;
 
 use anyhow::{Result, anyhow};
+use mlx_rs::ops::indexing::TryIndexOp;
 use mlx_rs::{Array, Dtype};
 
+use super::hyper::MAX_ROWS;
 use super::kernel::{Launch, SIGMOID, biases, constant, floats, launch, output, reads};
 use super::{Gdn, GdnDims, GdnState};
 use crate::gemma4_norm_kernels::ROW_INV_RMS;
 use crate::metal_kernel::MetalKernel;
-use crate::native_qmv::QMV_F32;
+use crate::native_qmv::{QMV_F32, decode_qmv_rows};
 use crate::native_ssm::gated_delta_step_kernel;
 use crate::qwen3_5_moe::ResolvedLinear;
 
 lumen_flags::flag! {
-    /// Run the gated-delta mixer of a one-row decode step (the four in-projections, the
-    /// convolution, its SiLU, the q/k norms, the gates and the output norm and gate) as four Metal
-    /// kernels around the recurrence instead of 29 MLX dispatches. Bit for bit what the composed
-    /// ops give: the kernels are MLX's own `qmv_fast`, `sum`, `rms_norm` and unary arithmetic,
-    /// transcribed. Decode steps of one row only; a prefill chunk or a verify block keeps the
-    /// composed ops. `0` restores them.
+    /// Run the gated-delta mixer of a decode step or of a two-row verify pass (the four
+    /// in-projections, the convolution, its SiLU, the q/k norms, the gates and the output norm and
+    /// gate) as four Metal kernels around the recurrence instead of 29 MLX dispatches. Bit for bit
+    /// what the composed ops give: the kernels are MLX's own `qmv_fast`, `sum`, `rms_norm` and
+    /// unary arithmetic, transcribed. The verify pass is served while
+    /// `LUMEN_NATIVE_DECODE_QMV_ROWS` is on; a prefill chunk keeps the composed ops. `0` restores
+    /// them.
     pub(crate) gdn_kernels {
         env: "LUMEN_QWEN4_GDN_KERNELS",
         default: true,
@@ -57,13 +63,18 @@ const INPROJ_THREADS: i32 = 64;
 const INPROJ_ROWS: i32 = 8;
 /// Threads of a `gate` threadgroup: one simdgroup, as `rms_single_row` launches a row of 128.
 const GATE_THREADS: i32 = 32;
+/// Rows of a verify pass: the block the first-row state bookkeeping is written for.
+const VERIFY_ROWS: i32 = 2;
+const _: () = assert!(VERIFY_ROWS <= MAX_ROWS);
 
-/// The four in-projections of one activation, `qmv_fast` for each: threadgroup `t` takes rows
-/// `8t .. 8t + 8` of the concatenated outputs (`qkv`, then `z`, `b`, `a`). A simdgroup's four rows
-/// never straddle two projections (each height is a multiple of 8).
+/// The four in-projections of every row of the block, `qmv_fast` for each: threadgroup `t` takes rows
+/// `8t .. 8t + 8` of the concatenated outputs (`qkv`, then `z`, `b`, `a`) for all `ROWS_N` rows, so a
+/// weight block is read once and dotted with every row's activation, each row adding as it would
+/// alone. A simdgroup's four rows never straddle two projections (each height is a multiple of 8).
 const INPROJ_BODY: &str = r#"
     const int lane = thread_index_in_simdgroup;
     const int sgi = simdgroup_index_in_threadgroup;
+    constexpr int PROJ = NQ + NZ + 2 * NB;
     const int row0 = threadgroup_position_in_grid.x * 8 + sgi * 4;
     constexpr int G = K / 64;
     constexpr int WPR = K / 8;
@@ -81,21 +92,35 @@ const INPROJ_BODY: &str = r#"
     } else {
         wp = aw; sc = asc; bi = abi; base = row0 - NQ - NZ - NB;
     }
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[ROWS_N][4];
+    for (int v = 0; v < ROWS_N; ++v) {
+        for (int r = 0; r < 4; ++r) {
+            acc[v][r] = 0.0f;
+        }
+    }
     for (int blk = 0; blk < BLOCKS; ++blk) {
-        float xt[16];
-        const float sum = load_vector_f32(x + blk * 512 + lane * 16, xt);
+        float xt[ROWS_N][16];
+        float sum[ROWS_N];
+        for (int v = 0; v < ROWS_N; ++v) {
+            sum[v] = load_vector_f32(x + (size_t)v * K + blk * 512 + lane * 16, xt[v]);
+        }
         const int scale_at = blk * 8 + lane / 4;
         for (int r = 0; r < 4; ++r) {
             const size_t row = (size_t)(base + r);
             const device uint16_t* pw = (const device uint16_t*)(wp + row * WPR + blk * 64 + lane * 2);
-            acc[r] += qdot4(pw, xt, sc[row * G + scale_at], bi[row * G + scale_at], sum);
+            const float s = sc[row * G + scale_at];
+            const float b = bi[row * G + scale_at];
+            for (int v = 0; v < ROWS_N; ++v) {
+                acc[v][r] += qdot4(pw, xt[v], s, b, sum[v]);
+            }
         }
     }
-    for (int r = 0; r < 4; ++r) {
-        const float y = simd_sum(acc[r]);
-        if (lane == 0) {
-            proj[row0 + r] = y;
+    for (int v = 0; v < ROWS_N; ++v) {
+        for (int r = 0; r < 4; ++r) {
+            const float y = simd_sum(acc[v][r]);
+            if (lane == 0) {
+                proj[(size_t)v * PROJ + row0 + r] = y;
+            }
         }
     }
 "#;
@@ -108,7 +133,9 @@ const INPROJ_BODY: &str = r#"
 /// channel, and q is then scaled by `qscale`. The gates are the compiled `compute_g`'s.
 const PREWORK_BODY: &str = r#"
     const uint d = thread_position_in_threadgroup.x;
-    const uint row = threadgroup_position_in_grid.x;
+    constexpr uint per_row = 2u * NK + NV;
+    const uint ri = threadgroup_position_in_grid.x / per_row;
+    const uint row = threadgroup_position_in_grid.x % per_row;
     constexpr uint nk = NK;
     constexpr uint nv = NV;
     constexpr uint dn = HEAD;
@@ -127,31 +154,41 @@ const PREWORK_BODY: &str = r#"
         region = 2u; head = row - 2u * nk; ch_base = 2u * key_dim + head * dn;
     }
     const uint c = ch_base + d;
+    constexpr uint window = (uint)TAPS - 1u;
+    const device float* prow = proj + (size_t)ri * PROJ_ROWS;
 
+    // The convolution runs over `[state; the block's rows]`: row `ri` reads the `TAPS` positions
+    // from `ri`, taps added in order.
     float acc = 0.0f;
-    for (uint k = 0u; k + 1u < (uint)TAPS; ++k) {
-        acc += conv_state[k * conv_dim + c] * float(conv_w[c * (uint)TAPS + k]);
+    for (uint k = 0u; k < (uint)TAPS; ++k) {
+        const uint at = ri + k;
+        const float v = (at < window) ? conv_state[at * conv_dim + c] : proj[(size_t)(at - window) * PROJ_ROWS + c];
+        acc += v * float(conv_w[c * (uint)TAPS + k]);
     }
-    acc += proj[c] * float(conv_w[c * (uint)TAPS + (uint)TAPS - 1u]);
-    for (uint j = 0u; j + 1u < (uint)TAPS; ++j) {
-        new_state[j * conv_dim + c] = (j + 2u < (uint)TAPS) ? conv_state[(j + 1u) * conv_dim + c] : proj[c];
+    if (ri == 0u) {
+        // The state after the whole block: its last `window` positions.
+        for (uint j = 0u; j < window; ++j) {
+            const uint at = (uint)ROWS_N + j;
+            new_state[j * conv_dim + c] = (at < window) ? conv_state[at * conv_dim + c] : proj[(size_t)(at - window) * PROJ_ROWS + c];
+        }
+        FIRST_STATE
     }
 
     if (region == 2u && d == 0u) {
-        const float bv = proj[OFF_B + head];
+        const float bv = prow[OFF_B + head];
         const float ey = 1.0f / (1.0f + metal::precise::exp(metal::abs(bv)));
-        beta[head] = (bv < 0.0f) ? ey : 1.0f - ey;
-        const float xg = proj[OFF_A + head] + float(dt_bias[head]);
+        beta[ri * NV + head] = (bv < 0.0f) ? ey : 1.0f - ey;
+        const float xg = prow[OFF_A + head] + float(dt_bias[head]);
         const float hi = metal::max(xg, 0.0f);
         const float lo = metal::min(xg, 0.0f);
         const float softplus = (lo == -INFINITY || hi == INFINITY) ? hi : (hi + log1p(metal::exp(lo - hi)));
         const float decay = metal::precise::exp(float(a_log[head])) * softplus;
-        g[head] = metal::precise::exp(-decay);
+        g[ri * NV + head] = metal::precise::exp(-decay);
     }
 
     const float s = acc * mlx_sigmoid(acc);
     if (region == 2u) {
-        out_v[head * dn + d] = s;
+        out_v[(ri * NV + head) * dn + d] = s;
         return;
     }
     sh[d] = s;
@@ -173,9 +210,9 @@ const PREWORK_BODY: &str = r#"
     threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     float y = s * inv_norm[0];
     if (region == 0u) {
-        out_q[head * dn + d] = y * qscale[0];
+        out_q[(ri * NK + head) * dn + d] = y * qscale[0];
     } else {
-        out_k[head * dn + d] = y;
+        out_k[(ri * NK + head) * dn + d] = y;
     }
 "#;
 
@@ -191,6 +228,7 @@ const GATE_BODY: &str = r#"
     const uint axis_size = DV;
     const bool live = lid * N < axis_size;
     const size_t at = size_t(row) * axis_size + lid * N;
+    const size_t zat = size_t(row / NV) * PROJ_ROWS + OFF_Z + size_t(row % NV) * axis_size + lid * N;
     threadgroup float sums[32];
     threadgroup float inv[1];
     float t[N];
@@ -203,16 +241,31 @@ const GATE_BODY: &str = r#"
     if (live) {
         for (int i = 0; i < N; i++) {
             const float normed = float(w[lid * N + i]) * (t[i] * r);
-            gated[at + i] = normed * mlx_sigmoid(proj[OFF_Z + at + i]);
+            gated[at + i] = normed * mlx_sigmoid(proj[zat + i]);
         }
     }
 "#;
+
+/// What `prework` adds when a verify block keeps the state after its first row: that row's
+/// convolution window, `first_state`, the positions `1 .. 1 + window` of `[state; rows]`.
+const FIRST_STATE_BODY: &str = r#"
+        for (uint j = 0u; j < window; ++j) {
+            const uint at = 1u + j;
+            first_state[j * conv_dim + c] = (at < window) ? conv_state[at * conv_dim + c] : proj[(size_t)(at - window) * PROJ_ROWS + c];
+        }
+"#;
+
+/// The `prework` source, with or without the first row's window.
+fn prework_body(first: bool) -> String {
+    PREWORK_BODY.replace("FIRST_STATE", if first { FIRST_STATE_BODY } else { "" })
+}
 
 thread_local! {
     /// MLX keeps one stream per thread and the engine decodes on one thread, so each kernel is
     /// built once per thread rather than per call.
     static INPROJ: OnceCell<MetalKernel> = const { OnceCell::new() };
     static PREWORK: OnceCell<MetalKernel> = const { OnceCell::new() };
+    static PREWORK_FIRST: OnceCell<MetalKernel> = const { OnceCell::new() };
     static GATE: OnceCell<MetalKernel> = const { OnceCell::new() };
 }
 
@@ -227,29 +280,38 @@ pub(super) fn launches() -> usize {
     LAUNCHES.with(std::cell::Cell::get)
 }
 
-/// The four in-projections and the width they read.
+/// The four in-projections, the width they read and the rows of the block.
 struct Plan<'a> {
     qkv: &'a ResolvedLinear,
     z: &'a ResolvedLinear,
     b: &'a ResolvedLinear,
     a: &'a ResolvedLinear,
     hidden: i32,
+    rows: i32,
 }
 
-/// The kernels' plan for a gated-delta layer applied to `x` (`[1, 1, hidden]` f32) with state
-/// `st`, or `None` where the composed ops must run: more than one row, projections that are not
-/// the shape and type the transcribed matvecs read, heads that are not 128 wide, or a state that is
-/// not the one a decode step carries.
+/// The kernels' plan for a gated-delta layer applied to `x` (`[1, rows, hidden]` f32) with state
+/// `st`, or `None` where the composed ops must run: a prefill chunk, a block of other than one row
+/// or a verify pass's two, projections that are not the shape and type the transcribed matvecs
+/// read, heads that are not 128 wide, or a state that is not the one a decode step carries.
 ///
+/// * two rows are served for a verify pass (`first_row`) while `decode_qmv_rows` is on: the
+///   composed ops then run every projection one row at a time and the rest per row, so each row
+///   equals the single-row step, which is what the kernels compute for each row in turn.
 /// * every in-projection is `qmv_fast` when `hidden` is a multiple of 512 and each height of 8
 ///   (a height that is not takes `qmv`, which the kernel does not transcribe).
 /// * the norm kernels take a head of 128: a lane sums four channels.
 /// * the q/k norm is MLX's `row_reduce_looped`, which MLX picks for fewer than 32 rows (the key
 ///   heads); from 32 rows it runs `row_reduce_simple` (`reduce.cpp`), another order of sums.
 /// * the convolution window is four taps, the width the tests compare against MLX's.
-fn plan<'a>(w: &'a Gdn, x: &Array, st: &GdnState, d: &GdnDims) -> Option<Plan<'a>> {
+fn plan<'a>(w: &'a Gdn, x: &Array, st: &GdnState, d: &GdnDims, verify: bool) -> Option<Plan<'a>> {
     let hidden = *x.shape().last()?;
-    if x.dtype() != Dtype::Float32 || x.shape() != [1, 1, hidden] {
+    let rows = match x.shape() {
+        [1, rows, width] if *width == hidden => *rows,
+        _ => return None,
+    };
+    let rows_ok = rows == 1 || (rows == VERIFY_ROWS && verify && decode_qmv_rows::get());
+    if x.dtype() != Dtype::Float32 || !rows_ok {
         return None;
     }
     let (conv_dim, value_dim) = (d.conv_dim(), d.value_dim());
@@ -283,6 +345,7 @@ fn plan<'a>(w: &'a Gdn, x: &Array, st: &GdnState, d: &GdnDims) -> Option<Plan<'a
         b: reads(&w.in_proj_b, d.nv, hidden)?,
         a: reads(&w.in_proj_a, d.nv, hidden)?,
         hidden,
+        rows,
     })
 }
 
@@ -290,22 +353,32 @@ fn header() -> String {
     format!("{QMV_F32}{ROW_INV_RMS}{SIGMOID}")
 }
 
-/// The mixer of one decode row `x` (`[1, 1, hidden]`) through layer `w`, advancing the state `st`:
-/// its output `[1, 1, hidden]`, equal in every bit to [`super::gdn_ops`]; `None` where the ops must
-/// run (see [`plan`]), with `st` untouched.
-pub(super) fn decode(w: &Gdn, x: &Array, st: &mut GdnState, d: &GdnDims) -> Result<Option<Array>> {
+/// The mixer of a decode row `x` (`[1, 1, hidden]`), or of a verify pass's two rows
+/// (`[1, 2, hidden]`, with `first_row` asking for the state after the first), through layer `w`,
+/// advancing the state `st`: its output, equal in every bit to [`super::gdn_ops`]; `None` where the
+/// ops must run (see [`plan`]), with `st` and `first_row` untouched.
+pub(super) fn decode(
+    w: &Gdn,
+    x: &Array,
+    st: &mut GdnState,
+    d: &GdnDims,
+    first_row: Option<&mut Option<GdnState>>,
+) -> Result<Option<Array>> {
     if !gdn_kernels::get() {
         return Ok(None);
     }
-    let Some(p) = plan(w, x, st, d) else {
+    let Some(p) = plan(w, x, st, d, first_row.is_some()) else {
         return Ok(None);
     };
     #[cfg(test)]
     LAUNCHES.with(|n| n.set(n.get() + 1));
     let (nk, nv, dk, dv, taps) = (d.nk, d.nv, d.dk, d.dv, d.taps);
     let (conv_dim, value_dim) = (d.conv_dim(), d.value_dim());
-    let rows = conv_dim + value_dim + 2 * nv;
+    let rows = p.rows;
+    let proj_rows = conv_dim + value_dim + 2 * nv;
     let f32s = |shape: &[i32]| output(shape, Dtype::Float32);
+    // The state after the first row is kept only by a pass of two rows asked for it.
+    let keep_first = rows == VERIFY_ROWS;
 
     let [proj]: [Array; 1] = launch(
         &INPROJ,
@@ -339,15 +412,16 @@ pub(super) fn decode(w: &Gdn, x: &Array, st: &mut GdnState, d: &GdnDims) -> Resu
             biases(p.a)?,
         ],
         Launch {
-            outputs: &[f32s(&[rows])],
+            outputs: &[f32s(&[rows * proj_rows])],
             ints: &[
                 ("K", p.hidden),
                 ("NQ", conv_dim),
                 ("NZ", value_dim),
                 ("NB", nv),
+                ("ROWS_N", rows),
             ],
             threads: INPROJ_THREADS,
-            groups: rows / INPROJ_ROWS,
+            groups: proj_rows / INPROJ_ROWS,
         },
     )?
     .try_into()
@@ -364,52 +438,117 @@ pub(super) fn decode(w: &Gdn, x: &Array, st: &mut GdnState, d: &GdnDims) -> Resu
         None => mlx_rs::ops::zeros_dtype(&[1, nv, dv, dk], Dtype::Float32)?,
     };
     let qscale = constant((dk as f32).powf(-0.5));
-    let [q, k, v, new_conv, beta, g]: [Array; 6] = launch(
-        &PREWORK,
-        || {
+    let mut outputs = vec![
+        f32s(&[rows, 1, nk, dk]),
+        f32s(&[rows, 1, nk, dk]),
+        f32s(&[rows, 1, nv, dv]),
+        f32s(&[1, taps - 1, conv_dim]),
+        f32s(&[rows, 1, nv]),
+        f32s(&[rows, 1, nv]),
+    ];
+    if keep_first {
+        outputs.push(f32s(&[1, taps - 1, conv_dim]));
+    }
+    // Each kernel is named with a literal at its own constructor call: the Metal 3.1 pass reads
+    // the names off the source to hold every kernel to running.
+    let build = |first: bool| {
+        let mut outs = vec!["out_q", "out_k", "out_v", "new_state", "beta", "g"];
+        if first {
+            outs.push("first_state");
+        }
+        let inputs = ["proj", "conv_state", "conv_w", "a_log", "dt_bias", "qscale"];
+        let (header, body) = (header(), prework_body(first));
+        if first {
             MetalKernel::new_with_header(
-                "qwen4_gdn_prework",
-                &["proj", "conv_state", "conv_w", "a_log", "dt_bias", "qscale"],
-                &["out_q", "out_k", "out_v", "new_state", "beta", "g"],
-                &header(),
-                PREWORK_BODY,
+                "qwen4_gdn_prework_first",
+                &inputs,
+                &outs,
+                &header,
+                &body,
                 true,
                 false,
             )
-        },
-        &[
-            &proj,
-            &conv_state,
-            &w.conv1d_weight,
-            &w.a_log,
-            &w.dt_bias,
-            &qscale,
+        } else {
+            MetalKernel::new_with_header(
+                "qwen4_gdn_prework",
+                &inputs,
+                &outs,
+                &header,
+                &body,
+                true,
+                false,
+            )
+        }
+    };
+    let prework_inputs = [
+        &proj,
+        &conv_state,
+        &w.conv1d_weight,
+        &w.a_log,
+        &w.dt_bias,
+        &qscale,
+    ];
+    let prework_launch = Launch {
+        outputs: &outputs,
+        ints: &[
+            ("NK", nk),
+            ("NV", nv),
+            ("HEAD", HEAD),
+            ("TAPS", taps),
+            ("ROWS_N", rows),
+            ("PROJ_ROWS", proj_rows),
+            ("OFF_B", conv_dim + value_dim),
+            ("OFF_A", conv_dim + value_dim + nv),
         ],
-        Launch {
-            outputs: &[
-                f32s(&[1, 1, nk, dk]),
-                f32s(&[1, 1, nk, dk]),
-                f32s(&[1, 1, nv, dv]),
-                f32s(&[1, taps - 1, conv_dim]),
-                f32s(&[1, 1, nv]),
-                f32s(&[1, 1, nv]),
-            ],
-            ints: &[
-                ("NK", nk),
-                ("NV", nv),
-                ("HEAD", HEAD),
-                ("TAPS", taps),
-                ("OFF_B", conv_dim + value_dim),
-                ("OFF_A", conv_dim + value_dim + nv),
-            ],
-            threads: HEAD,
-            groups: 2 * nk + nv,
-        },
-    )?
-    .try_into()
-    .map_err(|_| anyhow!("the gated-delta prework kernel returned the wrong number of outputs"))?;
+        threads: HEAD,
+        groups: rows * (2 * nk + nv),
+    };
+    let mut made = if keep_first {
+        launch(
+            &PREWORK_FIRST,
+            || build(true),
+            &prework_inputs,
+            prework_launch,
+        )?
+    } else {
+        launch(&PREWORK, || build(false), &prework_inputs, prework_launch)?
+    }
+    .into_iter();
+    let mut next = || {
+        made.next()
+            .ok_or_else(|| anyhow!("the gated-delta prework kernel returned too few outputs"))
+    };
+    let (q, k, v, new_conv, beta, g) = (next()?, next()?, next()?, next()?, next()?, next()?);
+    let first_conv = if keep_first { Some(next()?) } else { None };
 
-    let (y, new_state) = gated_delta_step_kernel(&q, &k, &v, &g, &beta, &state_in)?;
+    // The recurrence one row at a time: a row's input state is the previous row's output.
+    let (y, new_state, first_state) = if keep_first {
+        let row = |a: &Array, r: i32| a.try_index(r..r + 1);
+        let (y0, state0) = gated_delta_step_kernel(
+            &row(&q, 0)?,
+            &row(&k, 0)?,
+            &row(&v, 0)?,
+            &row(&g, 0)?,
+            &row(&beta, 0)?,
+            &state_in,
+        )?;
+        let (y1, state1) = gated_delta_step_kernel(
+            &row(&q, 1)?,
+            &row(&k, 1)?,
+            &row(&v, 1)?,
+            &row(&g, 1)?,
+            &row(&beta, 1)?,
+            &state0,
+        )?;
+        (
+            mlx_rs::ops::concatenate(&[&y0, &y1], 1)?,
+            state1,
+            Some(state0),
+        )
+    } else {
+        let (y, state) = gated_delta_step_kernel(&q, &k, &v, &g, &beta, &state_in)?;
+        (y, state, None)
+    };
 
     let eps = constant(d.eps);
     let [gated]: [Array; 1] = launch(
@@ -427,10 +566,15 @@ pub(super) fn decode(w: &Gdn, x: &Array, st: &mut GdnState, d: &GdnDims) -> Resu
         },
         &[&y, &proj, &w.norm_weight, &eps],
         Launch {
-            outputs: &[f32s(&[1, 1, value_dim])],
-            ints: &[("DV", dv), ("OFF_Z", conv_dim)],
+            outputs: &[f32s(&[1, rows, value_dim])],
+            ints: &[
+                ("DV", dv),
+                ("NV", nv),
+                ("PROJ_ROWS", proj_rows),
+                ("OFF_Z", conv_dim),
+            ],
             threads: GATE_THREADS,
-            groups: nv,
+            groups: rows * nv,
         },
     )?
     .try_into()
@@ -439,6 +583,12 @@ pub(super) fn decode(w: &Gdn, x: &Array, st: &mut GdnState, d: &GdnDims) -> Resu
     let out = w.out_proj.apply(&gated)?;
     st.conv = Some(new_conv);
     st.state = Some(new_state);
+    if let (Some(first), Some(conv), Some(state)) = (first_row, first_conv, first_state) {
+        *first = Some(GdnState {
+            conv: Some(conv),
+            state: Some(state),
+        });
+    }
     Ok(Some(out))
 }
 
@@ -508,7 +658,7 @@ mod tests {
         let mut want_st = st.clone();
         let want = gdn_ops(&d, w, x, &mut want_st, None).expect("composed ops");
         let mut got_st = st.clone();
-        let got = gdn_kernels::with(true, || decode(w, x, &mut got_st, &d))
+        let got = gdn_kernels::with(true, || decode(w, x, &mut got_st, &d, None))
             .expect("kernels run")
             .expect("the kernels serve this shape");
         (
@@ -568,6 +718,133 @@ mod tests {
         assert_eq!(compare(&w, &nothing, &zeros), (0, 0, 0), "all zeros");
     }
 
+    /// `(out, conv, state, first conv, first state)` values of a verify pass of the two rows `x`
+    /// that differ in a bit between the composed ops and the kernels.
+    fn compare_verify(d: &GdnDims, w: &Gdn, x: &Array, st: &GdnState) -> [usize; 5] {
+        let mut want_st = st.clone();
+        let mut want_first: Option<GdnState> = None;
+        let want = gdn_ops(d, w, x, &mut want_st, Some(&mut want_first)).expect("composed ops");
+        let mut got_st = st.clone();
+        let mut got_first: Option<GdnState> = None;
+        let got = gdn_kernels::with(true, || decode(w, x, &mut got_st, d, Some(&mut got_first)))
+            .expect("kernels run")
+            .expect("the kernels serve a verify pass");
+        let (want_first, got_first) = (
+            want_first.expect("composed first-row state"),
+            got_first.expect("kernel first-row state"),
+        );
+        let diff = |a: &Option<Array>, b: &Option<Array>| {
+            differing(a.as_ref().expect("state"), b.as_ref().expect("state"))
+        };
+        [
+            differing(&want, &got),
+            diff(&want_st.conv, &got_st.conv),
+            diff(&want_st.state, &got_st.state),
+            diff(&want_first.conv, &got_first.conv),
+            diff(&want_first.state, &got_first.state),
+        ]
+    }
+
+    /// A verify pass (two rows, the state after the first kept) through the kernels equals the
+    /// composed ops in every bit: the two outputs, both states, and the first row's; and each row
+    /// equals the single-row step of that row. Across weight spreads, activations from
+    /// near-uniform to heavy-tailed, a fresh state, and the head counts a layer may have (the
+    /// q/k norm's rows pass 32 at two rows from 16 key heads).
+    #[test]
+    fn a_verify_pass_equals_the_composed_ops_and_each_row_its_own_step() {
+        let before = launches();
+        let mut checked = 0;
+        for (round, spread) in [0.02_f32, 0.2, 1.0].into_iter().enumerate() {
+            let w = layer(900 + 20 * round as u64, spread);
+            for (trial, tails) in [0.0_f32, 0.5, 1.5].into_iter().enumerate() {
+                let seed = 4000 + 37 * trial as u64 + round as u64;
+                let x = heavy(&[1, 2, HIDDEN], seed, tails);
+                let st = state(seed + 11, tails);
+                assert_eq!(
+                    compare_verify(&dims(), &w, &x, &st),
+                    [0; 5],
+                    "output / conv / state / first conv / first state differ (weight spread \
+                     {spread}, tails {tails}, trial {trial})"
+                );
+                checked += 1;
+                // Each row alone, one after the other, from the same state.
+                let mut seq = st.clone();
+                let mut kept: Option<GdnState> = None;
+                let both = gdn_kernels::with(true, || {
+                    decode(&w, &x, &mut st.clone(), &dims(), Some(&mut kept))
+                })
+                .expect("kernels run")
+                .expect("served");
+                for r in 0..2 {
+                    let row = x.try_index((.., r..r + 1, ..)).expect("row");
+                    let one = gdn_kernels::with(true, || decode(&w, &row, &mut seq, &dims(), None))
+                        .expect("kernels run")
+                        .expect("served");
+                    let from_block = both
+                        .try_index((.., r..r + 1, ..))
+                        .expect("row of the block");
+                    assert_eq!(differing(&one, &from_block), 0, "row {r} of the block");
+                    if r == 0 {
+                        let kept = kept.as_ref().expect("first-row state");
+                        assert_eq!(
+                            differing(
+                                seq.state.as_ref().expect("state"),
+                                kept.state.as_ref().expect("state")
+                            ),
+                            0,
+                            "the state after row 0"
+                        );
+                    }
+                }
+                checked += 3;
+            }
+        }
+        let fresh = GdnState {
+            conv: None,
+            state: None,
+        };
+        assert_eq!(
+            compare_verify(
+                &dims(),
+                &layer(950, 0.2),
+                &heavy(&[1, 2, HIDDEN], 77, 0.5),
+                &fresh
+            ),
+            [0; 5],
+            "no state yet"
+        );
+        checked += 1;
+        assert_eq!(launches() - before, checked, "every pass ran the kernels");
+    }
+
+    /// Other head counts a layer may have: the q/k norm's rows (`2 * nk` at two rows) cross the 32
+    /// from which MLX reduces another way, and the kernels must still equal the composed ops.
+    #[test]
+    fn a_verify_pass_equals_the_composed_ops_for_other_head_counts() {
+        for (nk, nv) in [
+            (4, 8),
+            (8, 16),
+            (15, 30),
+            (16, 32),
+            (17, 34),
+            (24, 48),
+            (31, 62),
+        ] {
+            let d = GdnDims { nk, nv, ..dims() };
+            if nv % 8 != 0 {
+                continue;
+            }
+            let w = layer_for(&d, 1200 + nk as u64, 0.2);
+            let x = heavy(&[1, 2, HIDDEN], 55 + nk as u64, 0.5);
+            let st = state_for(&d, 66 + nk as u64, 0.5);
+            assert_eq!(
+                compare_verify(&d, &w, &x, &st),
+                [0; 5],
+                "{nk} key heads and {nv} value heads"
+            );
+        }
+    }
+
     /// What the kernels do not read goes to the composed ops: two rows (a prefill chunk or a verify
     /// block), a bf16 activation, bf16 scales, a float projection, a head that is not 128 wide, a
     /// state of the wrong shape or type, key heads from 32 up (MLX reduces their norms another
@@ -581,7 +858,8 @@ mod tests {
         let one = input(7, 0.5);
         let serves = |w: &Gdn, x: &Array, st: &GdnState, d: &GdnDims| {
             let mut after = st.clone();
-            let out = gdn_kernels::with(true, || decode(w, x, &mut after, d)).expect("no failure");
+            let out =
+                gdn_kernels::with(true, || decode(w, x, &mut after, d, None)).expect("no failure");
             if out.is_none() {
                 for (was, now) in [(&st.conv, &after.conv), (&st.state, &after.state)] {
                     match (was, now) {
@@ -599,7 +877,37 @@ mod tests {
         assert!(serves(&w, &one, &st, &d));
         assert!(
             !serves(&w, &normal(&[1, 2, HIDDEN], 3), &st, &d),
-            "two rows"
+            "two rows that are not a verify pass"
+        );
+        // A verify pass asks for the first row's state: two rows are served for it while the
+        // composed ops run their projections row by row; any other block or setting is declined,
+        // leaving the state and the first-row slot as they were.
+        let verify = |x: &Array| {
+            let mut after = st.clone();
+            let mut first: Option<GdnState> = None;
+            let out = gdn_kernels::with(true, || decode(&w, x, &mut after, &d, Some(&mut first)))
+                .expect("no failure");
+            if out.is_none() {
+                assert!(first.is_none(), "a declined pass wrote the first-row state");
+                assert_eq!(
+                    differing(
+                        st.state.as_ref().expect("state"),
+                        after.state.as_ref().expect("state")
+                    ),
+                    0,
+                    "a declined pass moved the state"
+                );
+            }
+            out.is_some()
+        };
+        assert!(verify(&normal(&[1, 2, HIDDEN], 3)), "a verify pass");
+        assert!(
+            !verify(&normal(&[1, 3, HIDDEN], 3)),
+            "three rows: the first-row state is a verify pass's two"
+        );
+        assert!(
+            !decode_qmv_rows::with(false, || verify(&normal(&[1, 2, HIDDEN], 3))),
+            "two rows while the composed ops run them as one matrix"
         );
         assert!(
             !serves(
@@ -681,8 +989,8 @@ mod tests {
             assert!(!serves(&other_layer, &one, &other_state, &other), "{what}");
         }
         let mut unchanged = st.clone();
-        let off =
-            gdn_kernels::with(false, || decode(&w, &one, &mut unchanged, &d)).expect("no failure");
+        let off = gdn_kernels::with(false, || decode(&w, &one, &mut unchanged, &d, None))
+            .expect("no failure");
         assert!(off.is_none(), "the flag off");
         assert_eq!(
             differing(
@@ -692,5 +1000,51 @@ mod tests {
             0,
             "a declined step leaves the state alone"
         );
+    }
+
+    /// Wall time of the 30 mixers of a decode step (one row) and of a verify pass (two rows, the
+    /// first row's state kept), on layers of the real shapes: 30 distinct layers, so the weights
+    /// (a layer's in-projections are 12 MB) do not stay in a cache between passes. Prints medians;
+    /// asserts nothing. Run with `--release --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing"]
+    fn mixer_wall_time_of_one_and_two_rows() {
+        let d = dims();
+        let layers: Vec<Gdn> = (0..30).map(|i| layer(5000 + 20 * i, 0.2)).collect();
+        let states: Vec<GdnState> = (0..30).map(|i| state(6000 + i, 0.5)).collect();
+        for rows in [1, 2, 1, 2] {
+            let x = heavy(&[1, rows, HIDDEN], 77, 0.5);
+            let mut ms = Vec::new();
+            for _ in 0..30 {
+                let t = std::time::Instant::now();
+                let mut outs = Vec::new();
+                let mut kept = Vec::new();
+                for (w, st) in layers.iter().zip(&states) {
+                    let mut st = st.clone();
+                    let mut first: Option<GdnState> = None;
+                    let out = gdn_kernels::with(true, || {
+                        decode(w, &x, &mut st, &d, (rows == 2).then_some(&mut first))
+                    })
+                    .expect("kernels run")
+                    .expect("served");
+                    outs.push(out);
+                    kept.push((st, first));
+                }
+                let mut pending: Vec<&Array> = outs.iter().collect();
+                for (st, first) in &kept {
+                    pending.extend(st.state.iter());
+                    pending.extend(first.iter().filter_map(|f| f.state.as_ref()));
+                }
+                mlx_rs::transforms::eval(pending).expect("eval");
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            ms.drain(..10);
+            ms.sort_by(|a, b| a.total_cmp(b));
+            eprintln!(
+                "{rows} row(s), 30 mixers: median {:.2} ms, min {:.2} ms",
+                ms[ms.len() / 2],
+                ms[0]
+            );
+        }
     }
 }

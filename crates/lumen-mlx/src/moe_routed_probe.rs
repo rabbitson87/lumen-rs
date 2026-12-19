@@ -195,6 +195,7 @@ impl Layer {
             experts_in_scale_dtype: true,
             fused_decode,
             route_kernels: false,
+            gate_rows_exact: false,
             offload: None,
         }
     }

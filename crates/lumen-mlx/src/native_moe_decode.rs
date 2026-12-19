@@ -46,7 +46,7 @@ use mlx_rs::{Array, Dtype};
 use crate::metal_kernel::{MetalKernel, MetalKernelConfig};
 use crate::native_moe::{
     AffineGateWeights, GateProj, GateUpWeights, MoeBlockWeights, SharedMlpWeights,
-    SwitchExpertWeights, SwitchGluWeights,
+    SwitchExpertWeights, SwitchGluWeights, gate_block_rows,
 };
 use crate::native_qmv::{QMV_8BIT, QMV_BF16, QMV_F32};
 use crate::native_quant::MODE_AFFINE;
@@ -332,8 +332,10 @@ const DOWN_COMBINE_SOURCE: &str = r#"
     }
 "#;
 
-/// One simdgroup per gate row: rows `0..E` are the experts' router logits, row `E` the shared
-/// expert's gate. 8-bit affine group 64 over an f32 activation, in the order MLX's matvec adds:
+/// One simdgroup per gate row and activation row (the grid's `z`): rows `0..E` are the experts'
+/// router logits, row `E` the shared expert's gate. Each activation row gets exactly the arithmetic
+/// a one-row step runs, so a block of rows is every row's own step. 8-bit affine group 64 over an
+/// f32 activation, in the order MLX's matvec adds:
 /// `qmv_fast`, eight values a lane in blocks of 256, for the experts' rows and for the shared
 /// gate's one row alike (MLX runs a one-row matvec as `qmv_fast` too since v0.32.5, with
 /// `partial_rows`; before that a row count that is not a multiple of 8 ran as `qmv`, four values a
@@ -341,6 +343,7 @@ const DOWN_COMBINE_SOURCE: &str = r#"
 const ROUTER_LOGITS_SOURCE: &str = r#"
     const int lane = thread_index_in_simdgroup;
     const int row = thread_position_in_grid.y;
+    const device float* x = x_rows + (size_t)thread_position_in_grid.z * H;
     constexpr int G = H / 64;
     float result = 0.0f;
     if (row < E) {
@@ -368,7 +371,7 @@ const ROUTER_LOGITS_SOURCE: &str = r#"
     }
     result = simd_sum(result);
     if (lane == 0) {
-        logits[row] = result;
+        logits[thread_position_in_grid.z * (E + 1) + row] = result;
     }
 "#;
 
@@ -417,19 +420,25 @@ const EXPERT_FIXED: &str = r#"
 /// `moe_logits` probe: the router logits kernel's launch with none of its work.
 const ROUTER_LOGITS_ZERO: &str = r#"
     if (thread_index_in_simdgroup == 0) {
-        logits[thread_position_in_grid.y] = 0.0f;
+        logits[thread_position_in_grid.z * (E + 1) + thread_position_in_grid.y] = 0.0f;
     }
 "#;
 
 /// The router's select as a kernel of its own, for a layer whose experts are not these kernels':
 /// one simdgroup that is the writer of [`EXPERT_FROM_LOGITS`] for slot 0 and row group 0, so it
 /// runs that text verbatim and stores the routing (`inds`, `scores`, and the shared expert's gate
-/// `sscore`, which nothing reads here) the composed router would have produced.
+/// `sscore`, which nothing reads here) the composed router would have produced. A block of rows
+/// is one threadgroup, one simdgroup, for each row, over that row's logits.
 const ROUTER_SELECT_PREAMBLE: &str = r#"
     const int lane = thread_index_in_simdgroup;
     const int slot = 0;
     const int rg = 0;
     const bool routed = true;
+    const int ri = threadgroup_position_in_grid.x;
+    const device float* logits = logits_rows + (size_t)ri * (E + 1);
+    device uint32_t* inds = inds_rows + ri * 8;
+    device float* scores = scores_rows + ri * 8;
+    device float* sscore = sscore_rows + ri;
 "#;
 
 struct Kernels {
@@ -505,7 +514,7 @@ impl Kernels {
             )?,
             router_logits: MetalKernel::new_with_header(
                 "moe_decode_router_logits",
-                &["x", "gw", "gs", "gb", "sw", "ss", "sb"],
+                &["x_rows", "gw", "gs", "gb", "sw", "ss", "sb"],
                 &["logits"],
                 QMV_8BIT,
                 if probe.logits {
@@ -518,8 +527,8 @@ impl Kernels {
             )?,
             router_select: MetalKernel::new_with_header(
                 "moe_decode_router_select",
-                &["logits"],
-                &["inds", "scores", "sscore"],
+                &["logits_rows"],
+                &["inds_rows", "scores_rows", "sscore_rows"],
                 &select_header,
                 &format!("{ROUTER_SELECT_PREAMBLE}{EXPERT_FROM_LOGITS}"),
                 /* ensure_row_contiguous */ true,
@@ -899,17 +908,26 @@ pub(crate) fn router_supported(w: &MoeBlockWeights<'_>, dims: Dims) -> bool {
     fused_router::get() && router_gates(w, dims).is_some()
 }
 
-/// The router's first kernel: the `[experts + 1]` f32 logits, the shared expert's gate last.
+/// The router's first kernel: the `[rows * (experts + 1)]` f32 logits of `rows` activation rows
+/// (`x` holds `rows * hidden` values), each row's the shared expert's gate last. A row's logits
+/// are the ones a one-row step computes.
 pub(crate) fn route_logits(x: &Array, w: &MoeBlockWeights<'_>, dims: Dims) -> Result<Array> {
     let gates = router_gates(w, dims).ok_or_else(|| anyhow!("moe decode: router not supported"))?;
-    let x = mlx_rs::ops::reshape(&x.as_dtype(Dtype::Float32)?, &[dims.hidden])?;
+    let rows = i32::try_from(x.size())? / dims.hidden;
+    anyhow::ensure!(
+        rows >= 1 && x.size() == (rows * dims.hidden) as usize,
+        "moe decode: router logits over {} values is not whole rows of {}",
+        x.size(),
+        dims.hidden
+    );
+    let x = mlx_rs::ops::reshape(&x.as_dtype(Dtype::Float32)?, &[rows * dims.hidden])?;
     with_kernels(|k| {
         let logits_config = MetalKernelConfig::new();
         logits_config.add_template_arg_int("H", dims.hidden)?;
         logits_config.add_template_arg_int("E", gates.experts)?;
-        logits_config.set_grid(32, gates.experts + 1, 1)?;
+        logits_config.set_grid(32, gates.experts + 1, rows)?;
         logits_config.set_thread_group(32, 1, 1)?;
-        logits_config.add_output_arg(&[gates.experts + 1], Dtype::Float32)?;
+        logits_config.add_output_arg(&[rows * (gates.experts + 1)], Dtype::Float32)?;
         let logits = k
             .router_logits
             .apply(
@@ -931,18 +949,22 @@ pub(crate) fn route_logits(x: &Array, w: &MoeBlockWeights<'_>, dims: Dims) -> Re
     })
 }
 
-/// The routing graph of a single-token step in two kernels, for a layer whose experts are not run
-/// by these kernels: the gate's logits ([`route_logits`]), then softmax, the top eight in MLX's
-/// sort order and their renormalisation ([`ROUTER_SELECT_PREAMBLE`]). Returns what the composed
-/// graph does, bit for bit: the experts' ids `[1, 1, 8]` u32, ascending in probability, and their
-/// renormalised probabilities `[1, 1, 8]` f32. `None` where the composed graph must run: the
-/// router flag off, an activation that is not one f32 row of the 512-multiple width `qmv_fast`
-/// takes, or a gate [`router_gates`] does not take.
+/// The routing graph of a decode step or a verify block in two kernels, for a layer whose experts
+/// are not run by these kernels: the gate's logits ([`route_logits`]), then softmax, the top eight
+/// in MLX's sort order and their renormalisation ([`ROUTER_SELECT_PREAMBLE`]), for each row on its
+/// own. Returns what the composed graph does, bit for bit: the experts' ids `[1, rows, 8]` u32,
+/// ascending in probability, and their renormalised probabilities `[1, rows, 8]` f32. `None` where
+/// the composed graph must run: the router flag off, an activation that is not f32 rows of the
+/// 512-multiple width `qmv_fast` takes, more rows than [`route_rows_supported`] takes, or a gate
+/// [`router_gates`] does not take.
 pub(crate) fn route(x: &Array, w: &MoeBlockWeights<'_>) -> Result<Option<(Array, Array)>> {
-    let [1, 1, hidden] = *x.shape() else {
+    let [1, rows, hidden] = *x.shape() else {
         return Ok(None);
     };
     if !fused_router::get() || x.dtype() != Dtype::Float32 || hidden % 512 != 0 {
+        return Ok(None);
+    }
+    if rows != 1 && gate_block_rows(w, x) != Some(rows) {
         return Ok(None);
     }
     let dims = Dims { hidden, inter: 0 };
@@ -953,11 +975,11 @@ pub(crate) fn route(x: &Array, w: &MoeBlockWeights<'_>) -> Result<Option<(Array,
     let mut routed = with_kernels(|k| {
         let config = MetalKernelConfig::new();
         config.add_template_arg_int("E", gates.experts)?;
-        config.set_grid(32, 1, 1)?;
+        config.set_grid(32 * rows, 1, 1)?;
         config.set_thread_group(32, 1, 1)?;
-        config.add_output_arg(&[TOP_K], Dtype::Uint32)?;
-        config.add_output_arg(&[TOP_K], Dtype::Float32)?;
-        config.add_output_arg(&[1], Dtype::Float32)?;
+        config.add_output_arg(&[rows * TOP_K], Dtype::Uint32)?;
+        config.add_output_arg(&[rows * TOP_K], Dtype::Float32)?;
+        config.add_output_arg(&[rows], Dtype::Float32)?;
         k.router_select
             .apply(&[&logits], &config, 3)
             .context("moe decode: router select kernel failed")
@@ -966,8 +988,8 @@ pub(crate) fn route(x: &Array, w: &MoeBlockWeights<'_>) -> Result<Option<(Array,
     let scores = routed.pop().context("router select returned no scores")?;
     let inds = routed.pop().context("router select returned no ids")?;
     Ok(Some((
-        mlx_rs::ops::reshape(&inds, &[1, 1, TOP_K])?,
-        mlx_rs::ops::reshape(&scores, &[1, 1, TOP_K])?,
+        mlx_rs::ops::reshape(&inds, &[1, rows, TOP_K])?,
+        mlx_rs::ops::reshape(&scores, &[1, rows, TOP_K])?,
     )))
 }
 
@@ -1037,6 +1059,7 @@ mod tests {
     use super::*;
     use crate::moe_routed_probe::Layer;
     use crate::native_moe::moe_block_forward;
+    use crate::native_qmv::{MAX_ROW_VECTORS, decode_qmv_rows};
 
     /// [`super::plan`] for the synthetic layers, whose experts are bf16 behind an f32 activation.
     fn plan(
@@ -1602,11 +1625,105 @@ mod tests {
         assert_route_is_bit_exact("tied 2048x512x256", &tied, 30);
     }
 
+    /// `rows` activations stacked into one `[1, rows, hidden]` block.
+    fn stacked_rows(layer: &Layer, rows: i32, seed: u64) -> Array {
+        let each: Vec<Array> = (0..rows)
+            .map(|r| layer.activation(seed * 16 + r as u64).expect("x"))
+            .collect();
+        let refs: Vec<&Array> = each.iter().collect();
+        mlx_rs::ops::concatenate(&refs, 1).expect("rows")
+    }
+
+    /// The routing of a block of `rows` activations by the kernels, against the composed graph's
+    /// over the same block and against the composed graph's over each row alone (what a decode step
+    /// runs): ids and score bits that differ, `(block, step)` each.
+    fn route_block_bits(layer: &Layer, rows: i32, inputs: u64) -> ((usize, usize), (usize, usize)) {
+        use crate::native_moe::moe_router;
+
+        let mut composed = layer.view(true, false);
+        composed.gate_rows_exact = true;
+        let mut kernels = layer.view(true, false);
+        kernels.route_kernels = true;
+        kernels.gate_rows_exact = true;
+        let (mut block, mut step) = ((0, 0), (0, 0));
+        let off = |want: &Array, got: &Array, ids: bool| -> usize {
+            if ids {
+                host(want)
+                    .iter()
+                    .zip(host(got))
+                    .filter(|(a, b)| **a != *b)
+                    .count()
+            } else {
+                host(want)
+                    .iter()
+                    .zip(host(got))
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count()
+            }
+        };
+        for seed in 0..inputs {
+            let x = stacked_rows(layer, rows, 700 + seed);
+            assert!(
+                route(&x, &kernels).expect("route").is_some(),
+                "the router kernels must take {rows} rows"
+            );
+            let (inds, scores) = moe_router(&x, &kernels).expect("kernel router");
+            assert_eq!(inds.shape(), [1, rows, 8]);
+            let (want_inds, want_scores) = moe_router(&x, &composed).expect("composed router");
+            block.0 += off(&want_inds, &inds, true);
+            block.1 += off(&want_scores, &scores, false);
+            for r in 0..rows {
+                let row = x.try_index((.., r..r + 1, ..)).expect("row");
+                let (one_inds, one_scores) = moe_router(&row, &composed).expect("composed row");
+                let got_inds = inds.try_index((.., r..r + 1, ..)).expect("ids row");
+                let got_scores = scores.try_index((.., r..r + 1, ..)).expect("scores row");
+                step.0 += off(&one_inds, &got_inds, true);
+                step.1 += off(&one_scores, &got_scores, false);
+            }
+        }
+        (block, step)
+    }
+
+    #[test]
+    fn a_verify_block_routes_as_each_row_alone_and_as_the_composed_block() {
+        for (label, layer) in [
+            ("2048x512x256", Layer::build(2048, 512, 256).expect("layer")),
+            (
+                "tied 2048x512x256",
+                Layer::build(2048, 512, 256)
+                    .expect("layer")
+                    .with_tied_router(4)
+                    .expect("tied router"),
+            ),
+            ("1024x512x512", Layer::build(1024, 512, 512).expect("layer")),
+        ] {
+            for rows in 2..=MAX_ROW_VECTORS {
+                let (block, step) = fused_router::with(true, || {
+                    decode_qmv_rows::with(true, || route_block_bits(&layer, rows, 25))
+                });
+                eprintln!(
+                    "ROUTE-BLOCK {label} x{rows}: vs composed block ids/scores off {block:?}, vs rows alone {step:?}"
+                );
+                assert_eq!(
+                    step,
+                    (0, 0),
+                    "{label} x{rows}: a row differs from its own step"
+                );
+                assert_eq!(
+                    block,
+                    (0, 0),
+                    "{label} x{rows}: differs from the composed block"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_router_kernels_decline_what_they_do_not_reproduce() {
         let layer = Layer::build(2048, 512, 256).expect("layer");
         let mut w = layer.view(true, false);
         w.route_kernels = true;
+        w.gate_rows_exact = true;
         let x = layer.activation(11).expect("x");
         assert!(
             fused_router::with(true, || route(&x, &w))
@@ -1629,7 +1746,28 @@ mod tests {
         );
         let rows = mlx_rs::ops::concatenate(&[&x, &x], 1).expect("two rows");
         assert!(
-            fused_router::with(true, || route(&rows, &w))
+            fused_router::with(true, || decode_qmv_rows::with(true, || route(&rows, &w)))
+                .expect("route")
+                .is_some(),
+            "a verify block of two rows is served"
+        );
+        assert!(
+            fused_router::with(true, || decode_qmv_rows::with(false, || route(&rows, &w)))
+                .expect("route")
+                .is_none(),
+            "two rows keep the composed graph where decode_qmv_rows is off"
+        );
+        w.gate_rows_exact = false;
+        assert!(
+            fused_router::with(true, || decode_qmv_rows::with(true, || route(&rows, &w)))
+                .expect("route")
+                .is_none(),
+            "two rows keep the composed graph where the model does not take a block row by row"
+        );
+        w.gate_rows_exact = true;
+        let many = stacked_rows(&layer, MAX_ROW_VECTORS + 1, 5);
+        assert!(
+            fused_router::with(true, || decode_qmv_rows::with(true, || route(&many, &w)))
                 .expect("route")
                 .is_none(),
             "a prefill chunk keeps the composed graph"

@@ -22,8 +22,8 @@ use crate::native_cache::NativeKvCache;
 use crate::native_embedding::quantized_embedding_lookup_with_mode;
 use crate::native_moe::{
     AffineGateWeights, GateProj, GateUpWeights, MoeBlockWeights, OffloadLayer, SharedMlpWeights,
-    SwitchExpertWeights, SwitchGluWeights, moe_after_routing, moe_block_forward, moe_ranked,
-    moe_router,
+    SwitchExpertWeights, SwitchGluWeights, moe_after_routing, moe_after_routing_with_shared,
+    moe_block_forward, moe_ranked, moe_router, shared_graph,
 };
 use crate::native_quant::MODE_AFFINE;
 use crate::native_rope::rope;
@@ -382,14 +382,35 @@ lumen_flags::flag! {
 }
 
 lumen_flags::flag! {
-    /// Route a one-row decode step through two Metal kernels, the gate's logits and then the
-    /// softmax, the top eight in MLX's sort order and their renormalisation, in place of the gate
-    /// matvec and the five dispatches after it. The experts, their order and their scores equal
-    /// the composed graph's in every bit (the select is the one the 35B-A3B decode kernels fold
-    /// into their gate/up kernel, here a launch of its own); a prefill chunk or a verify block
-    /// keeps the graph. Needs `LUMEN_NATIVE_FUSED_MOE_ROUTER` on too. `0` restores the graph.
+    /// Route a one-row decode step, or a verify block of two to four rows while
+    /// `LUMEN_NATIVE_DECODE_QMV_ROWS` is on, through two Metal kernels, the gate's logits and then
+    /// the softmax, the top eight in MLX's sort order and their renormalisation, in place of the
+    /// gate matvec and the five dispatches after it. The experts, their order and their scores
+    /// equal the composed graph's in every bit, and each row of a block equals that row's own
+    /// decode step (the select is the one the 35B-A3B decode kernels fold into their gate/up
+    /// kernel, here a launch of its own; the composed graph projects a block through the gate one
+    /// row at a time, as a decode step does); a prefill chunk keeps the graph. Needs
+    /// `LUMEN_NATIVE_FUSED_MOE_ROUTER` on too. `0` restores the graph.
     pub(crate) router_kernels {
         env: "LUMEN_QWEN4_ROUTER_KERNELS",
+        default: true,
+        kind: Optimization,
+    }
+}
+
+lumen_flags::flag! {
+    /// Hold the draft head's 256 experts in memory beside an expert pool instead of serving them
+    /// from it. The head's layer then runs as the resident decode does, one graph with no routing
+    /// readback, where from the pool it waits on a host round trip and, as its experts are
+    /// different tokens' every round, on reads from the SSD: a draft of 2.3 ms against 2.8 with
+    /// the pool's page cache warm and 4.7 with it cold, of a round of about 39 ms. The pool gives
+    /// up the bytes the head holds, so the total is the same, and the bytes and kernels are the
+    /// same, so the output is identical. Only while the head's experts are at most a sixteenth of
+    /// the pool (a 0.45 GB head beside a 12 GB pool; a 1.4 GB one needs 22 GB), so that the
+    /// trunk's share of a small pool stays; a low-bit expert copy keeps serving the head from the
+    /// pool too. `0` serves the head from the pool.
+    pub(crate) mtp_head_resident {
+        env: "LUMEN_QWEN4_MTP_HEAD_RESIDENT",
         default: true,
         kind: Optimization,
     }
@@ -401,12 +422,89 @@ lumen_flags::flag! {
     /// graph while the GPU runs it, and only then read the routing back. The graph is the same
     /// one the plain path builds (the gather reads its slot numbers from a persistent array the
     /// CPU fills in after the readback), so the output is bit-identical; what changes is that the
-    /// host's graph building no longer sits between two GPU segments. Measured on the real
-    /// checkpoint (M3 Max): identical text, but no end-to-end gain (15 GB pool 9.79 -> 9.81 tok/s,
-    /// N=10; 6.7 GB +2%, noise); only ~5.5 ms of host build per token is hideable. Kept opt-in.
+    /// host's graph building no longer sits between two GPU segments. Only a one-row step with
+    /// the experts offloaded takes it. Measured on the real checkpoint (M3 Max 36 GB), text
+    /// identical every time. Before the decode kernels, at ~10 tok/s, it gained nothing (15 GB
+    /// pool 9.79 -> 9.81 tok/s, N=10; 6.7 GB +2%, noise): ~5.5 ms of host build per token was
+    /// hideable in a step of ~100 ms. With the kernels the GPU side of a layer is shorter and
+    /// the same host build is a larger share of the step: 6 GB pool 31.1 -> 32.2 tok/s (+3.4%),
+    /// 12 GB 33.1 -> 34.2 (+3.3%), 16 GB 35.9 -> 37.7 (+5.0%), 600 greedy tokens, pool warmed
+    /// with the prompt, two fresh servers a side in ABBA order. The GPU wait of a layer call
+    /// falls from ~410 to ~360 us and the host build rises by ~25 us. On by default; `0` takes
+    /// the plain order.
     pub(crate) build_ahead {
         env: "LUMEN_QWEN4_BUILD_AHEAD",
-        default: false,
+        default: true,
+        kind: Optimization,
+    }
+}
+
+lumen_flags::flag! {
+    /// Hand a resident decode step (every expert in memory, one lazy graph for the whole step) to
+    /// the GPU in slices while the rest of it is still being built: `async_eval` of the streams
+    /// after the second layer and every fourth after it, instead of building the whole step
+    /// first and only then letting `eval` walk and encode it. The GPU then starts before the host
+    /// has finished building the step. The same graph, kernels and order, so the bits do not
+    /// move (the same pattern as Inkling 2's `LUMEN_INKLING2_EARLY_EVAL`). One-row steps with no
+    /// expert pool only; a pool step already submits per layer. Measured on real-weights cuts of
+    /// the 35B-A3B checkpoint, every expert resident, greedy text identical (same md5) in every
+    /// run: 12 layers 141.1 -> 152.1 tok/s (+7.8%, N=6 a side), 24 layers 88.3 -> 98.6 (+11.7%,
+    /// N=6/3); where the first slice goes (after 1 or 2 layers) and how often the next follow (every
+    /// 2 to 8) moved the 24-layer step by under 0.6%. `0` builds the whole step first.
+    pub(crate) early_eval {
+        env: "LUMEN_QWEN4_EARLY_EVAL",
+        default: true,
+        kind: Optimization,
+    }
+}
+
+/// Layers built before the first slice of a resident step goes to the GPU, and layers between one
+/// slice and the next (Inkling 2's sweet spot too; the 24-layer cut was flat from 1/2 to 2/8).
+const EARLY_FIRST: usize = 2;
+const EARLY_EVERY: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// How often each early hand-over ran on this thread: slices of a resident step, shared
+    /// experts submitted ahead. A test's proof that a flag it turns on reached its code.
+    static REACHED: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// `[slices, shared experts]` handed over early on this thread so far.
+#[cfg(test)]
+pub(super) fn reached() -> [usize; 2] {
+    REACHED.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn reach(which: usize) {
+    REACHED.with(|c| {
+        let mut v = c.get();
+        v[which] += 1;
+        c.set(v);
+    });
+}
+
+/// Whether a resident step that has built `built` layers hands what it has to the GPU now.
+pub(super) fn early_due(built: usize) -> bool {
+    built >= EARLY_FIRST && (built - EARLY_FIRST).is_multiple_of(EARLY_EVERY)
+}
+
+lumen_flags::flag! {
+    /// In the pipelined decode ([`build_ahead`]), submit each layer's shared expert right after
+    /// the segment that ends in its routing, as a command buffer of its own, so the GPU runs it
+    /// while the host reads the routing back, plans the experts and reads the missing ones. The
+    /// shared expert reads only the layer's input, never the routing, so it is the same kernels
+    /// on the same bytes: the output is bit-identical. What moves is where its GPU time falls:
+    /// out of the segment that waits for the experts' slot numbers, into the host's wait.
+    /// Measured on the real checkpoint (M3 Max 36 GB, 12 GB pool warmed with the prompt, 600
+    /// greedy tokens, fresh servers in ABBA and BAAB order, text identical): 33.20 -> 34.04
+    /// tok/s (+2.5%, t 5.8, twelve runs a side; the two orders +1.7% and +3.3%). The GPU wait of
+    /// a layer call falls from ~370 to ~320 us and the host build rises by ~25 us. On by default;
+    /// `0` evaluates it with the rest of the MoE block.
+    pub(crate) shared_ahead {
+        env: "LUMEN_QWEN4_SHARED_AHEAD",
+        default: true,
         kind: Optimization,
     }
 }
@@ -772,6 +870,7 @@ impl MoeLayer {
             experts_in_scale_dtype: true,
             fused_decode: false,
             route_kernels: router_kernels::get(),
+            gate_rows_exact: true,
             offload: offload.map(|offload| OffloadLayer {
                 offload,
                 layer: self.layer,
@@ -1218,6 +1317,20 @@ pub struct LoadOptions {
     pub expert_copy: Option<LowbitSpec>,
 }
 
+/// The head's experts are held beside the pool only while they are at most this fraction of it
+/// ([`mtp_head_resident`]).
+const HEAD_RESIDENT_POOL_SHARE: u64 = 16;
+
+/// The bytes an expert pool of `budget` keeps for the trunk's experts when the draft head's
+/// (`head_bytes`) are held beside it ([`mtp_head_resident`]), `None` when the head's are served
+/// from the pool: there is no pool, `held` says the head is not to be held (flag off, no head, or
+/// an expert copy), or the head's experts are more than [`HEAD_RESIDENT_POOL_SHARE`]th of it.
+pub(super) fn pool_beside_head(budget: Option<u64>, head_bytes: u64, held: bool) -> Option<u64> {
+    let budget = budget?;
+    (held && head_bytes > 0 && budget / HEAD_RESIDENT_POOL_SHARE >= head_bytes)
+        .then(|| budget - head_bytes)
+}
+
 /// Fewest query rows attended together: a block this small is all kernel launches.
 const MIN_ATTENTION_ROWS: i64 = 64;
 
@@ -1393,14 +1506,28 @@ impl Qwen4ExpModel {
             Some(Proj::load(&weights, &cfg, "language_model.lm_head")?)
         };
         let want_head = options.mtp != MtpMode::Off && !head_tensors.is_empty();
+        // The head's experts, held beside the pool when the pool is there to serve the trunk's
+        // and nothing needs the head's to be copied: the pool gives up their bytes.
+        let head_expert_bytes: u64 = head_tensors
+            .iter()
+            .filter(|(name, _)| name.contains(".switch_mlp."))
+            .map(|(_, a)| a.nbytes() as u64)
+            .sum();
+        let pool_beside_head = pool_beside_head(
+            expert_budget_bytes,
+            head_expert_bytes,
+            want_head && mtp_head_resident::get() && options.expert_copy.is_none(),
+        );
+        let head_resident = pool_beside_head.is_some();
         let offload = match expert_budget_bytes {
             Some(bytes) => {
-                // The draft head's experts go through the same pool as the trunk's: their 1.4 GB
-                // would otherwise be resident, taken from it.
+                // Otherwise the draft head's experts go through the same pool as the trunk's:
+                // their bytes would be resident, taken from it.
                 let io = IoTuning {
-                    mtp_experts: want_head,
+                    mtp_experts: want_head && !head_resident,
                     ..IoTuning::from_env()?
                 };
+                let bytes = pool_beside_head.unwrap_or(bytes);
                 let top_k = cfg.num_experts_per_tok;
                 Some(
                     match options.expert_copy {
@@ -1430,7 +1557,7 @@ impl Qwen4ExpModel {
         let ones_hidden = mlx_rs::ops::ones::<f32>(&[cfg.hidden_size as i32])?;
         ones_hidden.eval()?;
         let mtp = if want_head {
-            let streamed = offload.is_some();
+            let streamed = offload.is_some() && !head_resident;
             let head = MtpHead::load(head_tensors, model_dir, &cfg, streamed, options.expert_copy)
                 .context("qwen4_exp: MTP head")?;
             eprintln!(
@@ -1472,6 +1599,7 @@ impl Qwen4ExpModel {
 
     /// Forget the per-call time split so far (see [`Self::offload_report`]).
     pub fn offload_reset_timing(&self) {
+        probe::reset();
         if let Some(o) = &self.offload {
             o.reset_timing();
         }
@@ -1911,6 +2039,10 @@ impl Qwen4ExpModel {
         if let Some(off) = ahead {
             h = self.layers_ahead(off, h, ids.len(), &history, cache)?;
         } else {
+            let slices = early_eval::get()
+                && ids.len() == 1
+                && self.expert_source().is_none()
+                && !probe::sync_on();
             for (i, layer) in self.layers.iter().enumerate() {
                 if let Some((k, ple)) = &layer.ple {
                     let injected = self
@@ -1929,6 +2061,12 @@ impl Qwen4ExpModel {
                         at,
                     )
                     .with_context(|| format!("layer {i}"))?;
+                if slices && i + 1 < self.layers.len() && early_due(i + 1) {
+                    mlx_rs::transforms::async_eval([&h])
+                        .with_context(|| format!("layer {i}: hand the step's first layers over"))?;
+                    #[cfg(test)]
+                    reach(0);
+                }
             }
         }
 
@@ -1983,7 +2121,9 @@ impl Qwen4ExpModel {
         let mut history = cache.ngram_tail.clone();
         history.extend_from_slice(ids);
 
+        probe::begin_step(ids.len());
         let mut h = self.embed_streams(ids)?;
+        probe::stage(Stage::Embed, &[&h])?;
         let mut gdn_first: Vec<Option<GdnState>> = vec![None; self.layers.len()];
         let mut ple_first: Vec<Option<Array>> = vec![None; cache.ple_conv.len()];
         for (i, layer) in self.layers.iter().enumerate() {
@@ -1999,6 +2139,7 @@ impl Qwen4ExpModel {
                     )
                     .with_context(|| format!("layer {i}: n-gram injection"))?;
                 h = mlx_rs::ops::add(&h, &injected)?;
+                probe::stage(Stage::Ple, &[&h])?;
             }
             h = self
                 .layer_forward(
@@ -2055,7 +2196,9 @@ impl Qwen4ExpModel {
         pending.extend(first.arrays());
         pending.push(&logits);
         pending.push(&multi);
+        probe::stage(Stage::Tail, &pending)?;
         mlx_rs::transforms::eval(pending).context("qwen4_exp: evaluate the verify pass")?;
+        probe::end_step();
         Ok(Verified {
             logits,
             multi,
@@ -2785,7 +2928,9 @@ impl Qwen4ExpModel {
     /// routed experts over its persistent slot array, the shared expert, the write-back) and the
     /// whole next layer's graph, then wait for the routing, make its experts resident and write
     /// their slots into the array. The plain path does these in the other order, so its host
-    /// builds a layer's graph with the GPU idle. Same graph, same kernels, same bits.
+    /// builds a layer's graph with the GPU idle. Same graph, same kernels, same bits. With
+    /// [`shared_ahead`] the shared expert is submitted on its own right after the routing
+    /// segment, so the GPU runs it while the host waits for the routing.
     fn layers_ahead(
         &self,
         off: &MoeOffload,
@@ -2795,6 +2940,7 @@ impl Qwen4ExpModel {
         cache: &mut Qwen4ExpCache,
     ) -> Result<Array> {
         let n = self.layers.len();
+        let shared_early = shared_ahead::get();
         let mut front = self.front_at(0, &h, rows, history, cache)?;
         for i in 0..n {
             let layer = &self.layers[i];
@@ -2808,9 +2954,25 @@ impl Qwen4ExpModel {
             let mut submit = vec![&flat];
             submit.extend(predicted.iter().map(|p| &p.ranked));
             mlx_rs::transforms::async_eval(submit).with_context(|| format!("layer {i}: submit"))?;
+            // Its own submission, after the routing's: the readback waits for the routing's
+            // command buffer, not for this.
+            let shared = if shared_early {
+                let s = shared_graph(&front.x, &view)
+                    .with_context(|| format!("layer {i}: shared expert"))?;
+                mlx_rs::transforms::async_eval([&s])
+                    .with_context(|| format!("layer {i}: submit the shared expert"))?;
+                #[cfg(test)]
+                reach(1);
+                Some(s)
+            } else {
+                None
+            };
             let (routed, slots) = off.routed_ahead(layer.moe.layer, inds.shape())?;
-            let moe_out = moe_after_routing(&front.x, &view, &routed, &scores)
-                .with_context(|| format!("layer {i}: moe block"))?;
+            let moe_out = match &shared {
+                Some(s) => moe_after_routing_with_shared(&front.x, &view, &routed, &scores, s),
+                None => moe_after_routing(&front.x, &view, &routed, &scores),
+            }
+            .with_context(|| format!("layer {i}: moe block"))?;
             h = self.layer_back(&front.h_mid, &moe_out, &front.inject)?;
             let next = if i + 1 < n {
                 Some(self.front_at(i + 1, &h, rows, history, cache)?)
@@ -2882,8 +3044,8 @@ impl Qwen4ExpModel {
 
     /// `GatedDeltaNet.__call__`.
     ///
-    /// A one-row decode step of a shape `gdn` serves runs its Metal kernels; every other pass
-    /// runs the ops ([`gdn_ops`]), which the kernels equal bit for bit.
+    /// A one-row decode step or a two-row verify pass of a shape `gdn` serves runs its Metal
+    /// kernels; every other pass runs the ops ([`gdn_ops`]), which the kernels equal bit for bit.
     fn gdn_forward(
         &self,
         w: &Gdn,
@@ -2892,9 +3054,8 @@ impl Qwen4ExpModel {
         first_row: Option<&mut Option<GdnState>>,
     ) -> Result<Array> {
         let dims = GdnDims::of(&self.cfg);
-        if first_row.is_none()
-            && let Some(out) = gdn::decode(w, x, st, &dims)?
-        {
+        let mut first_row = first_row;
+        if let Some(out) = gdn::decode(w, x, st, &dims, first_row.as_deref_mut())? {
             return Ok(out);
         }
         gdn_ops(&dims, w, x, st, first_row)

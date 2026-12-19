@@ -45,14 +45,19 @@ lumen_flags::flag! {
 }
 
 lumen_flags::flag! {
-    /// Load every routed expert into memory, with no expert pool, when the plan has room for all
-    /// of them. The pool's layers each read their routing back to the host before the experts
-    /// are gathered, which stalls the GPU once a layer (40 times a token) even when every expert
-    /// is already in the pool. Resident experts need no readback: the step is one lazy graph.
-    /// Measured on a 12-layer cut of the Qwen4 35B-A3B checkpoint with all of its experts in the
-    /// pool (hit rate 0.92, no SSD wait) on the M3 Max: 66-68 tok/s in the pool, 108-110 tok/s
-    /// resident. The bytes and the kernels are the same, so the output is identical
-    /// (`offloaded_experts_match_the_resident_model`). `0` always serves from the pool.
+    /// Load every routed expert into memory, with no expert pool, when the GPU's working set has
+    /// room for all of them, and plan for it even if other apps hold the memory right now: they
+    /// are compressed or swapped out to make room (a one-time cost at load, and the apps are
+    /// slower to come back). The pool's layers each read their routing back to the host before
+    /// the experts are gathered, which stalls the GPU once a layer (40 times a token) even when
+    /// every expert is already in the pool. Resident experts need no readback: the step is one
+    /// lazy graph. Measured on the full Qwen4 35B-A3B checkpoint (M3 Max 36 GB, 600 greedy
+    /// tokens): 71.2 and 73.0 tok/s resident against 33-35 from a 12 GB pool, with the same
+    /// text. The bytes and the kernels are the same, so the output is identical
+    /// (`offloaded_experts_match_the_resident_model`). A Mac whose working set cannot hold every
+    /// expert, an expert pool asked for below that, a low-bit copy and the draft head serve from
+    /// the pool as before. `0` always serves from a pool sized to the memory free now, which
+    /// leaves the other apps alone and more room for a long prompt, at about half the speed.
     pub(crate) resident_experts {
         env: "LUMEN_QWEN4_RESIDENT_EXPERTS",
         default: true,
@@ -60,11 +65,59 @@ lumen_flags::flag! {
     }
 }
 
+lumen_flags::flag! {
+    /// Ask MLX to cut a command buffer after 20 operations instead of the 50 it cuts at on this
+    /// GPU (`MLX_MAX_OPS_PER_BUFFER`), so a segment's first kernels are on the GPU while the host
+    /// is still encoding the rest of it. The same kernels in the same order: the output is
+    /// identical. Measured on the 35B-A3B checkpoint (M3 Max 36 GB, 12 GB pool, 600 greedy
+    /// tokens, same text): decode 33.7 -> 35.5 tok/s (+5.3%, six runs a side, the limit set
+    /// by hand), and as the runner sets it, interleaved with the flag off, 33.17 -> 35.08 (+5.8%,
+    /// t 7.1, six runs a side); a 4.9K-token prefill 725-751 -> 756-763 tok/s; the 24-layer resident cut
+    /// 98.3 -> 99.2 (+0.9%, within noise). A limit of 5 gave +6.0% on the pool and -7.9% on the
+    /// resident cut, 10 was disturbed by a loaded machine, 30 gave +2.5% and 400 was slower, so
+    /// 20 it is. An `MLX_MAX_OPS_PER_BUFFER` the operator set stands; this only fills in when it
+    /// is not. `0` leaves MLX's own limit. The limit is the process's: another MLX model loaded
+    /// into the same server (the image backend of a hybrid one) sees it too, and it is measured
+    /// only on an M3 Max, where MLX's own limit is 50 (40 on Pro and base parts, 20 on phones).
+    pub(crate) small_command_buffers {
+        env: "LUMEN_QWEN4_SMALL_COMMAND_BUFFERS",
+        default: true,
+        kind: Optimization,
+    }
+}
+
+/// The operations MLX puts in one command buffer before it commits it, when the runner sets it.
+const COMMAND_BUFFER_OPS: &str = "20";
+
+/// What the runner sets `MLX_MAX_OPS_PER_BUFFER` to: [`COMMAND_BUFFER_OPS`] unless the flag is
+/// off or the operator already chose a value.
+fn command_buffer_ops(operator: Option<&std::ffi::OsStr>, flag: bool) -> Option<&'static str> {
+    (flag && operator.is_none()).then_some(COMMAND_BUFFER_OPS)
+}
+
 /// Whether a load holds every routed expert in memory rather than serving them from a pool.
 /// The pool is asked for `pool` bytes of the `all_experts` the checkpoint has; a low-bit copy and
 /// the draft head both live in the pool, so either keeps it.
 fn holds_every_expert(pool: u64, all_experts: u64, copy: bool, draft_head: bool) -> bool {
     resident_experts::get() && !copy && !draft_head && all_experts > 0 && pool >= all_experts
+}
+
+/// Whether this load is planned to hold every expert resident ([`resident_experts`]): the GPU's
+/// working set (`device` bytes) leaves room for all `all_experts` bytes beside the trunk and a
+/// prompt's reserve, and the operator asked for no smaller pool. Such a load is planned within
+/// the working set, not within the memory free now ([`plan_reclaimable`]): the choice of
+/// holding everything is the operator's, so other apps' memory does not shrink it.
+fn resident_first(
+    device: u64,
+    plan: &MemoryPlan,
+    all_experts: u64,
+    requested: Option<u64>,
+    copy: bool,
+    draft_head: bool,
+) -> bool {
+    let room = device.saturating_sub(plan.trunk + plan.reserve);
+    holds_every_expert(room, all_experts, copy, draft_head)
+        && requested.is_none_or(|asked| asked >= all_experts)
 }
 
 /// The variable's name, for reading its value after the registry flag said it is set.
@@ -582,7 +635,10 @@ fn parse_pool_size(raw: &str) -> Result<Option<u64>> {
                 "LUMEN_MOE_EXPERT_CACHE_GB={raw:?} is not a size like `8`, `8g`, `12GB` or `512m`, or `auto`"
             )
         })?;
-    Ok(Some((value * per_unit) as u64))
+    // Rounded, not truncated: the desktop app writes a pool as `{:.9}` GB, a byte-exact figure,
+    // and `18.119393280 * 1e9` can land a hair under the integer it spells (about 1 size in 60
+    // does). A pool one byte short of every expert would be served from the pool, not held.
+    Ok(Some((value * per_unit).round() as u64))
 }
 
 /// Slack allowed over the planned pool before an explicit request is lowered: the plan's own
@@ -597,7 +653,8 @@ lumen_flags::flag! {
     /// pool cannot change while the server runs, so a server started while other apps hold
     /// memory keeps a smaller pool (and decodes slower) until it is restarted; the log says so.
     /// `0` plans from the working set alone, as before, and the system makes room for the pool by
-    /// compressing other apps and writing them to swap.
+    /// compressing other apps and writing them to swap. A load that holds every expert resident
+    /// ([`resident_experts`], on by default) plans that way whatever this says.
     pub(crate) plan_reclaimable {
         env: "LUMEN_MEMORY_PLAN_RECLAIMABLE",
         default: true,
@@ -819,6 +876,19 @@ impl Qwen4ExpRunner {
     }
 
     pub(crate) fn load(dir: &Path) -> Result<(Self, LoadInfo)> {
+        if let Some(ops) = command_buffer_ops(
+            std::env::var_os("MLX_MAX_OPS_PER_BUFFER").as_deref(),
+            small_command_buffers::get(),
+        ) {
+            // SAFETY: nothing else reads or writes the environment while this runs: the server's
+            // runtime workers are parked and only the main task loads the model (the same
+            // arrangement as its `CANDLE_METAL_COMPUTE_PER_BUFFER` default). MLX reads the limit
+            // once, when it first builds its Metal device, which on the server path is after this
+            // (no MLX call comes before the runner's load); in a process that has already used
+            // MLX the value is ignored.
+            unsafe { std::env::set_var("MLX_MAX_OPS_PER_BUFFER", ops) };
+            eprintln!("[qwen4_exp] MLX_MAX_OPS_PER_BUFFER={ops}: command buffers commit sooner");
+        }
         let ws = crate::metal_memory::working_set_limit().unwrap_or(16_000_000_000);
         let mut device = crate::metal_memory::clamp_memory_limit(usize::MAX, Some(ws)) as u64;
         // An operator who capped MLX's memory plans within it. The server applies
@@ -852,24 +922,6 @@ impl Qwen4ExpRunner {
         })?;
         let plan = plan_memory(device, &cfg, resident, chunk_override(), context_override());
         let (chunk, ctx_tokens) = (plan.chunk, plan.ctx_tokens);
-        let host = host_for_plan(device);
-        if let Some(h) = &host {
-            eprintln!("{}", free_line(h));
-        }
-        let requested =
-            parse_pool_size(&std::env::var("LUMEN_MOE_EXPERT_CACHE_GB").unwrap_or_default())?;
-        let choice = choose_pool(
-            device,
-            host.as_ref().map(free_now),
-            &plan,
-            requested,
-            pool_floor_bytes(&cfg),
-        );
-        // MLX's buffer cache would otherwise grow into the memory the plan left other apps: the
-        // server lowers MLX's memory limit to this when it sets it (after the load).
-        if choice.usable < device {
-            crate::metal_memory::set_planned_limit(choice.usable as usize);
-        }
         // The draft head's experts go through the pool, so the head costs next to no memory; the
         // governor measures whether drafts pay and stops them when they do not.
         let mode = mtp_mode_from_env()?;
@@ -890,8 +942,44 @@ impl Qwen4ExpRunner {
             );
         }
         let use_head = head_there && head_copied && mode != MtpMode::Off;
-        eprintln!("{}", plan_line(device, &choice, &plan, use_head));
         let all_experts = cfg.all_routed_expert_bytes();
+        let requested =
+            parse_pool_size(&std::env::var("LUMEN_MOE_EXPERT_CACHE_GB").unwrap_or_default())?;
+        let all_resident = resident_first(
+            device,
+            &plan,
+            all_experts,
+            requested,
+            copy.is_some(),
+            use_head,
+        );
+        let host = if all_resident {
+            eprintln!(
+                "[qwen4_exp] resident experts: planning within the GPU's {:.1} GB working set, \
+                 not within the memory free now; the system compresses or swaps other apps to \
+                 make room (LUMEN_QWEN4_RESIDENT_EXPERTS=0 serves from a pool sized to what is free)",
+                gb(device)
+            );
+            None
+        } else {
+            host_for_plan(device)
+        };
+        if let Some(h) = &host {
+            eprintln!("{}", free_line(h));
+        }
+        let choice = choose_pool(
+            device,
+            host.as_ref().map(free_now),
+            &plan,
+            requested,
+            pool_floor_bytes(&cfg),
+        );
+        // MLX's buffer cache would otherwise grow into the memory the plan left other apps: the
+        // server lowers MLX's memory limit to this when it sets it (after the load).
+        if choice.usable < device {
+            crate::metal_memory::set_planned_limit(choice.usable as usize);
+        }
+        eprintln!("{}", plan_line(device, &choice, &plan, use_head));
         let resident = holds_every_expert(choice.pool, all_experts, copy.is_some(), use_head);
         if resident {
             eprintln!(
@@ -2271,26 +2359,120 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_runner_fills_in_the_command_buffer_limit_only_when_the_operator_has_not() {
+        use std::ffi::OsStr;
+        assert_eq!(command_buffer_ops(None, true), Some("20"));
+        assert_eq!(
+            command_buffer_ops(Some(OsStr::new("50")), true),
+            None,
+            "a limit the operator set stands"
+        );
+        assert_eq!(
+            command_buffer_ops(Some(OsStr::new("")), true),
+            None,
+            "so does an empty one: it is set"
+        );
+        assert_eq!(
+            command_buffer_ops(None, false),
+            None,
+            "the flag off leaves MLX's own"
+        );
+    }
+
+    #[test]
     fn every_expert_is_held_resident_only_when_the_pool_covers_them_all_and_nothing_needs_it() {
         let all = 18_119_393_280_u64;
-        assert!(holds_every_expert(all, all, false, false));
-        assert!(holds_every_expert(all + 1, all, false, false));
-        assert!(
-            !holds_every_expert(all - 1, all, false, false),
-            "one expert short of every expert is a pool"
-        );
-        assert!(
-            !holds_every_expert(all, all, true, false),
-            "a copy is served from the pool"
-        );
-        assert!(
-            !holds_every_expert(all, all, false, true),
-            "so is the draft head's"
-        );
-        assert!(
-            !holds_every_expert(0, 0, false, false),
-            "no experts to hold"
-        );
+        // The flag is pinned: the equivalence matrix runs this suite with it flipped.
+        resident_experts::with(true, || {
+            assert!(holds_every_expert(all, all, false, false));
+            assert!(holds_every_expert(all + 1, all, false, false));
+            assert!(
+                !holds_every_expert(all - 1, all, false, false),
+                "one expert short of every expert is a pool"
+            );
+            assert!(
+                !holds_every_expert(all, all, true, false),
+                "a copy is served from the pool"
+            );
+            assert!(
+                !holds_every_expert(all, all, false, true),
+                "so is the draft head's"
+            );
+            assert!(
+                !holds_every_expert(0, 0, false, false),
+                "no experts to hold"
+            );
+        });
+        resident_experts::with(false, || {
+            assert!(
+                !holds_every_expert(all, all, false, false),
+                "LUMEN_QWEN4_RESIDENT_EXPERTS=0 keeps the pool"
+            );
+        });
+    }
+
+    /// The converted 35B-A3B on its own: 40 layers of 256 experts, a ~1.5 GB trunk.
+    fn qwen4_35b_a3b() -> (Qwen4ExpConfig, u64) {
+        let mut cfg = real_config();
+        cfg.num_hidden_layers = 40;
+        cfg.num_experts = 256;
+        cfg.hidden_size = 2_048;
+        cfg.moe_intermediate_size = 512;
+        (cfg, 1_500_000_000)
+    }
+
+    #[test]
+    fn a_mac_whose_working_set_holds_every_expert_plans_for_it_and_no_other_does() {
+        let (cfg, trunk) = qwen4_35b_a3b();
+        let all = cfg.all_routed_expert_bytes();
+        let first = |device: u64, requested: Option<u64>, copy: bool, head: bool| {
+            let plan = plan_memory(device, &cfg, trunk, None, None);
+            resident_first(device, &plan, all, requested, copy, head)
+        };
+        // The flag is pinned: the equivalence matrix runs this suite with it flipped.
+        resident_experts::with(true, || {
+            assert!(
+                first(DEVICE_36GB, None, false, false),
+                "the 36 GB Mac holds all of them"
+            );
+            assert!(
+                !first(14_100_000_000, None, false, false),
+                "a 24 GB Mac does not"
+            );
+            assert!(
+                !first(DEVICE_36GB, Some(12_000_000_000), false, false),
+                "a pool the operator asked for below every expert stays a pool"
+            );
+            assert!(first(DEVICE_36GB, Some(all), false, false));
+            assert!(
+                first(DEVICE_36GB, Some(all + 1_000_000_000), false, false),
+                "so does one at or above every expert"
+            );
+            assert!(
+                !first(DEVICE_36GB, None, true, false),
+                "a copy lives in the pool"
+            );
+            assert!(
+                !first(DEVICE_36GB, None, false, true),
+                "so does the draft head"
+            );
+            // Flash-Next streams ~100 GB of experts: nothing a Mac holds.
+            let plan = plan_memory(DEVICE_36GB, &cfg, trunk, None, None);
+            assert!(!resident_first(
+                DEVICE_36GB,
+                &plan,
+                100_000_000_000,
+                None,
+                false,
+                false
+            ));
+        });
+        resident_experts::with(false, || {
+            assert!(
+                !first(DEVICE_36GB, None, false, false),
+                "LUMEN_QWEN4_RESIDENT_EXPERTS=0 plans from the free memory"
+            );
+        });
     }
 
     #[test]
@@ -2309,12 +2491,15 @@ pub(crate) mod tests {
         cfg.num_experts = usize::MAX;
         cfg.num_hidden_layers = usize::MAX;
         assert_eq!(cfg.all_routed_expert_bytes(), u64::MAX);
-        assert!(!holds_every_expert(
-            u64::MAX - 1,
-            cfg.all_routed_expert_bytes(),
-            false,
-            false
-        ));
+        // Pinned on: with the flag off this would hold for any size and prove nothing.
+        resident_experts::with(true, || {
+            assert!(!holds_every_expert(
+                u64::MAX - 1,
+                cfg.all_routed_expert_bytes(),
+                false,
+                false
+            ));
+        });
     }
 
     #[test]
@@ -2331,6 +2516,28 @@ pub(crate) mod tests {
         assert_eq!(gb("512 MB"), Some(512_000_000));
         for bad in ["0", "-4g", "eight", "4 terabytes", "g", "NaN", "inf"] {
             assert!(parse_pool_size(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The app writes a pool as `{:.9}` GB (a byte-exact figure); the server must read back the
+    /// same byte count, or a pool of exactly every expert would be one byte short and never held.
+    #[test]
+    fn a_pool_written_to_the_byte_is_read_back_to_the_byte() {
+        // The real checkpoint's 18,119,393,280 bytes of experts and the bytes beside it, then
+        // sizes from 5 to 30 GB: each one a figure the app can write, and about 1 in 60 of them
+        // read back one byte short before the figure was rounded.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut exact = vec![18_119_393_280_u64, 18_119_393_279, 18_119_393_281];
+        exact.extend((0..4_000).map(|_| 5_000_000_000 + next() % 25_000_000_000));
+        for bytes in exact {
+            let written = format!("{:.9}", bytes as f64 / 1e9);
+            assert_eq!(parse_pool_size(&written).unwrap(), Some(bytes), "{written}");
         }
     }
 

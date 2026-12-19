@@ -61,7 +61,9 @@ lumen_flags::flag! {
     /// `LUMEN_QWEN4_BUILD_AHEAD`) is unchanged. Measured on the real checkpoint (M3 Max, N=5,
     /// identical text): +4.0% at a 4.2 GB pool and +4.6% at 15 GB on this 6.5 GB/s SSD, -0.8%
     /// (noise) at 6.7 GB, and only +1.3% to +2.4% with reads paced to 3 or 1.5 GB/s, where the
-    /// read is 5-10 ms and the hidden GPU work 0.1-0.2 ms per layer call. Kept opt-in.
+    /// read is 5-10 ms and the hidden GPU work 0.1-0.2 ms per layer call. Kept opt-in. A
+    /// one-row Qwen4 decode step does not reach it while `LUMEN_QWEN4_BUILD_AHEAD` (on by
+    /// default) takes that step through its own pipelined order; set that to `0` to use this.
     pub(crate) overlap {
         env: "LUMEN_MOE_OVERLAP",
         default: false,

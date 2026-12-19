@@ -663,6 +663,30 @@ mod imp {
         }
     }
 
+    /// How many rows `x` holds, when that is a verify block the router gate projects one row at a
+    /// time ([`MoeBlockWeights::gate_rows_exact`]): two to `MAX_ROW_VECTORS` while
+    /// `decode_qmv_rows` is on, `None` otherwise.
+    pub(crate) fn gate_block_rows(w: &MoeBlockWeights<'_>, x: &Array) -> Option<i32> {
+        use crate::native_qmv::{MAX_ROW_VECTORS, decode_qmv_rows};
+
+        let hidden = *x.shape().last()?;
+        let rows = i32::try_from(x.size() / hidden.max(1) as usize).ok()?;
+        (w.gate_rows_exact && decode_qmv_rows::get() && (2..=MAX_ROW_VECTORS).contains(&rows))
+            .then_some(rows)
+    }
+
+    /// The router gate's logits for `x`: [`project_gate`], except that a verify block of f32 rows
+    /// ([`gate_block_rows`]) goes through it one row at a time.
+    fn route_gate_logits(x: &Array, w: &MoeBlockWeights<'_>) -> Result<Array> {
+        if let GateProj::Affine(_) = &w.gate
+            && x.dtype() == mlx_rs::Dtype::Float32
+            && let Some(rows) = gate_block_rows(w, x)
+        {
+            return crate::native_qmv::row_by_row(x, rows, |row| project_gate(row, &w.gate));
+        }
+        project_gate(x, &w.gate)
+    }
+
     /// `MoeBlockWeights` bundles the inputs `moe_block_forward` needs. The
     /// caller resolves all tensor handles + per-tensor quant params from the
     /// safetensors map up front so the hot path is purely compute.
@@ -686,6 +710,13 @@ mod imp {
         /// renormalisation) when the gate allows it, instead of the composed routing graph. The
         /// kernels equal that graph bit for bit, so this changes no output.
         pub route_kernels: bool,
+        /// Give each row of a verify block (two to `MAX_ROW_VECTORS` f32 rows, while
+        /// `decode_qmv_rows` is on) the router logits a decode step of that row alone computes,
+        /// by projecting the block through the gate one row at a time in the composed graph and
+        /// by the router kernels' per-row arithmetic. MLX's matmul over that many rows is another
+        /// kernel with other low bits. Off keeps the matmul, and the router kernels then serve one
+        /// row only.
+        pub gate_rows_exact: bool,
         /// `Some` when this layer's routed experts are served from the expert
         /// bank (task 023) instead of `switch_glu`, whose stacked tensors are
         /// then never touched and so never loaded into memory.
@@ -739,7 +770,7 @@ mod imp {
         {
             return Ok(routing);
         }
-        let gate_logits = project_gate(x, &w.gate).context("moe_block_forward: gate(x) failed")?;
+        let gate_logits = route_gate_logits(x, w).context("moe_block_forward: gate(x) failed")?;
         let last_logits_axis = (gate_logits.ndim() as i32) - 1;
         let num_experts = gate_logits.shape()[last_logits_axis as usize];
 
@@ -876,8 +907,10 @@ mod imp {
         mlx_rs::ops::reshape(&y, &shape).context("moe_block_forward: [B, S, K, hidden]")
     }
 
-    /// The shared expert's graph: `sigmoid(shared_gate(x)) * shared_expert(x)`.
-    fn shared_graph(x: &Array, w: &MoeBlockWeights<'_>) -> Result<Array> {
+    /// The shared expert's graph: `sigmoid(shared_gate(x)) * shared_expert(x)`. It reads only `x`,
+    /// never the routing, so a caller can submit it before the routing is read back and let the
+    /// GPU run it while the host plans the experts; [`moe_after_routing_with_shared`] adds it in.
+    pub(crate) fn shared_graph(x: &Array, w: &MoeBlockWeights<'_>) -> Result<Array> {
         let shared_gate_logits = project_gate(x, &w.shared_gate)
             .context("moe_block_forward: shared_expert_gate(x) failed")?;
         let shared_y_raw = shared_mlp(x, &w.shared_expert)
@@ -918,10 +951,22 @@ mod imp {
         routed: &crate::offload::Routed,
         scores: &Array,
     ) -> Result<Array> {
+        let shared_y = shared_graph(x, w)?;
+        moe_after_routing_with_shared(x, w, routed, scores, &shared_y)
+    }
+
+    /// [`moe_after_routing`] with the shared expert's term (from [`shared_graph`] on the same `x`
+    /// and `w`) already built: the same graph, the same sum.
+    pub(crate) fn moe_after_routing_with_shared(
+        x: &Array,
+        w: &MoeBlockWeights<'_>,
+        routed: &crate::offload::Routed,
+        scores: &Array,
+        shared_y: &Array,
+    ) -> Result<Array> {
         let glu = offloaded_glu(routed, &w.switch_glu)?;
         let combined = routed_graph(x, w, &glu, &routed.slot_inds, scores)?;
-        let shared_y = shared_graph(x, w)?;
-        mlx_rs::ops::add(&combined, &shared_y)
+        mlx_rs::ops::add(&combined, shared_y)
             .context("moe_block_forward: combined + shared_y failed")
     }
 
@@ -1069,9 +1114,10 @@ mod imp {
 #[allow(unused_imports)] // Consumed by Phase 3d.4 wiring in native_model.rs.
 pub(crate) use imp::{
     AffineGateWeights, GateProj, GateUpWeights, MoeBlockWeights, OffloadLayer, SharedMlpWeights,
-    SwitchExpertWeights, SwitchGluWeights, dense_mlp_forward, gelu_mul_fuse_enabled,
-    gelu_mul_fused, moe_after_routing, moe_block_forward, moe_ranked, moe_router,
-    swiglu_fuse_enabled, swiglu_fused, switch_glu,
+    SwitchExpertWeights, SwitchGluWeights, dense_mlp_forward, gate_block_rows,
+    gelu_mul_fuse_enabled, gelu_mul_fused, moe_after_routing, moe_after_routing_with_shared,
+    moe_block_forward, moe_ranked, moe_router, shared_graph, swiglu_fuse_enabled, swiglu_fused,
+    switch_glu,
 };
 #[cfg(all(feature = "mlx-native", test))]
 pub(crate) use imp::{expert_entries, rejoin_entries, run_experts, weighted_sum};

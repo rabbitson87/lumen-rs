@@ -699,6 +699,7 @@ impl Qwen35MtpBlock {
             experts_in_scale_dtype: false,
             fused_decode: false,
             route_kernels: false,
+            gate_rows_exact: false,
             offload: None,
         };
         moe_block_forward(x, &view)

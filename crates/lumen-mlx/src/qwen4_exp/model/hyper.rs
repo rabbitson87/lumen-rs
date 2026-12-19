@@ -22,9 +22,12 @@
 //!
 //! Every step is MLX's own, transcribed from the pinned `quantized.h`, `unary_ops.h` and
 //! `rms_norm.metal`, so the outputs equal the composed ops in every bit; the tests compare them.
-//! That is why the flag is an `Optimization`. They serve a single decode row (MLX runs more rows
-//! as `qmv_wide` on this GPU generation, whose lane partition differs) of the shapes
-//! [`plan`] states; a prefill chunk, a verify block and anything else keep the composed ops.
+//! That is why the flag is an `Optimization`. They serve a decode row, or a verify block of up to
+//! [`MAX_ROWS`] rows while `decode_qmv_rows` is on (the composed ops then run every projection one
+//! row at a time, each row the single-row matvec, and every other op of the mix is per row: the
+//! kernels give each row its own threadgroups, the single row's arithmetic), of the shapes
+//! [`plan`] states; a prefill chunk, a block with `decode_qmv_rows` off (MLX runs those rows as
+//! `qmv_wide`, whose lane partition differs) and anything else keep the composed ops.
 
 use std::cell::OnceCell;
 
@@ -35,7 +38,7 @@ use super::kernel::{Launch, SIGMOID, SIMD, biases, constant, launch, output, rea
 use super::{HyperConnection, Proj};
 use crate::gemma4_norm_kernels::ROW_INV_RMS;
 use crate::metal_kernel::MetalKernel;
-use crate::native_qmv::QMV_F32;
+use crate::native_qmv::{MAX_ROW_VECTORS, QMV_F32, decode_qmv_rows};
 use crate::qwen3_5_moe::ResolvedLinear;
 
 lumen_flags::flag! {
@@ -43,8 +46,9 @@ lumen_flags::flag! {
     /// quantized matvecs and the elementwise chain between them) as three Metal kernels instead of
     /// fourteen MLX dispatches. Bit for bit what the composed ops give: the kernels are MLX's own
     /// `rms_norm`, `qmv_fast` and `qmv` arithmetic and its sigmoid, silu and mean, transcribed.
-    /// Decode steps of one row only; a prefill chunk or a verify block keeps the composed ops. `0`
-    /// restores them.
+    /// A decode step of one row and a verify block of two to four rows (while
+    /// `LUMEN_NATIVE_DECODE_QMV_ROWS` is on, which makes the composed ops row-exact too); a prefill
+    /// chunk keeps the composed ops. `0` restores them.
     pub(crate) hc_kernels {
         env: "LUMEN_QWEN4_HC_KERNELS",
         default: true,
@@ -54,6 +58,9 @@ lumen_flags::flag! {
 
 /// Threads of a `down` or `up` threadgroup: two simdgroups, as `qmv` lays them out.
 const TG_THREADS: i32 = 64;
+/// Rows of streams one mix serves: a decode step's one, or a verify block's two to four (the rows
+/// `native_qmv` runs together or one at a time under `decode_qmv_rows`).
+pub(super) const MAX_ROWS: i32 = MAX_ROW_VECTORS;
 
 /// The helpers every kernel's source carries beside MLX's sigmoid: `load_vector` and `qdot` for the
 /// 8-value lane of `qmv` (the 16-value lane of `qmv_fast` is `QMV_F32`).
@@ -82,8 +89,8 @@ inline float qdot8(const device uint16_t* ws, const thread float* x_thread, floa
 }
 "#;
 
-/// `h` is `[hc, D]` and `w` `[hc * D]`; writes `normed = (h * inv_rms(row)) * w`. One threadgroup a
-/// stream, a thread for each four values rounded up to a simdgroup, as `rms_single_row` launches.
+/// `h` is `[rows * hc, D]` and `w` `[hc * D]` (row `r` of `h` is stream `r % hc`); writes
+/// `normed = (h * inv_rms(row)) * w`. One threadgroup a stream of a row, a thread for each four values rounded up to a simdgroup, as `rms_single_row` launches.
 /// MLX multiplies by a ones weight inside the norm first (exact), then by `w`.
 const NORM_BODY: &str = r#"
     constexpr int N = 4;
@@ -94,6 +101,7 @@ const NORM_BODY: &str = r#"
     const uint axis_size = uint(h_shape[1]);
     const bool live = lid * N < axis_size;
     const size_t at = size_t(row) * axis_size + lid * N;
+    const size_t wat = size_t(row % uint(HC)) * axis_size + lid * N;
     threadgroup float sums[32];
     threadgroup float inv[1];
     float t[N];
@@ -105,19 +113,22 @@ const NORM_BODY: &str = r#"
     const float r = row_inv_rms(acc, lane, sg, axis_size, eps[0], sums, inv);
     if (live) {
         for (int i = 0; i < N; i++) {
-            normed[at + i] = w[at + i] * (t[i] * r);
+            normed[at + i] = w[wat + i] * (t[i] * r);
         }
     }
 "#;
 
-/// Threadgroups `0 .. LOW / 8` run `qmv_fast` for the low-rank rows (two simdgroups of four rows),
-/// the next one `qmv_fast` for the `HC` inject rows (a partial group of rows: a row's bits depend on
+/// Per row of streams, threadgroups `0 .. LOW / 8` run `qmv_fast` for the low-rank rows (two
+/// simdgroups of four rows), the next one `qmv_fast` for the `HC` inject rows (a partial group of rows: a row's bits depend on
 /// its own lanes only). `act` is `silu(y / HC)` for each low-rank row, `inj` is
 /// `2 * sigmoid(y / HC)` for each inject row.
 const DOWN_BODY: &str = r#"
     const int lane = thread_index_in_simdgroup;
     const int sgi = simdgroup_index_in_threadgroup;
-    const int tg = threadgroup_position_in_grid.x;
+    constexpr int PER_ROW = LOW / 8 + 1;
+    const int rowi = threadgroup_position_in_grid.x / PER_ROW;
+    const int tg = threadgroup_position_in_grid.x % PER_ROW;
+    const device float* xr = x + (size_t)rowi * K;
     constexpr int G = K / 64;
     constexpr int WPR = K / 8;
     if (tg < LOW / 8) {
@@ -126,7 +137,7 @@ const DOWN_BODY: &str = r#"
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int blk = 0; blk < BLOCKS; ++blk) {
             float xt[16];
-            const float sum = load_vector_f32(x + blk * 512 + lane * 16, xt);
+            const float sum = load_vector_f32(xr + blk * 512 + lane * 16, xt);
             const int scale_at = blk * 8 + lane / 4;
             for (int r = 0; r < 4; ++r) {
                 const size_t row = (size_t)rg * 4 + r;
@@ -138,7 +149,7 @@ const DOWN_BODY: &str = r#"
             const float y = simd_sum(acc[r]);
             if (lane == 0) {
                 const float t = y / float(HC);
-                act[rg * 4 + r] = t * mlx_sigmoid(t);
+                act[rowi * LOW + rg * 4 + r] = t * mlx_sigmoid(t);
             }
         }
     } else if (sgi == 0) {
@@ -149,7 +160,7 @@ const DOWN_BODY: &str = r#"
         }
         for (int blk = 0; blk < BLOCKS; ++blk) {
             float xt[16];
-            const float sum = load_vector_f32(x + blk * 512 + lane * 16, xt);
+            const float sum = load_vector_f32(xr + blk * 512 + lane * 16, xt);
             const int scale_at = blk * 8 + lane / 4;
             for (int r = 0; r < HC; ++r) {
                 const device uint16_t* pw = (const device uint16_t*)(iw + (size_t)r * WPR + blk * 64 + lane * 2);
@@ -159,7 +170,7 @@ const DOWN_BODY: &str = r#"
         for (int r = 0; r < HC; ++r) {
             const float y = simd_sum(acc[r]);
             if (lane == 0) {
-                inj[r] = 2.0f * mlx_sigmoid(y / float(HC));
+                inj[rowi * HC + r] = 2.0f * mlx_sigmoid(y / float(HC));
             }
         }
     }
@@ -172,7 +183,11 @@ const DOWN_BODY: &str = r#"
 /// in another.
 const UP_BODY: &str = r#"
     const int lane = thread_index_in_simdgroup;
-    const int j = threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup;
+    constexpr int PER_ROW = D / 2;
+    const int rowi = threadgroup_position_in_grid.x / PER_ROW;
+    const int j = (threadgroup_position_in_grid.x % PER_ROW) * 2 + simdgroup_index_in_threadgroup;
+    const device float* actr = act + (size_t)rowi * LOW;
+    const device float* normedr = normed + (size_t)rowi * HC * D;
     constexpr int G = LOW / 64;
     constexpr int WPR = LOW / 8;
     constexpr int BLOCKS = LOW / 256;
@@ -182,7 +197,7 @@ const UP_BODY: &str = r#"
     }
     for (int blk = 0; blk < BLOCKS; ++blk) {
         float xt[8];
-        const float sum = load_vector8(act + blk * 256 + lane * 8, xt);
+        const float sum = load_vector8(actr + blk * 256 + lane * 8, xt);
         const int scale_at = blk * 4 + lane / 8;
         for (int h = 0; h < HC; ++h) {
             const size_t row = (size_t)h * D + j;
@@ -195,12 +210,12 @@ const UP_BODY: &str = r#"
 #pragma METAL fp contract(off)
         for (int h = 0; h < HC; ++h) {
             const float y = simd_sum(acc[h]);
-            const float p = mlx_sigmoid(y) * normed[(size_t)h * D + j];
+            const float p = mlx_sigmoid(y) * normedr[(size_t)h * D + j];
             total = total + p;
         }
     }
     if (lane == 0) {
-        mixed[j] = total * (1.0f / float(HC));
+        mixed[(size_t)rowi * D + j] = total * (1.0f / float(HC));
     }
 "#;
 
@@ -228,17 +243,22 @@ struct Plan<'a> {
     down: &'a ResolvedLinear,
     up: &'a ResolvedLinear,
     inject: &'a ResolvedLinear,
-    /// Streams, width and low rank.
+    /// Rows of streams, streams, width and low rank.
+    rows: i32,
     hc: i32,
     d: i32,
     low: i32,
 }
 
-/// The kernels' plan for a hyper-connection mixing `h` (`[1, 1, hc * d]` f32), or `None` where the
-/// composed ops must run: more than one row, a block without an inject projection (the final
-/// mixer), a projection that is not the shape and type the transcribed matvecs read, or a size
-/// MLX would run another matvec for.
+/// The kernels' plan for a hyper-connection mixing `h` (`[1, rows, hc * d]` f32), or `None` where
+/// the composed ops must run: a prefill chunk (more than [`MAX_ROWS`] rows), a block of several
+/// rows while `decode_qmv_rows` is off, a block without an inject projection (the final mixer), a
+/// projection that is not the shape and type the transcribed matvecs read, or a size MLX would run
+/// another matvec for.
 ///
+/// * several rows are the composed ops' own only under `decode_qmv_rows`: it runs each projection
+///   one row at a time (the single-row matvec) and everything else of the mix is per row, so each
+///   row of the block equals the mix of that row alone, which is what the kernels compute.
 /// * `down` (`low` by `hc * d`) is `qmv_fast` when `hc * d` is a multiple of 512 and `low` of 8.
 /// * `up` (`hc * d` by `low`) is `qmv` when `low` is a multiple of 256 and not of 512.
 /// * `inject` (`hc` by `hc * d`) is `qmv_fast` with partial rows when `hc` is below 8 and `hc * d`
@@ -248,10 +268,15 @@ struct Plan<'a> {
 ///   mean over the streams and the `qmv` of `up` are other reductions at other sizes.
 fn plan<'a>(hc: &'a HyperConnection, h: &Array, hcn: i32, d: i32) -> Option<Plan<'a>> {
     let inject = hc.inject.as_ref()?;
-    if h.dtype() != Dtype::Float32 || h.shape() != [1, 1, hcn * d] {
+    let k = hcn * d;
+    let rows = match h.shape() {
+        [1, rows, width] if *width == k => *rows,
+        _ => return None,
+    };
+    let rows_ok = rows == 1 || ((2..=MAX_ROWS).contains(&rows) && decode_qmv_rows::get());
+    if h.dtype() != Dtype::Float32 || !rows_ok {
         return None;
     }
-    let k = hcn * d;
     let Proj::Quant(down) = &hc.down else {
         return None;
     };
@@ -271,6 +296,7 @@ fn plan<'a>(hc: &'a HyperConnection, h: &Array, hcn: i32, d: i32) -> Option<Plan
         down: reads(&hc.down, low, k)?,
         up: reads(&hc.up, k, low)?,
         inject: reads(inject, hcn, k)?,
+        rows,
         hc: hcn,
         d,
         low,
@@ -281,9 +307,9 @@ fn header() -> String {
     format!("{QMV_F32}{ROW_INV_RMS}{SIGMOID}{HELPERS}")
 }
 
-/// The mix of the streams `h` (`[1, 1, hc * d]`) for hyper-connection `hc`: `(mixed, inject)` as
-/// `[1, 1, d]` and `[1, 1, hc]`, equal in every bit to the composed ops; `None` where they must
-/// run (see [`plan`]).
+/// The mix of the streams `h` (`[1, rows, hc * d]`) for hyper-connection `hc`: `(mixed, inject)` as
+/// `[1, rows, d]` and `[1, rows, hc]`, equal in every bit to the composed ops; `None` where they
+/// must run (see [`plan`]).
 pub(super) fn mix(
     hc: &HyperConnection,
     h: &Array,
@@ -300,7 +326,7 @@ pub(super) fn mix(
     #[cfg(test)]
     LAUNCHES.with(|n| n.set(n.get() + 1));
     let k = p.hc * p.d;
-    let streams = mlx_rs::ops::reshape(h, &[p.hc, p.d])?;
+    let streams = mlx_rs::ops::reshape(h, &[p.rows * p.hc, p.d])?;
     let eps = constant(eps);
 
     let norm_threads = (p.d / 4 + SIMD - 1) / SIMD * SIMD;
@@ -319,10 +345,10 @@ pub(super) fn mix(
         },
         &[&streams, &hc.norm_weight, &eps],
         Launch {
-            outputs: &[output(&[p.hc, p.d], Dtype::Float32)],
-            ints: &[],
+            outputs: &[output(&[p.rows * p.hc, p.d], Dtype::Float32)],
+            ints: &[("HC", p.hc)],
             threads: norm_threads,
-            groups: p.hc,
+            groups: p.rows * p.hc,
         },
     )?
     .try_into()
@@ -354,12 +380,12 @@ pub(super) fn mix(
         ],
         Launch {
             outputs: &[
-                output(&[p.low], Dtype::Float32),
-                output(&[p.hc], Dtype::Float32),
+                output(&[p.rows * p.low], Dtype::Float32),
+                output(&[p.rows * p.hc], Dtype::Float32),
             ],
             ints: &[("K", k), ("LOW", p.low), ("HC", p.hc)],
             threads: TG_THREADS,
-            groups: p.low / 8 + 1,
+            groups: p.rows * (p.low / 8 + 1),
         },
     )?
     .try_into()
@@ -382,18 +408,18 @@ pub(super) fn mix(
         },
         &[&act, &p.up.weight, &p.up.scales, biases(p.up)?, &normed],
         Launch {
-            outputs: &[output(&[p.d], Dtype::Float32)],
+            outputs: &[output(&[p.rows * p.d], Dtype::Float32)],
             ints: &[("LOW", p.low), ("D", p.d), ("HC", p.hc)],
             threads: TG_THREADS,
-            groups: p.d / 2,
+            groups: p.rows * (p.d / 2),
         },
     )?
     .try_into()
     .map_err(|_| anyhow!("the hyper-connection up kernel returned the wrong number of outputs"))?;
 
     Ok(Some((
-        mlx_rs::ops::reshape(&mixed, &[1, 1, p.d])?,
-        mlx_rs::ops::reshape(&inject, &[1, 1, p.hc])?,
+        mlx_rs::ops::reshape(&mixed, &[1, p.rows, p.d])?,
+        mlx_rs::ops::reshape(&inject, &[1, p.rows, p.hc])?,
     )))
 }
 
@@ -403,6 +429,7 @@ mod tests {
     use super::super::kernel::testing::{differing, heavy, normal, projection};
     use super::*;
     use crate::metal_kernel::MetalKernelConfig;
+    use mlx_rs::ops::indexing::TryIndexOp;
 
     const HC: i32 = 4;
     const D: i32 = 2048;
@@ -444,7 +471,7 @@ mod tests {
     }
 
     /// The three kernels equal the composed ops in every bit of `mixed` (2,048 values) and
-    /// `inject` (4), across weight spreads that drive the sigmoids through their range and streams
+    /// `inject` (4) of a decode row, across weight spreads that drive the sigmoids through their range and streams
     /// from near-uniform to heavy-tailed.
     #[test]
     fn the_mix_kernels_equal_the_composed_ops_bit_for_bit() {
@@ -464,6 +491,52 @@ mod tests {
                     "inject differs in {inject} of {HC} values (weight spread {spread}, trial {trial})"
                 );
                 checked += 1;
+            }
+        }
+        assert_eq!(launches() - before, checked, "every mix ran the kernels");
+    }
+
+    /// `rows` rows of streams with heavy tails.
+    fn block(rows: i32, seed: u64, spread: f32) -> Array {
+        heavy(&[1, rows, HC * D], seed, spread)
+    }
+
+    /// A verify block (two to four rows) through the kernels equals the composed ops in every bit
+    /// (`decode_qmv_rows` runs those row by row), and each row equals the mix of that row alone.
+    #[test]
+    fn a_verify_block_equals_the_composed_ops_and_each_row_its_own_mix() {
+        let before = launches();
+        let mut checked = 0;
+        for (round, spread) in [0.02_f32, 0.2, 1.0].into_iter().enumerate() {
+            let hc = connection(300 + 10 * round as u64, spread);
+            for rows in 2..=MAX_ROWS {
+                for (trial, tails) in [0.0_f32, 0.5, 1.5].into_iter().enumerate() {
+                    let h = block(rows, 2000 + 53 * trial as u64 + round as u64, tails);
+                    let (mixed, inject) = compare(&hc, &h);
+                    assert_eq!(
+                        (mixed, inject),
+                        (0, 0),
+                        "{rows} rows differ from the composed ops (weight spread {spread}, \
+                         trial {trial})"
+                    );
+                    let (all_mixed, all_inject) =
+                        hc_kernels::with(true, || mix(&hc, &h, HC, D, EPS))
+                            .expect("kernels run")
+                            .expect("the kernels serve this block");
+                    for r in 0..rows {
+                        let row = h.try_index((.., r..r + 1, ..)).expect("row");
+                        let (one_mixed, one_inject) =
+                            hc_kernels::with(true, || mix(&hc, &row, HC, D, EPS))
+                                .expect("kernels run")
+                                .expect("the kernels serve a row");
+                        let mixed_row = all_mixed.try_index((.., r..r + 1, ..)).expect("mixed");
+                        let inject_row = all_inject.try_index((.., r..r + 1, ..)).expect("inject");
+                        assert_eq!(differing(&one_mixed, &mixed_row), 0, "row {r} of {rows}");
+                        assert_eq!(differing(&one_inject, &inject_row), 0, "row {r} of {rows}");
+                    }
+                    // `compare`'s run, the block's own and one a row.
+                    checked += 2 + rows as usize;
+                }
             }
         }
         assert_eq!(launches() - before, checked, "every mix ran the kernels");
@@ -523,8 +596,8 @@ mod tests {
         assert_eq!(differing(&silu, &got[1]), 0, "silu");
     }
 
-    /// What the kernels do not read goes to the composed ops: a prefill chunk or a verify block, a
-    /// connection without an inject projection (the final mixer), bf16 scales, a float projection.
+    /// What the kernels do not read goes to the composed ops: a prefill chunk, a block of rows the
+    /// composed ops do not run row by row, a connection without an inject projection (the final mixer), bf16 scales, a float projection.
     #[test]
     fn what_the_kernels_do_not_read_is_declined() {
         let hc = connection(900, 0.2);
@@ -536,7 +609,20 @@ mod tests {
         };
         let one = streams(5, 0.5);
         assert!(serves(&hc, &one));
-        assert!(!serves(&hc, &streams_rows(2)), "two rows");
+        assert!(serves(&hc, &streams_rows(2)), "two rows");
+        assert!(serves(&hc, &streams_rows(MAX_ROWS)), "a full verify block");
+        assert!(
+            !serves(&hc, &streams_rows(MAX_ROWS + 1)),
+            "more rows than a verify block (a prefill chunk)"
+        );
+        assert!(
+            !decode_qmv_rows::with(false, || serves(&hc, &streams_rows(2))),
+            "two rows while the composed ops run them as one matrix"
+        );
+        assert!(
+            decode_qmv_rows::with(false, || serves(&hc, &one)),
+            "one row never depends on it"
+        );
         assert!(
             !serves(&hc, &mlx_rs::ops::reshape(&one, &[1, k]).expect("2-d")),
             "a state that is not [1, L, hc * d]"

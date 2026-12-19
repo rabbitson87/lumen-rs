@@ -341,6 +341,117 @@ fn building_decode_layers_ahead_gives_the_plain_paths_logits() {
     }
 }
 
+/// `LUMEN_QWEN4_SHARED_AHEAD` submits each layer's shared expert on its own before the routing is
+/// read back. That moves work in time and nothing else: the logits are the plain path's bit for
+/// bit at every pool size, and the flag is seen to reach its code exactly when it is on.
+#[test]
+fn the_shared_expert_submitted_ahead_gives_the_plain_paths_logits() {
+    use super::model::{build_ahead, reached, shared_ahead};
+
+    let dir = fixture_dir();
+    let resident = Qwen4ExpModel::load(&dir, None).expect("load tiny replica");
+    let want = reference(&dir);
+    let ids: Vec<u32> = want["ids"]
+        .as_slice::<i32>()
+        .iter()
+        .map(|&t| t as u32)
+        .collect();
+    let run = |model: &Qwen4ExpModel| -> Vec<f32> {
+        let mut cache = model.make_cache();
+        let mut out = host_f32(&model.forward(&ids[..40], &mut cache, false).unwrap());
+        for t in 40..ids.len() {
+            out.extend(host_f32(
+                &model.forward(&ids[t..t + 1], &mut cache, false).unwrap(),
+            ));
+        }
+        out
+    };
+    let baseline = run(&resident);
+    drop(resident);
+    for budget in [1u64, 34 * 9_900, u64::MAX / 2] {
+        let model = Qwen4ExpModel::load(&dir, Some(budget)).expect("load with offload");
+        for shared in [true, false] {
+            let before = reached();
+            let got = build_ahead::with(true, || shared_ahead::with(shared, || run(&model)));
+            let after = reached();
+            assert!(
+                got == baseline,
+                "budget {budget}, shared {shared}: the logits changed"
+            );
+            assert_eq!(after[0], before[0], "no slice belongs to a pool step");
+            assert_eq!(
+                after[1] > before[1],
+                shared,
+                "budget {budget}: the shared expert went ahead exactly when asked"
+            );
+        }
+    }
+}
+
+/// `LUMEN_QWEN4_EARLY_EVAL` hands a resident step to the GPU in slices as it is built. Every slice
+/// evaluates the same graph the whole-step `eval` does, so the logits are the same bit for bit; the
+/// counter shows the slices happened for decode steps and not for the prefill piece.
+#[test]
+fn a_resident_step_handed_over_in_slices_gives_the_whole_step_logits() {
+    use super::model::{build_ahead, early_due, early_eval, reached};
+
+    let dir = fixture_dir();
+    let model = Qwen4ExpModel::load(&dir, None).expect("load tiny replica");
+    let want = reference(&dir);
+    let ids: Vec<u32> = want["ids"]
+        .as_slice::<i32>()
+        .iter()
+        .map(|&t| t as u32)
+        .collect();
+    let run = |model: &Qwen4ExpModel| -> Vec<f32> {
+        let mut cache = model.make_cache();
+        let mut out = host_f32(&model.forward(&ids[..40], &mut cache, false).unwrap());
+        for t in 40..ids.len() {
+            out.extend(host_f32(
+                &model.forward(&ids[t..t + 1], &mut cache, false).unwrap(),
+            ));
+        }
+        out
+    };
+    let before = reached()[0];
+    let plain = early_eval::with(false, || run(&model));
+    assert_eq!(
+        reached()[0],
+        before,
+        "the flag off hands nothing over early"
+    );
+    let sliced = early_eval::with(true, || run(&model));
+    let steps = ids.len() - 40;
+    let layers = model.config().num_hidden_layers;
+    // A slice after the layers `early_due` names, never after the last, and none for the
+    // prefill piece (more than one row): exactly this many per decode step.
+    let per_step = (1..layers).filter(|&built| early_due(built)).count();
+    assert!(per_step > 0, "the replica must be deep enough to slice");
+    assert_eq!(
+        reached()[0] - before,
+        per_step * steps,
+        "slices for {steps} decode steps of {layers} layers"
+    );
+    assert!(sliced == plain, "slicing the step changed the logits");
+
+    // A pool step in the plain order (no pipelined decode) takes no slice: it submits a layer at
+    // a time already, and its experts are not all in memory.
+    let pooled = Qwen4ExpModel::load(&dir, Some(34 * 9_900)).expect("load with offload");
+    let before = reached()[0];
+    let got = build_ahead::with(false, || early_eval::with(true, || run(&pooled)));
+    assert_eq!(reached()[0], before, "a pool step is not sliced");
+    assert!(got == plain, "the pool step's logits changed");
+}
+
+/// Which layers of a resident step hand it over: after the second and every fourth after it.
+#[test]
+fn a_resident_step_is_handed_over_after_the_second_layer_and_every_fourth() {
+    use super::model::early_due;
+
+    let due: Vec<usize> = (0..14).filter(|&built| early_due(built)).collect();
+    assert_eq!(due, [2, 6, 10]);
+}
+
 /// `LUMEN_MOE_TRACE_PREDICT` asks every layer's gate about the layer before it. It only looks: the
 /// logits stay the plain path's. Each decode call past the first layer carries a prediction, the
 /// first layer has nothing before it, and the prefill pieces record nothing.
@@ -1076,9 +1187,72 @@ fn load_with_head(dir: &std::path::Path, budget: Option<u64>) -> Qwen4ExpModel {
 /// cache and the sparse indexer, which only matters past 16 keys).
 #[test]
 fn the_draft_head_matches_the_reference() {
-    // The head's experts resident, and served from the expert pool beside the trunk's.
+    use super::model::mtp_head_resident;
+
+    // The head's experts resident, served from the expert pool beside the trunk's, and held
+    // beside a pool that the trunk's alone are served from.
     for budget in [None, Some(1u64), Some(u64::MAX / 2)] {
-        check_the_draft_head_against_the_reference(budget);
+        for beside_the_pool in [true, false] {
+            mtp_head_resident::with(beside_the_pool, || {
+                check_the_draft_head_against_the_reference(budget)
+            });
+        }
+    }
+}
+
+/// The pool gives up the head's bytes when the head's experts are held beside it, and only a
+/// pool that is at least sixteen times them gives them up.
+#[test]
+fn a_pool_gives_up_the_heads_experts_only_when_it_can_spare_them() {
+    use super::model::pool_beside_head;
+
+    let head = 453 << 20;
+    // 12 GB: the head's 453 MB come out of it.
+    assert_eq!(
+        pool_beside_head(Some(12_000_000_000), head, true),
+        Some(12_000_000_000 - head)
+    );
+    // Exactly sixteen times, and one byte short of it.
+    assert_eq!(
+        pool_beside_head(Some(16 * head), head, true),
+        Some(15 * head)
+    );
+    assert_eq!(pool_beside_head(Some(16 * head - 1), head, true), None);
+    // The trunk's experts are not in a pool, the head is not to be held, or there is no head.
+    assert_eq!(pool_beside_head(None, head, true), None);
+    assert_eq!(pool_beside_head(Some(12_000_000_000), head, false), None);
+    assert_eq!(pool_beside_head(Some(12_000_000_000), 0, true), None);
+}
+
+/// With a pool the head's experts are held beside it when the flag says so, and then the pool is
+/// that much smaller; its drafts are the same either way.
+#[test]
+fn the_head_beside_a_pool_drafts_what_the_head_in_it_drafts() {
+    use super::model::mtp_head_resident;
+
+    let dir = fixture_dir();
+    let model_with =
+        |beside: bool| mtp_head_resident::with(beside, || load_with_head(&dir, Some(u64::MAX / 2)));
+    let (beside, inside) = (model_with(true), model_with(false));
+    assert!(
+        beside.mtp_resident_bytes() > inside.mtp_resident_bytes(),
+        "the head's experts are resident beside the pool: {} against {}",
+        beside.mtp_resident_bytes(),
+        inside.mtp_resident_bytes()
+    );
+
+    let prompt: Vec<u32> = (0..24).map(|i| (i * 7 + 3) % 100).collect();
+    let (mut a, mut b) = (beside.make_cache(), inside.make_cache());
+    beside.forward(&prompt, &mut a, true).unwrap();
+    inside.forward(&prompt, &mut b, true).unwrap();
+    let mut token = 5;
+    for _ in 0..12 {
+        let want = inside.draft_for(&mut b, token).unwrap();
+        let got = beside.draft_for(&mut a, token).unwrap();
+        assert_eq!(got, want, "the draft after {token}");
+        beside.forward(&[token], &mut a, true).unwrap();
+        inside.forward(&[token], &mut b, true).unwrap();
+        token = want.unwrap_or(0);
     }
 }
 
@@ -1261,46 +1435,138 @@ fn verify_cost_against_a_single_step() {
                 .collect(),
         )
     };
+    // The decode profile (`LUMEN_QWEN4_TOKEN_COUNTERS`, `LUMEN_QWEN4_STAGE_SYNC`) and the
+    // expert bank's first line, per variant; the profile is empty with both flags off.
+    let show = |label: &str| {
+        let report = model.offload_report().unwrap_or_default();
+        eprintln!("{label}: {}", report.lines().next().unwrap_or(""));
+        for line in report.lines().filter(|l| l.starts_with("[decode-profile]")) {
+            eprintln!("{label} {line}");
+        }
+    };
+    let clone_only = time(&mut || {
+        let c = cache.clone();
+        std::hint::black_box(&c);
+    });
     model.offload_reset_timing();
     let single = time(&mut || {
         let mut c = cache.clone();
         model.forward(&[p], &mut c, true).unwrap();
     });
-    eprintln!(
-        "single: {}",
-        model
-            .offload_report()
-            .unwrap_or_default()
-            .lines()
-            .next()
-            .unwrap_or("")
-    );
+    show("single");
     model.offload_reset_timing();
     let verify = time(&mut || {
         let mut c = cache.clone();
         model.forward_verify(&[p, d], &mut c).unwrap();
     });
-    eprintln!(
-        "verify: {}",
-        model
-            .offload_report()
-            .unwrap_or_default()
-            .lines()
-            .next()
-            .unwrap_or("")
-    );
+    show("verify");
+    // Both rows the same token: they route to the same experts, so the union of the two rows'
+    // experts is one row's. What it costs less than `verify` is what the union costs.
+    model.offload_reset_timing();
+    let verify_same = time(&mut || {
+        let mut c = cache.clone();
+        model.forward_verify(&[p, p], &mut c).unwrap();
+    });
+    show("verify same token");
     let draft = time(&mut || {
         let mut c = cache.clone();
         model.draft_for(&mut c, p).unwrap();
     });
     eprintln!(
-        "pool {pool_gb} GB, experts warm: single step {single:.1} ms, verify (2 rows) {verify:.1} ms \
+        "pool {pool_gb} GB, experts warm: cache clone {clone_only:.2} ms, single step {single:.1} ms, \
+         verify (2 rows) {verify:.1} ms ({:.2}x), verify of one token twice {verify_same:.1} ms \
          ({:.2}x), draft {draft:.1} ms",
-        verify / single
+        verify / single,
+        verify_same / single
     );
     if let Some(r) = model.offload_report() {
         eprintln!("{r}");
     }
+}
+
+/// Does a verify pass give each row the logits that row's own plain step gives, on the real
+/// checkpoint? Walks one greedy continuation; each round feeds the pending token and its true
+/// successor to `forward_verify` and, from the same state, as two plain steps. Prints how many
+/// rows match bit for bit, the largest difference, how often the argmax moves, and the margin
+/// between the top two logits of the rows that differ (a flip needs a margin below the
+/// difference). Asserts nothing.
+#[test]
+#[ignore = "needs the real Flash-Next checkpoint; set LUMEN_QWEN4_MODEL_DIR"]
+fn verify_rows_against_plain_steps_on_the_checkpoint() {
+    let Ok(dir) = std::env::var("LUMEN_QWEN4_MODEL_DIR") else {
+        return;
+    };
+    let pool_gb: f64 = std::env::var("LUMEN_QWEN4_POOL_GB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(19.8);
+    let rounds: usize = std::env::var("QWEN4_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(48);
+    let model = load_with_head(std::path::Path::new(&dir), Some((pool_gb * 1e9) as u64));
+    let tok = tokenizers::Tokenizer::from_file(std::path::Path::new(&dir).join("tokenizer.json"))
+        .expect("tokenizer");
+    let text = "Write a complete, well-commented Rust implementation of an in-memory B-tree map \
+                with insert, get, remove and ordered iteration, and unit tests.";
+    let ids: Vec<u32> = tok.encode(text, false).unwrap().get_ids().to_vec();
+    let top_two = |row: &[f32]| -> (u32, f32) {
+        let (mut best, mut second) = ((0usize, f32::MIN), f32::MIN);
+        for (i, &x) in row.iter().enumerate() {
+            if x > best.1 {
+                second = best.1;
+                best = (i, x);
+            } else if x > second {
+                second = x;
+            }
+        }
+        (best.0 as u32, best.1 - second)
+    };
+    let mut cache = model.make_cache();
+    let prefill = host_f32(&model.forward(&ids, &mut cache, true).unwrap());
+    let mut next = top_two(&prefill).0;
+    let (mut equal, mut total, mut flips) = (0usize, 0usize, 0usize);
+    let mut worst = 0f32;
+    for round in 0..rounds {
+        let mut steps = cache.clone();
+        let l0 = host_f32(&model.forward(&[next], &mut steps, true).unwrap());
+        let draft = top_two(&l0).0;
+        let l1 = host_f32(&model.forward(&[draft], &mut steps, true).unwrap());
+        let mut full = cache.clone();
+        let v = model.forward_verify(&[next, draft], &mut full).unwrap();
+        let got = host_f32(&v.logits);
+        let vocab = l0.len();
+        for (row, (plain, verify)) in [(&l0, &got[..vocab]), (&l1, &got[vocab..])]
+            .into_iter()
+            .enumerate()
+        {
+            total += 1;
+            let same = plain.as_slice() == verify;
+            equal += usize::from(same);
+            let max_abs = plain
+                .iter()
+                .zip(verify)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            worst = worst.max(max_abs);
+            let (plain_top, margin) = top_two(plain);
+            let flipped = top_two(verify).0 != plain_top;
+            flips += usize::from(flipped);
+            if !same {
+                eprintln!(
+                    "round {round} row {row}: max|d| {max_abs:.3e}, top-1 margin {margin:.3e}, \
+                     argmax {}",
+                    if flipped { "MOVED" } else { "same" }
+                );
+            }
+        }
+        cache = steps;
+        next = top_two(&l1).0;
+    }
+    eprintln!(
+        "{equal} of {total} verify rows equal their plain step bit for bit; largest difference \
+         {worst:.3e}; argmax moved on {flips}"
+    );
 }
 
 /// Decode cost per token: plain steps against oracle-draft verify rounds, over different
@@ -1354,18 +1620,52 @@ fn speculative_rounds_against_plain_steps_per_token() {
         }
     } else {
         let mut i = 40;
+        let (mut draft, mut verify, mut finish) = (0.0, 0.0, 0.0);
+        let ms = |since: std::time::Instant| since.elapsed().as_secs_f64() * 1e3;
+        let twice = std::env::var("QWEN4_DRAFT_TWICE").is_ok();
+        let (mut first_ms, mut again_ms) = (Vec::new(), Vec::new());
         while i + 1 < 40 + n {
+            let mut again = twice.then(|| c.clone());
+            let t0 = std::time::Instant::now();
             model.draft_for(&mut c, toks[i]).unwrap();
+            draft += ms(t0);
+            first_ms.push(ms(t0));
+            if let Some(again) = again.as_mut() {
+                let t = std::time::Instant::now();
+                model.draft_for(again, toks[i]).unwrap();
+                again_ms.push(ms(t));
+            }
+            let t1 = std::time::Instant::now();
             let mut full = c.clone();
             let mut v = model
                 .forward_verify(&[toks[i], toks[i + 1]], &mut full)
                 .unwrap();
+            verify += ms(t1);
+            let t2 = std::time::Instant::now();
             model
                 .mtp_finish_round(&mut v.first, Some(&mut full), &v.multi, toks[i + 1])
                 .unwrap();
+            finish += ms(t2);
             c = full;
             i += 2;
         }
+        let rounds = (n / 2) as f64;
+        let list = |v: &[f64]| {
+            v.iter()
+                .map(|x| format!("{x:.1}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        eprintln!("draft ms per round: {}", list(&first_ms));
+        if twice {
+            eprintln!("draft ms again (warm): {}", list(&again_ms));
+        }
+        eprintln!(
+            "per round: draft {:.1} ms + verify {:.1} ms + finish {:.1} ms",
+            draft / rounds,
+            verify / rounds,
+            finish / rounds
+        );
     }
     let per_token = t.elapsed().as_secs_f64() * 1e3 / n as f64;
     eprintln!(
