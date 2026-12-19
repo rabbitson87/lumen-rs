@@ -548,6 +548,17 @@ impl Qwen4ExpConfig {
         3 * q.stored_bytes((self.hidden_size * self.moe_intermediate_size) as u64)
     }
 
+    /// Bytes of every layer's routed experts as the checkpoint stores them: what a pool must
+    /// hold for no expert ever to be read from the SSD. The counts come from a downloaded
+    /// `config.json`, so the product saturates: an absurd config reads as "more than any pool
+    /// holds" and keeps the pool, instead of wrapping to a small figure that would be held
+    /// resident.
+    pub fn all_routed_expert_bytes(&self) -> u64 {
+        (self.num_hidden_layers as u64)
+            .saturating_mul(self.num_experts as u64)
+            .saturating_mul(self.routed_expert_bytes())
+    }
+
     /// Bytes of the token embedding table as stored: packed rows, with a bf16 scale and bias per
     /// group (0.68 GB on the mixed 4/8-bit build: 248,320 x 2,560, 8-bit, groups of 64). What
     /// reading it from disk ([`super::model::embed_from_disk`]) takes out of memory.

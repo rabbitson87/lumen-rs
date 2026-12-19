@@ -568,7 +568,15 @@ mod tests {
         let calculate = |c: &PersistentConfig, b| preview_with_ram(c, Some(b), 36 * GIB).unwrap();
         let p = calculate(&cfg, 8);
         assert!(p.context_tokens > calculate(&cfg, 7).context_tokens);
-        assert_eq!(p.weights_bytes, 2 * GIB + 64);
+        // The pool comes first: every expert fits at 8 GB, and at 7 GB the pool takes all but the
+        // default prompt's KV (8,192 tokens on a tight Mac), well above its two-layer floor,
+        // where a plan that held the model's whole 1M-token context first would leave it at the
+        // floor.
+        assert_eq!(p.expert_pool_bytes, Some(4 * GIB));
+        let seven = calculate(&cfg, 7);
+        assert_eq!(seven.context_tokens, 8_192);
+        assert!(seven.expert_pool_bytes.unwrap() > 3 * GIB);
+        assert_eq!(p.weights_bytes, 4 * GIB + 64);
         assert_eq!(p.cache_bytes, 2 * GIB);
         assert_eq!(p.bytes_per_token, 2 * (2 * 2 * 256 + 128) * 2);
         assert_eq!(calculate(&cfg, 1).context_tokens, 0);

@@ -44,6 +44,29 @@ lumen_flags::flag! {
     }
 }
 
+lumen_flags::flag! {
+    /// Load every routed expert into memory, with no expert pool, when the plan has room for all
+    /// of them. The pool's layers each read their routing back to the host before the experts
+    /// are gathered, which stalls the GPU once a layer (40 times a token) even when every expert
+    /// is already in the pool. Resident experts need no readback: the step is one lazy graph.
+    /// Measured on a 12-layer cut of the Qwen4 35B-A3B checkpoint with all of its experts in the
+    /// pool (hit rate 0.92, no SSD wait) on the M3 Max: 66-68 tok/s in the pool, 108-110 tok/s
+    /// resident. The bytes and the kernels are the same, so the output is identical
+    /// (`offloaded_experts_match_the_resident_model`). `0` always serves from the pool.
+    pub(crate) resident_experts {
+        env: "LUMEN_QWEN4_RESIDENT_EXPERTS",
+        default: true,
+        kind: Optimization,
+    }
+}
+
+/// Whether a load holds every routed expert in memory rather than serving them from a pool.
+/// The pool is asked for `pool` bytes of the `all_experts` the checkpoint has; a low-bit copy and
+/// the draft head both live in the pool, so either keeps it.
+fn holds_every_expert(pool: u64, all_experts: u64, copy: bool, draft_head: bool) -> bool {
+    resident_experts::get() && !copy && !draft_head && all_experts > 0 && pool >= all_experts
+}
+
 /// The variable's name, for reading its value after the registry flag said it is set.
 const EXPERT_COPY_ENV: &str = "LUMEN_QWEN4_EXPERT_COPY";
 
@@ -847,7 +870,6 @@ impl Qwen4ExpRunner {
         if choice.usable < device {
             crate::metal_memory::set_planned_limit(choice.usable as usize);
         }
-        let budget = choice.pool;
         // The draft head's experts go through the pool, so the head costs next to no memory; the
         // governor measures whether drafts pay and stops them when they do not.
         let mode = mtp_mode_from_env()?;
@@ -869,11 +891,21 @@ impl Qwen4ExpRunner {
         }
         let use_head = head_there && head_copied && mode != MtpMode::Off;
         eprintln!("{}", plan_line(device, &choice, &plan, use_head));
+        let all_experts = cfg.all_routed_expert_bytes();
+        let resident = holds_every_expert(choice.pool, all_experts, copy.is_some(), use_head);
+        if resident {
+            eprintln!(
+                "[qwen4_exp] every expert fits the plan: holding all {:.2} GB resident, no pool \
+                 and no routing readback (LUMEN_QWEN4_RESIDENT_EXPERTS=0 serves them from the pool)",
+                gb(all_experts)
+            );
+        }
+        let held_experts = if resident { all_experts } else { choice.pool };
         let model = Qwen4ExpModel::load_with(
             dir,
             LoadOptions {
                 mtp: if use_head { MtpMode::On } else { MtpMode::Off },
-                expert_budget_bytes: Some(budget),
+                expert_budget_bytes: (!resident).then_some(choice.pool),
                 ngram: NgramSource::Auto,
                 scores_budget_bytes: 0,
                 low_experts: None,
@@ -912,7 +944,7 @@ impl Qwen4ExpRunner {
                 chunk,
                 ctx_tokens,
                 memory_budget: choice.usable,
-                planned_resident: plan.trunk + choice.pool,
+                planned_resident: plan.trunk + held_experts,
                 scores_budget: plan.scores_budget,
                 disk,
                 fingerprint,
@@ -2236,6 +2268,53 @@ pub(crate) mod tests {
             assert_eq!(mode(on), MtpMode::On, "{on:?}");
         }
         assert!(parse_mtp_mode(Some("maybe")).is_err());
+    }
+
+    #[test]
+    fn every_expert_is_held_resident_only_when_the_pool_covers_them_all_and_nothing_needs_it() {
+        let all = 18_119_393_280_u64;
+        assert!(holds_every_expert(all, all, false, false));
+        assert!(holds_every_expert(all + 1, all, false, false));
+        assert!(
+            !holds_every_expert(all - 1, all, false, false),
+            "one expert short of every expert is a pool"
+        );
+        assert!(
+            !holds_every_expert(all, all, true, false),
+            "a copy is served from the pool"
+        );
+        assert!(
+            !holds_every_expert(all, all, false, true),
+            "so is the draft head's"
+        );
+        assert!(
+            !holds_every_expert(0, 0, false, false),
+            "no experts to hold"
+        );
+    }
+
+    #[test]
+    fn the_converted_qwen4_35b_a3b_holds_18_1_gb_of_routed_experts() {
+        // 40 layers x 256 experts x (gate, up and down of 2,048 x 512, 4-bit groups of 64: the
+        // weights, plus a bf16 scale and bias per group): the figure the bank prints.
+        let mut cfg = real_config();
+        cfg.num_hidden_layers = 40;
+        cfg.num_experts = 256;
+        cfg.hidden_size = 2_048;
+        cfg.moe_intermediate_size = 512;
+        assert_eq!(cfg.routed_expert_bytes(), 1_769_472);
+        assert_eq!(cfg.all_routed_expert_bytes(), 18_119_393_280);
+
+        // A hostile config.json must not wrap the total down to a size a pool can hold.
+        cfg.num_experts = usize::MAX;
+        cfg.num_hidden_layers = usize::MAX;
+        assert_eq!(cfg.all_routed_expert_bytes(), u64::MAX);
+        assert!(!holds_every_expert(
+            u64::MAX - 1,
+            cfg.all_routed_expert_bytes(),
+            false,
+            false
+        ));
     }
 
     #[test]

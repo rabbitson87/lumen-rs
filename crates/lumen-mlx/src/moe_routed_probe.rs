@@ -144,6 +144,18 @@ impl Layer {
         Ok(self)
     }
 
+    /// The same layer with the router's and the shared gate's scales and biases held in f32, as
+    /// the Qwen4 loader holds a checkpoint's bf16 ones (the widening is exact).
+    pub(crate) fn with_f32_gate_scales(mut self) -> Result<Self> {
+        for q in [&mut self.gate, &mut self.shared_gate] {
+            q.s = q.s.as_dtype(Dtype::Float32)?;
+            q.b = q.b.as_dtype(Dtype::Float32)?;
+            q.s.eval()?;
+            q.b.eval()?;
+        }
+        Ok(self)
+    }
+
     /// The layer as the block reads it: experts stacked or not, decode kernels allowed or not.
     pub(crate) fn view(&self, stacked: bool, fused_decode: bool) -> MoeBlockWeights<'_> {
         MoeBlockWeights {
@@ -182,6 +194,7 @@ impl Layer {
             norm_topk_prob: true,
             experts_in_scale_dtype: true,
             fused_decode,
+            route_kernels: false,
             offload: None,
         }
     }

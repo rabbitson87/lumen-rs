@@ -131,11 +131,18 @@ pub(super) fn plan(
     let needed = |n: u64| overhead(n).saturating_add(kv.saturating_mul(n).saturating_mul(copies));
     let cache = CACHE_GB as u64 * GIB;
     let free = effective.saturating_sub(cache).saturating_sub(w.trunk);
-    // Reserve the bank's two-layer staging floor. Increase the pool only
-    // after the model's full context fits for every configured session.
+    // The pool comes before the context. A missing expert is an SSD read on every token it
+    // routes to, while KV reserved for a prompt that is never sent costs no speed: measured on
+    // the 36 GB M3 Max, decode ran 8.6-9.1 tok/s at a 0.9 GB pool and 14.7-15.8 at 3.5 GB.
+    // So the plan keeps KV for the machine's default prompt (the Flash-Next rule), gives the
+    // pool everything beyond that up to every expert, and spends only what the pool cannot
+    // use on a longer context.
     let limit = positive(&text["max_position_embeddings"])?;
     let floor = w.experts.div_ceil(layers).saturating_mul(2).min(w.experts);
-    let pool = free.saturating_sub(needed(limit)).clamp(floor, w.experts);
+    let reserved = flash_next::default_context(effective).min(limit);
+    let pool = free
+        .saturating_sub(needed(reserved))
+        .clamp(floor, w.experts);
     let available = free.saturating_sub(pool);
     let (mut low, mut high) = (0, limit);
     while low < high {

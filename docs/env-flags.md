@@ -91,8 +91,12 @@ value → on.
 | `LUMEN_QWEN4_BUILD_AHEAD` | off | Optimization | `lumen_mlx::qwen4_exp::model::build_ahead` |
 | `LUMEN_QWEN4_EMBED_DISK` | on | Optimization | `lumen_mlx::qwen4_exp::model::embed_from_disk` |
 | `LUMEN_QWEN4_EXPERT_COPY` | off | Behavior | `lumen_mlx::qwen4_exp::runner::expert_copy` |
+| `LUMEN_QWEN4_GDN_KERNELS` | on | Optimization | `lumen_mlx::qwen4_exp::model::gdn::gdn_kernels` |
+| `LUMEN_QWEN4_HC_KERNELS` | on | Optimization | `lumen_mlx::qwen4_exp::model::hyper::hc_kernels` |
 | `LUMEN_QWEN4_KV_BF16` | on | Behavior | `lumen_mlx::qwen4_exp::config::kv_bf16` |
 | `LUMEN_QWEN4_MEM_LOG` | off | Diagnostic | `lumen_mlx::qwen4_exp::runner::mem_log` |
+| `LUMEN_QWEN4_RESIDENT_EXPERTS` | on | Optimization | `lumen_mlx::qwen4_exp::runner::resident_experts` |
+| `LUMEN_QWEN4_ROUTER_KERNELS` | on | Optimization | `lumen_mlx::qwen4_exp::model::router_kernels` |
 | `LUMEN_QWEN4_STAGE_SYNC` | off | Diagnostic | `lumen_mlx::decode_probe::stage_sync` |
 | `LUMEN_QWEN4_TOKEN_COUNTERS` | off | Diagnostic | `lumen_mlx::decode_probe::token_counters` |
 | `LUMEN_QWEN4_WIDEN_SCALES` | on | Optimization | `lumen_mlx::qwen4_exp::model::widen_scales` |
@@ -1018,6 +1022,10 @@ Route a single-token step with a logits kernel (the expert and shared-gate logit
  block's output equal the composed ones in every bit. An `Optimization` flag. Default on;
  `=0` keeps the composed router.
 
+ Qwen4's router kernels (`LUMEN_QWEN4_ROUTER_KERNELS`, the logits kernel and the select as a
+ launch of its own, for experts these kernels do not run) are the same arithmetic and are
+ gated by this flag too.
+
  Qwen3.6-35B-A3B affine, M3 Max, pipelined greedy decode, ABBA: 11.9 ms composed, 11.1 ms
  with the expert kernels only, 10.5 ms with the router kernels too (-0.6 ms; the router alone
  is 31 us a layer, 1.24 ms a token, in the composed ops); folding the select into the
@@ -1283,6 +1291,28 @@ Serve Flash-Next's routed experts from a low-bit copy built with `lumen-server
  head all read the copy, and persisted state is kept apart from the checkpoint's. A copy
  that holds no draft head serves without drafts. Off unless set.
 
+### `LUMEN_QWEN4_GDN_KERNELS`
+
+*Optimization, default on.*
+
+Run the gated-delta mixer of a one-row decode step (the four in-projections, the
+ convolution, its SiLU, the q/k norms, the gates and the output norm and gate) as four Metal
+ kernels around the recurrence instead of 29 MLX dispatches. Bit for bit what the composed
+ ops give: the kernels are MLX's own `qmv_fast`, `sum`, `rms_norm` and unary arithmetic,
+ transcribed. Decode steps of one row only; a prefill chunk or a verify block keeps the
+ composed ops. `0` restores them.
+
+### `LUMEN_QWEN4_HC_KERNELS`
+
+*Optimization, default on.*
+
+Run the hyper-connection mix of a one-row decode step (the group norm, the three small
+ quantized matvecs and the elementwise chain between them) as three Metal kernels instead of
+ fourteen MLX dispatches. Bit for bit what the composed ops give: the kernels are MLX's own
+ `rms_norm`, `qmv_fast` and `qmv` arithmetic and its sigmoid, silu and mean, transcribed.
+ Decode steps of one row only; a prefill chunk or a verify block keeps the composed ops. `0`
+ restores them.
+
 ### `LUMEN_QWEN4_KV_BF16`
 
 *Behavior, default on.*
@@ -1310,6 +1340,30 @@ Log MLX's memory (active, cache, peak) and what each sequence holds: after every
  finding out where a memory limit is being hit; it adds one allocator query per line.
  After each prefill it also prints the expert bank's account of that feed alone (layer
  calls, reads, layer calls that took the staging path), restarting the bank's counters.
+
+### `LUMEN_QWEN4_RESIDENT_EXPERTS`
+
+*Optimization, default on.*
+
+Load every routed expert into memory, with no expert pool, when the plan has room for all
+ of them. The pool's layers each read their routing back to the host before the experts
+ are gathered, which stalls the GPU once a layer (40 times a token) even when every expert
+ is already in the pool. Resident experts need no readback: the step is one lazy graph.
+ Measured on a 12-layer cut of the Qwen4 35B-A3B checkpoint with all of its experts in the
+ pool (hit rate 0.92, no SSD wait) on the M3 Max: 66-68 tok/s in the pool, 108-110 tok/s
+ resident. The bytes and the kernels are the same, so the output is identical
+ (`offloaded_experts_match_the_resident_model`). `0` always serves from the pool.
+
+### `LUMEN_QWEN4_ROUTER_KERNELS`
+
+*Optimization, default on.*
+
+Route a one-row decode step through two Metal kernels, the gate's logits and then the
+ softmax, the top eight in MLX's sort order and their renormalisation, in place of the gate
+ matvec and the five dispatches after it. The experts, their order and their scores equal
+ the composed graph's in every bit (the select is the one the 35B-A3B decode kernels fold
+ into their gate/up kernel, here a launch of its own); a prefill chunk or a verify block
+ keeps the graph. Needs `LUMEN_NATIVE_FUSED_MOE_ROUTER` on too. `0` restores the graph.
 
 ### `LUMEN_QWEN4_STAGE_SYNC`
 

@@ -698,6 +698,7 @@ impl Qwen35MtpBlock {
             norm_topk_prob: w.norm_topk_prob,
             experts_in_scale_dtype: false,
             fused_decode: false,
+            route_kernels: false,
             offload: None,
         };
         moe_block_forward(x, &view)

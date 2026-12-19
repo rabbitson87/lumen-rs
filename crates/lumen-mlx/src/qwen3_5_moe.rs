@@ -982,6 +982,7 @@ mod imp {
                 // scales are integers, so this changes nothing for them.
                 experts_in_scale_dtype: self.sw_mode == MODE_AFFINE,
                 fused_decode: self.decode_kernels_ready && fused_moe_decode::get(),
+                route_kernels: false,
                 offload: None,
             }
         }

@@ -33,6 +33,9 @@ use crate::offload::trace::PREDICT_TOP;
 use crate::offload::{IoMode, IoTuning, MoeOffload, Prediction};
 use crate::qwen3_5_moe::{NativeWeights, ResolvedLinear};
 
+mod gdn;
+mod hyper;
+mod kernel;
 mod mtp;
 pub use mtp::MtpMode;
 use mtp::{MtpHead, MtpState};
@@ -89,6 +92,126 @@ fn group_rms_norm(
     let normed = mlx_rs::fast::rms_norm(&mlx_rs::ops::reshape(x, &grouped)?, Some(ones), eps)?;
     let flat = mlx_rs::ops::reshape(&normed, &shape)?;
     Ok(mlx_rs::ops::multiply(&flat, weight)?)
+}
+
+/// `GatedDeltaNet.__call__` as MLX ops: the default path, and what [`gdn`]'s kernels reproduce
+/// bit for bit.
+///
+/// `first_row` asks for the state as it stood after the first of two rows (a verify pass
+/// may keep only that row): the convolution window is a slice of the same input and the
+/// recurrence runs one step per kernel call, which is the fused kernel's own arithmetic.
+fn gdn_ops(
+    d: &GdnDims,
+    w: &Gdn,
+    x: &Array,
+    st: &mut GdnState,
+    first_row: Option<&mut Option<GdnState>>,
+) -> Result<Array> {
+    let (b, s) = (x.shape()[0], x.shape()[1]);
+    let (nk, nv, dk, dv, kernel) = (d.nk, d.nv, d.dk, d.dv, d.taps);
+    let (key_dim, value_dim, conv_dim) = (d.key_dim(), d.value_dim(), d.conv_dim());
+
+    let mixed_qkv = w.in_proj_qkv.apply(x)?;
+    let z = mlx_rs::ops::reshape(&w.in_proj_z.apply(x)?, &[b, s, nv, dv])?;
+    let b_pre = w.in_proj_b.apply(x)?;
+    let a_pre = w.in_proj_a.apply(x)?;
+
+    let conv_state = match &st.conv {
+        Some(c) => c.clone(),
+        None => mlx_rs::ops::zeros_dtype(&[b, kernel - 1, conv_dim], Dtype::Float32)?,
+    };
+    let conv_input = mlx_rs::ops::concatenate(&[&conv_state, &mixed_qkv], 1)?;
+    let new_conv = owned(&conv_input.try_index((.., s..(s + kernel - 1), ..))?)?;
+    let conv_out = mlx_rs::nn::silu(&mlx_rs::ops::conv1d(
+        &conv_input,
+        &w.conv1d_weight,
+        1,
+        0,
+        1,
+        conv_dim,
+    )?)?;
+    let parts = mlx_rs::ops::split_at_indices(&conv_out, &[key_dim, 2 * key_dim], -1)?;
+    let q = mlx_rs::ops::reshape(&parts[0], &[b, s, nk, dk])?;
+    let k = mlx_rs::ops::reshape(&parts[1], &[b, s, nk, dk])?;
+    let v = mlx_rs::ops::reshape(&parts[2], &[b, s, nv, dv])?;
+    let q = mlx_rs::ops::multiply(&l2norm(&q)?, scalar((dk as f32).powf(-0.5)))?;
+    let k = l2norm(&k)?;
+
+    let beta = mlx_rs::ops::sigmoid(&b_pre)?;
+    let g = compute_g(&w.a_log, &a_pre, &w.dt_bias)?;
+    let state_in = match &st.state {
+        Some(s0) => s0.clone(),
+        None => mlx_rs::ops::zeros_dtype(&[b, nv, dv, dk], Dtype::Float32)?,
+    };
+    let (out, new_state) = match first_row {
+        Some(first) if s == 2 => {
+            let row4 = |a: &Array, r: i32| a.try_index((.., r..(r + 1), .., ..));
+            let row3 = |a: &Array, r: i32| a.try_index((.., r..(r + 1), ..));
+            let (out0, state0) = gated_delta_step_kernel(
+                &row4(&q, 0)?,
+                &row4(&k, 0)?,
+                &row4(&v, 0)?,
+                &row3(&g, 0)?,
+                &row3(&beta, 0)?,
+                &state_in,
+            )?;
+            let (out1, state1) = gated_delta_step_kernel(
+                &row4(&q, 1)?,
+                &row4(&k, 1)?,
+                &row4(&v, 1)?,
+                &row3(&g, 1)?,
+                &row3(&beta, 1)?,
+                &state0,
+            )?;
+            *first = Some(GdnState {
+                conv: Some(owned(&conv_input.try_index((.., 1..kernel, ..))?)?),
+                state: Some(state0),
+            });
+            (mlx_rs::ops::concatenate(&[&out0, &out1], 1)?, state1)
+        }
+        _ => gated_delta_step_kernel(&q, &k, &v, &g, &beta, &state_in)?,
+    };
+    st.conv = Some(new_conv);
+    st.state = Some(new_state);
+
+    // RMSNormGated with a sigmoid gate: rms_norm(out) * sigmoid(z).
+    let normed = mlx_rs::fast::rms_norm(&out, Some(&w.norm_weight), d.eps)?;
+    let gated = mlx_rs::ops::multiply(&normed, &mlx_rs::ops::sigmoid(&z)?)?;
+    let flat = mlx_rs::ops::reshape(&gated, &[b, s, value_dim])?;
+    w.out_proj.apply(&flat)
+}
+
+/// The hyper-connection mix as MLX ops: the group norm, the low-rank mix of the streams and, when
+/// the connection has an inject projection, its write-back scale. The default path, and what
+/// [`hyper`]'s kernels reproduce bit for bit.
+fn hyper_mix_ops(
+    hc: &HyperConnection,
+    h: &Array,
+    ones: &Array,
+    hcn: i32,
+    d: i32,
+    eps: f32,
+) -> Result<(Array, Option<Array>)> {
+    let shape = h.shape().to_vec();
+    let (b, s) = (shape[0], shape[1]);
+    let normed = group_rms_norm(h, &hc.norm_weight, ones, hcn, d, eps)?;
+    let hcn_f = scalar(hcn as f32);
+    let low = mlx_rs::nn::silu(&mlx_rs::ops::divide(&hc.down.apply(&normed)?, &hcn_f)?)?;
+    let w = mlx_rs::ops::sigmoid(&hc.up.apply(&low)?)?;
+    let w = mlx_rs::ops::reshape(&w, &[b, s, hcn, d])?;
+    let streams = mlx_rs::ops::reshape(&normed, &[b, s, hcn, d])?;
+    let mixed = mlx_rs::ops::mean_axis(&mlx_rs::ops::multiply(&w, &streams)?, -2, false)?;
+    let inject = match &hc.inject {
+        None => None,
+        Some(inj) => {
+            let g = mlx_rs::ops::divide(&inj.apply(&normed)?, &hcn_f)?;
+            Some(mlx_rs::ops::multiply(
+                scalar(2.0),
+                &mlx_rs::ops::sigmoid(&g)?,
+            )?)
+        }
+    };
+    Ok((mixed, inject))
 }
 
 /// Read every weight the forward pass holds on to into memory, here and now.
@@ -259,6 +382,20 @@ lumen_flags::flag! {
 }
 
 lumen_flags::flag! {
+    /// Route a one-row decode step through two Metal kernels, the gate's logits and then the
+    /// softmax, the top eight in MLX's sort order and their renormalisation, in place of the gate
+    /// matvec and the five dispatches after it. The experts, their order and their scores equal
+    /// the composed graph's in every bit (the select is the one the 35B-A3B decode kernels fold
+    /// into their gate/up kernel, here a launch of its own); a prefill chunk or a verify block
+    /// keeps the graph. Needs `LUMEN_NATIVE_FUSED_MOE_ROUTER` on too. `0` restores the graph.
+    pub(crate) router_kernels {
+        env: "LUMEN_QWEN4_ROUTER_KERNELS",
+        default: true,
+        kind: Optimization,
+    }
+}
+
+lumen_flags::flag! {
     /// Decode with the offloaded layers pipelined one segment ahead: submit the GPU work that
     /// ends in a layer's routing, then build the rest of that layer and the whole next layer's
     /// graph while the GPU runs it, and only then read the routing back. The graph is the same
@@ -378,6 +515,43 @@ impl HyperConnection {
                 None
             },
         })
+    }
+}
+
+/// What a gated-delta layer reads of the config: the heads, their widths, the convolution's taps
+/// and the norm's epsilon.
+#[derive(Clone, Copy)]
+struct GdnDims {
+    nk: i32,
+    nv: i32,
+    dk: i32,
+    dv: i32,
+    taps: i32,
+    eps: f32,
+}
+
+impl GdnDims {
+    fn of(cfg: &Qwen4ExpConfig) -> Self {
+        Self {
+            nk: cfg.linear_num_key_heads as i32,
+            nv: cfg.linear_num_value_heads as i32,
+            dk: cfg.linear_key_head_dim as i32,
+            dv: cfg.linear_value_head_dim as i32,
+            taps: cfg.linear_conv_kernel_dim as i32,
+            eps: cfg.rms_norm_eps,
+        }
+    }
+
+    fn key_dim(&self) -> i32 {
+        self.nk * self.dk
+    }
+
+    fn value_dim(&self) -> i32 {
+        self.nv * self.dv
+    }
+
+    fn conv_dim(&self) -> i32 {
+        2 * self.key_dim() + self.value_dim()
     }
 }
 
@@ -597,6 +771,7 @@ impl MoeLayer {
             norm_topk_prob: true,
             experts_in_scale_dtype: true,
             fused_decode: false,
+            route_kernels: router_kernels::get(),
             offload: offload.map(|offload| OffloadLayer {
                 offload,
                 layer: self.layer,
@@ -2452,36 +2627,16 @@ impl Qwen4ExpModel {
 
     /// `GatedResidual.__call__`: the block input and, when the layer has
     /// `block_inject_weight`, the per-stream write-back scale `[1, L, hc]`.
+    ///
+    /// A one-row decode step of a shape `hyper` serves runs its three Metal kernels; every
+    /// other pass runs the ops ([`hyper_mix_ops`]), which the kernels equal bit for bit.
     fn hyper_mix(&self, hc: &HyperConnection, h: &Array) -> Result<(Array, Option<Array>)> {
         let cfg = &self.cfg;
         let (hcn, d) = (cfg.hc_count as i32, cfg.hidden_size as i32);
-        let shape = h.shape().to_vec();
-        let (b, s) = (shape[0], shape[1]);
-        let normed = group_rms_norm(
-            h,
-            &hc.norm_weight,
-            &self.ones_hidden,
-            hcn,
-            d,
-            cfg.rms_norm_eps,
-        )?;
-        let hcn_f = scalar(hcn as f32);
-        let low = mlx_rs::nn::silu(&mlx_rs::ops::divide(&hc.down.apply(&normed)?, &hcn_f)?)?;
-        let w = mlx_rs::ops::sigmoid(&hc.up.apply(&low)?)?;
-        let w = mlx_rs::ops::reshape(&w, &[b, s, hcn, d])?;
-        let streams = mlx_rs::ops::reshape(&normed, &[b, s, hcn, d])?;
-        let mixed = mlx_rs::ops::mean_axis(&mlx_rs::ops::multiply(&w, &streams)?, -2, false)?;
-        let inject = match &hc.inject {
-            None => None,
-            Some(inj) => {
-                let g = mlx_rs::ops::divide(&inj.apply(&normed)?, &hcn_f)?;
-                Some(mlx_rs::ops::multiply(
-                    scalar(2.0),
-                    &mlx_rs::ops::sigmoid(&g)?,
-                )?)
-            }
-        };
-        Ok((mixed, inject))
+        if let Some((mixed, inject)) = hyper::mix(hc, h, hcn, d, cfg.rms_norm_eps)? {
+            return Ok((mixed, Some(inject)));
+        }
+        hyper_mix_ops(hc, h, &self.ones_hidden, hcn, d, cfg.rms_norm_eps)
     }
 
     /// `hyper + block_output (x) inject`, flattened back to `[1, L, hc*d]`.
@@ -2726,9 +2881,9 @@ impl Qwen4ExpModel {
     }
 
     /// `GatedDeltaNet.__call__`.
-    /// `first_row` asks for the state as it stood after the first of two rows (a verify pass
-    /// may keep only that row): the convolution window is a slice of the same input and the
-    /// recurrence runs one step per kernel call, which is the fused kernel's own arithmetic.
+    ///
+    /// A one-row decode step of a shape `gdn` serves runs its Metal kernels; every other pass
+    /// runs the ops ([`gdn_ops`]), which the kernels equal bit for bit.
     fn gdn_forward(
         &self,
         w: &Gdn,
@@ -2736,91 +2891,13 @@ impl Qwen4ExpModel {
         st: &mut GdnState,
         first_row: Option<&mut Option<GdnState>>,
     ) -> Result<Array> {
-        let cfg = &self.cfg;
-        let (b, s) = (x.shape()[0], x.shape()[1]);
-        let (nk, nv) = (
-            cfg.linear_num_key_heads as i32,
-            cfg.linear_num_value_heads as i32,
-        );
-        let (dk, dv) = (
-            cfg.linear_key_head_dim as i32,
-            cfg.linear_value_head_dim as i32,
-        );
-        let kernel = cfg.linear_conv_kernel_dim as i32;
-        let (key_dim, value_dim, conv_dim) = (
-            cfg.key_dim() as i32,
-            cfg.value_dim() as i32,
-            cfg.conv_dim() as i32,
-        );
-
-        let mixed_qkv = w.in_proj_qkv.apply(x)?;
-        let z = mlx_rs::ops::reshape(&w.in_proj_z.apply(x)?, &[b, s, nv, dv])?;
-        let b_pre = w.in_proj_b.apply(x)?;
-        let a_pre = w.in_proj_a.apply(x)?;
-
-        let conv_state = match &st.conv {
-            Some(c) => c.clone(),
-            None => mlx_rs::ops::zeros_dtype(&[b, kernel - 1, conv_dim], Dtype::Float32)?,
-        };
-        let conv_input = mlx_rs::ops::concatenate(&[&conv_state, &mixed_qkv], 1)?;
-        let new_conv = owned(&conv_input.try_index((.., s..(s + kernel - 1), ..))?)?;
-        let conv_out = mlx_rs::nn::silu(&mlx_rs::ops::conv1d(
-            &conv_input,
-            &w.conv1d_weight,
-            1,
-            0,
-            1,
-            conv_dim,
-        )?)?;
-        let parts = mlx_rs::ops::split_at_indices(&conv_out, &[key_dim, 2 * key_dim], -1)?;
-        let q = mlx_rs::ops::reshape(&parts[0], &[b, s, nk, dk])?;
-        let k = mlx_rs::ops::reshape(&parts[1], &[b, s, nk, dk])?;
-        let v = mlx_rs::ops::reshape(&parts[2], &[b, s, nv, dv])?;
-        let q = mlx_rs::ops::multiply(&l2norm(&q)?, scalar((dk as f32).powf(-0.5)))?;
-        let k = l2norm(&k)?;
-
-        let beta = mlx_rs::ops::sigmoid(&b_pre)?;
-        let g = compute_g(&w.a_log, &a_pre, &w.dt_bias)?;
-        let state_in = match &st.state {
-            Some(s0) => s0.clone(),
-            None => mlx_rs::ops::zeros_dtype(&[b, nv, dv, dk], Dtype::Float32)?,
-        };
-        let (out, new_state) = match first_row {
-            Some(first) if s == 2 => {
-                let row4 = |a: &Array, r: i32| a.try_index((.., r..(r + 1), .., ..));
-                let row3 = |a: &Array, r: i32| a.try_index((.., r..(r + 1), ..));
-                let (out0, state0) = gated_delta_step_kernel(
-                    &row4(&q, 0)?,
-                    &row4(&k, 0)?,
-                    &row4(&v, 0)?,
-                    &row3(&g, 0)?,
-                    &row3(&beta, 0)?,
-                    &state_in,
-                )?;
-                let (out1, state1) = gated_delta_step_kernel(
-                    &row4(&q, 1)?,
-                    &row4(&k, 1)?,
-                    &row4(&v, 1)?,
-                    &row3(&g, 1)?,
-                    &row3(&beta, 1)?,
-                    &state0,
-                )?;
-                *first = Some(GdnState {
-                    conv: Some(owned(&conv_input.try_index((.., 1..kernel, ..))?)?),
-                    state: Some(state0),
-                });
-                (mlx_rs::ops::concatenate(&[&out0, &out1], 1)?, state1)
-            }
-            _ => gated_delta_step_kernel(&q, &k, &v, &g, &beta, &state_in)?,
-        };
-        st.conv = Some(new_conv);
-        st.state = Some(new_state);
-
-        // RMSNormGated with a sigmoid gate: rms_norm(out) * sigmoid(z).
-        let normed = mlx_rs::fast::rms_norm(&out, Some(&w.norm_weight), cfg.rms_norm_eps)?;
-        let gated = mlx_rs::ops::multiply(&normed, &mlx_rs::ops::sigmoid(&z)?)?;
-        let flat = mlx_rs::ops::reshape(&gated, &[b, s, value_dim])?;
-        w.out_proj.apply(&flat)
+        let dims = GdnDims::of(&self.cfg);
+        if first_row.is_none()
+            && let Some(out) = gdn::decode(w, x, st, &dims)?
+        {
+            return Ok(out);
+        }
+        gdn_ops(&dims, w, x, st, first_row)
     }
 
     /// `Attention.__call__` with the QSA indexer.

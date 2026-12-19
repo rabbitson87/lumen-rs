@@ -681,6 +681,11 @@ mod imp {
         /// [`crate::native_moe_decode`] when the layer's tensors allow it (stacked gate/up, affine
         /// 4-bit). Prefill and every other layout take the composed ops.
         pub fused_decode: bool,
+        /// Let a single-token step of f32 activations route through the two router kernels of
+        /// [`crate::native_moe_decode::route`] (the gate's logits, then softmax, top-8 and the
+        /// renormalisation) when the gate allows it, instead of the composed routing graph. The
+        /// kernels equal that graph bit for bit, so this changes no output.
+        pub route_kernels: bool,
         /// `Some` when this layer's routed experts are served from the expert
         /// bank (task 023) instead of `switch_glu`, whose stacked tensors are
         /// then never touched and so never loaded into memory.
@@ -729,6 +734,11 @@ mod imp {
     /// The routing graph: gate matmul, softmax, top-k, the selected scores renormalized.
     /// Returns `(inds, scores)`.
     fn routing_graph(x: &Array, w: &MoeBlockWeights<'_>) -> Result<(Array, Array)> {
+        if w.route_kernels
+            && let Some(routing) = crate::native_moe_decode::route(x, w)?
+        {
+            return Ok(routing);
+        }
         let gate_logits = project_gate(x, &w.gate).context("moe_block_forward: gate(x) failed")?;
         let last_logits_axis = (gate_logits.ndim() as i32) - 1;
         let num_experts = gate_logits.shape()[last_logits_axis as usize];
