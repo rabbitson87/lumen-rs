@@ -11,7 +11,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-use crate::config::{BackendMode, CorsMode, KvQuantNames, PersistentConfig, SpecKind};
+use crate::config::{
+    BackendMode, CorsMode, ExpertMemory, KvQuantNames, PersistentConfig, SpecKind,
+};
 use crate::flash_next;
 use crate::sysinfo;
 
@@ -1129,6 +1131,11 @@ fn apply_env(
     // machine's default (16,384 tokens, 8,192 on a tight Mac; the system probe's own fallback is a
     // 16 GB Mac). An env override of the same name is applied below and wins.
     if qwen4 {
+        // Resident is the server's own default, so only the pool is sent. Where the experts live
+        // is chosen here whatever the memory plan below does with the allowance.
+        if cfg.context.expert_memory == ExpertMemory::Pool {
+            cmd.env("LUMEN_QWEN4_RESIDENT_EXPERTS", "0");
+        }
         // The shared runner plans its expert pool around the longest prompt.
         // Keep manual limits and don't import another model's expert settings.
         if cfg.context.auto_memory && !cfg.env_overrides.contains_key("LUMEN_PREFILL_CHUNK") {
@@ -2024,6 +2031,8 @@ pub const TYPED_ENV_KEYS: &[&str] = &[
     "LUMEN_MOE_IO_LANES",
     // Sent only when the 3-bit copy is built and `expert_copy` allows it.
     "LUMEN_QWEN4_EXPERT_COPY",
+    // The Qwen4 text model's Expert memory choice (`context.expert_memory`): sent as `0` for Pool.
+    "LUMEN_QWEN4_RESIDENT_EXPERTS",
 ];
 
 /// Public wrapper for `resolve_binary` — used by the doctor module so the

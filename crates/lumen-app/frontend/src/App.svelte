@@ -27,10 +27,13 @@
     type MemoryUsage,
     type MemoryPlan,
     type CorsMode,
+    type ExpertMemory,
   } from "./lib/api";
   import { open as openExternal } from "@tauri-apps/plugin-shell";
   import EnvOverrides from "./lib/EnvOverrides.svelte";
   import FlashNextCard from "./lib/FlashNextCard.svelte";
+  import ChoiceChips from "./lib/ChoiceChips.svelte";
+  import type { Chip } from "./lib/chips";
   import MemoryCalculator from "./lib/MemoryCalculator.svelte";
   import {
     FLASH_NEXT_DEFAULTS,
@@ -804,6 +807,23 @@
   const insufficient = $derived(automatic && plan?.context_tokens === 0);
   const supportsBatch = $derived(plan?.supports_batch ?? activeModel?.supports_batch ?? true);
   const overrides = $derived(config?.env_overrides ?? {});
+  // Where the Qwen4 text model keeps its experts. `plan.resident_experts` is what the launch will
+  // do; the choice can land on a pool when this Mac's GPU cannot hold every expert.
+  const expertMemory = $derived(config?.context.expert_memory ?? "resident");
+  const expertOverride = $derived(overrides.LUMEN_QWEN4_RESIDENT_EXPERTS);
+  const expertChips = $derived<Chip[]>([
+    { value: "resident", label: t("memory.experts.resident"), title: t("memory.experts.resident.hint") },
+    { value: "pool", label: t("memory.experts.pool"), title: t("memory.experts.pool.hint") },
+  ]);
+  const expertHint = $derived(
+    expertOverride != null
+      ? t("memory.override")
+      : expertMemory === "pool"
+        ? t("memory.experts.pool.hint")
+        : plan?.resident_experts
+          ? t("memory.experts.resident.hint")
+          : t("memory.experts.cannot"),
+  );
   const gpuBypassed = $derived(!!config?.active_image_model || !!config?.server.disable_wired_limit ||
     overrides.LUMEN_DISABLE_WIRED_LIMIT === "1");
   const gpuOverride = $derived(overrides.LUMEN_GPU_CAP_PERCENT);
@@ -1523,7 +1543,9 @@
           {#if insufficient}
             <p class="text-warn text-[13px]" role="alert">{t("memory.low")}</p>
           {:else if plan.exceeds_budget}
-            <p class="text-warn text-[13px]" role="alert">{t("memory.streamedWarning")}</p>
+            <p class="text-warn text-[13px]" role="alert">
+              {t(plan.resident_experts ? "memory.experts.beyond" : "memory.streamedWarning")}
+            </p>
           {/if}
         {:else if planPending}
           <p class="dim mt-2">{t("memory.checking")}</p>
@@ -1535,6 +1557,21 @@
               requestAnimationFrame(() => document.getElementById("memory-settings")?.scrollIntoView({ block: "center" }));
             }}>{t("memory.settings")} →</button>
           {/if}
+        {/if}
+        {#if plan && plan.resident_experts != null}
+          <div class="mt-3 flex flex-col gap-1">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
+              <span class="font-medium">{t("memory.experts")}</span>
+              <ChoiceChips
+                options={expertChips}
+                value={expertMemory}
+                label={t("memory.experts")}
+                disabled={busy || expertOverride != null}
+                onSelect={(v) => void savePlan((c) => api.updateContextConfig({ ...c.context, expert_memory: v as ExpertMemory }))}
+              />
+            </div>
+            <div class="dim text-[11px] leading-snug">{expertHint}</div>
+          </div>
         {/if}
       </div>
       <div class="border-l border-border pl-6">

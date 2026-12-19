@@ -4,6 +4,7 @@ use super::{
     CACHE_GB, DeviceMemory, Family, GIB, MemoryPlan, PersistentConfig, default_on, flash_next,
     models, positive, sessions,
 };
+use crate::config::ExpertMemory;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -140,9 +141,25 @@ pub(super) fn plan(
     let limit = positive(&text["max_position_embeddings"])?;
     let floor = w.experts.div_ceil(layers).saturating_mul(2).min(w.experts);
     let reserved = flash_next::default_context(effective).min(limit);
-    let pool = free
-        .saturating_sub(needed(reserved))
-        .clamp(floor, w.experts);
+    // Resident comes first when the user chose it (the default) and the machine can hold it: every
+    // expert in memory is about twice the speed of any pool, so a short allowance does not
+    // turn it into one. The GPU's share, not the allowance, says whether the machine can: the
+    // system compresses or swaps other apps to make room, and the plan then keeps the default
+    // prompt's context rather than none.
+    let can_hold = device
+        .cap(cfg)
+        .saturating_sub(cache)
+        .saturating_sub(w.trunk)
+        >= w.experts.saturating_add(needed(reserved));
+    let resident = cfg.context.expert_memory == ExpertMemory::Resident
+        && default_on(cfg, "LUMEN_QWEN4_RESIDENT_EXPERTS")
+        && can_hold;
+    let pool = if resident {
+        w.experts
+    } else {
+        free.saturating_sub(needed(reserved))
+            .clamp(floor, w.experts)
+    };
     let available = free.saturating_sub(pool);
     let (mut low, mut high) = (0, limit);
     while low < high {
@@ -153,6 +170,9 @@ pub(super) fn plan(
             high = mid - 1;
         }
     }
+    // An allowance that does not cover even the trunk and the cache is still refused.
+    let beyond_allowance = resident && free > 0 && low < reserved;
+    let low = if beyond_allowance { reserved } else { low };
     Some(
         MemoryPlan {
             budget_gb,
@@ -161,6 +181,8 @@ pub(super) fn plan(
             cache_bytes: cache,
             weights_bytes: w.trunk.checked_add(pool)?,
             expert_pool_bytes: Some(pool),
+            resident_experts: Some(resident),
+            exceeds_budget: beyond_allowance,
             overhead_bytes: overhead(low),
             kv_bytes: available.saturating_sub(overhead(low)),
             bytes_per_token: kv,

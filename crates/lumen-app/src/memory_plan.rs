@@ -20,6 +20,10 @@ pub struct MemoryPlan {
     /// A dedicated planner already owns the budget and context at launch.
     pub dedicated: bool,
     pub exceeds_budget: bool,
+    /// Whether the server holds every routed expert in memory (`true`) or serves them from a pool
+    /// (`false`); `None` for a model with no expert pool. The Resident choice lands on `false`
+    /// when the machine's GPU cannot hold them.
+    pub resident_experts: Option<bool>,
     pub budget_gb: usize,
     pub effective_budget_bytes: u64,
     pub cache_bytes: u64,
@@ -565,6 +569,8 @@ mod tests {
         };
         cfg.context.default_max_tokens = 0;
         cfg.advanced.batched_engine = false;
+        // The pool-first rule below is the Pool choice's; Resident is checked after it.
+        cfg.context.expert_memory = crate::config::ExpertMemory::Pool;
         let calculate = |c: &PersistentConfig, b| preview_with_ram(c, Some(b), 36 * GIB).unwrap();
         let p = calculate(&cfg, 8);
         assert!(p.context_tokens > calculate(&cfg, 7).context_tokens);
@@ -581,6 +587,37 @@ mod tests {
         assert_eq!(p.bytes_per_token, 2 * (2 * 2 * 256 + 128) * 2);
         assert_eq!(calculate(&cfg, 1).context_tokens, 0);
         assert!(calculate(&cfg, 6).context_tokens < p.context_tokens);
+        assert_eq!(p.resident_experts, Some(false));
+
+        // Resident, the default, holds every expert whatever the allowance: at 6 GB the pool
+        // choice would have shrunk the pool, and this keeps all 4 GB and the default prompt.
+        let mut resident = cfg.clone();
+        resident.context.expert_memory = crate::config::ExpertMemory::Resident;
+        let held = calculate(&resident, 8);
+        assert_eq!(held.expert_pool_bytes, Some(4 * GIB));
+        assert_eq!(held.resident_experts, Some(true));
+        assert!(!held.exceeds_budget && held.context_tokens > 8_192);
+        let short = calculate(&resident, 6);
+        assert_eq!(short.expert_pool_bytes, Some(4 * GIB));
+        assert_eq!(short.resident_experts, Some(true));
+        assert!(
+            short.exceeds_budget,
+            "it is beyond the allowance, and says so"
+        );
+        assert_eq!(short.context_tokens, 8_192, "the default prompt, not none");
+        assert_eq!(
+            calculate(&resident, 1).context_tokens,
+            0,
+            "an allowance below the trunk and the cache is still refused"
+        );
+        // A Mac whose GPU cannot hold them serves the pool, and an override of the variable
+        // wins over the choice.
+        let small = preview_with_ram(&resident, Some(8), 8 * GIB).unwrap();
+        assert_eq!(small.resident_experts, Some(false));
+        resident
+            .env_overrides
+            .insert("LUMEN_QWEN4_RESIDENT_EXPERTS".into(), "0".into());
+        assert_eq!(calculate(&resident, 8).resident_experts, Some(false));
         let context = p.context_tokens;
         cfg.env_overrides
             .insert("LUMEN_QWEN35_PREFILL_CHUNK".into(), "256".into());
@@ -597,6 +634,22 @@ mod tests {
         );
         assert_eq!(env["LUMEN_MAX_PROMPT_TOKENS"], context.to_string());
         assert_eq!(env["LUMEN_MAX_CTX"], context.to_string());
+        assert!(env.contains_key("LUMEN_MOE_EXPERT_CACHE_GB"));
+        assert_eq!(env["LUMEN_QWEN4_RESIDENT_EXPERTS"], "0", "Pool is sent");
+        let mut chosen = cfg.clone();
+        chosen.context.expert_memory = crate::config::ExpertMemory::Resident;
+        let env = launch_env_on(
+            &chosen,
+            &dir.to_string_lossy(),
+            Some(100 * GIB),
+            None,
+            ServeKind::Chat,
+            Some(36 * GIB),
+        );
+        assert!(
+            !env.contains_key("LUMEN_QWEN4_RESIDENT_EXPERTS"),
+            "Resident is the server's own default, so nothing is sent"
+        );
         assert!(env.contains_key("LUMEN_MOE_EXPERT_CACHE_GB"));
         cfg.advanced.batched_engine = true;
         cfg.advanced.mlx_batch_max = Some(4);
@@ -617,6 +670,19 @@ mod tests {
             toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
         assert!(!manual.auto_memory);
         assert_eq!(manual.max, 32000);
+    }
+
+    #[test]
+    fn expert_memory_defaults_to_resident_for_existing_profiles_and_keeps_a_pool_choice() {
+        use crate::config::{ContextConfig, ExpertMemory};
+        let old = "max = 32000\nsliding = 1024\nprefill = 4096\n";
+        let mut c: ContextConfig = toml::from_str(old).unwrap();
+        assert_eq!(c.expert_memory, ExpertMemory::Resident);
+        c.expert_memory = ExpertMemory::Pool;
+        let saved = toml::to_string(&c).unwrap();
+        assert!(saved.contains("expert_memory = \"pool\""), "{saved}");
+        let back: ContextConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(back.expert_memory, ExpertMemory::Pool);
     }
 
     #[test]
