@@ -27,13 +27,15 @@
 //! chained) that sat between the logits and the experts before.
 //!
 //! One rounding is easy to miss and decides whether the result matches. MLX's quantized matvec
-//! sums the activation four elements at a time in the activation's own type (`load_vector` adds
-//! `x[i]`, `x[i+1]`, `x[i+2]` and `x[i+3]` left to right before adding the total to its f32
-//! sum). For bf16 activations that sum, which `bias` multiplies, rounds to bf16 after every add.
-//! Dotting in exact f32 instead is the more accurate result and moves every gate/up activation by
-//! bf16 noise: 12.9% of the activations then equal the composed block's, against 99.97% with the
-//! same quad sums. The remaining difference is the order of the f32 accumulation inside a dot
-//! product.
+//! sums the activation four elements at a time (`load_vector` adds `x[i]`, `x[i+1]`, `x[i+2]` and
+//! `x[i+3]` left to right before adding the total to its f32 sum), and what that sum is made of
+//! depends on the MLX version. Up to v0.32.4 it added the activation's own type, so for bf16
+//! activations the sum, which `bias` multiplies, rounded to bf16 after every add; dotting in f32
+//! instead moved every gate/up activation by bf16 noise (12.9% of the activations then equalled the
+//! composed block's, against 99.97% with the bf16 quad sums). From v0.32.5 (#4516) each element is
+//! converted to f32 first and the quad is summed in f32: the rounding left is the activation's own,
+//! which the composed path casts to bf16 ahead of the gather. The remaining difference is the order
+//! of the f32 accumulation inside a dot product.
 
 use std::cell::OnceCell;
 
@@ -324,10 +326,11 @@ const DOWN_COMBINE_SOURCE: &str = r#"
 "#;
 
 /// One simdgroup per gate row: rows `0..E` are the experts' router logits, row `E` the shared
-/// expert's gate. 8-bit affine group 64 over an f32 activation, in the order MLX's matvec adds: the
-/// experts' rows (256 of them or more, a multiple of 8) run as `qmv_fast`, eight values a lane in
-/// blocks of 256; the shared gate has one row, which MLX runs as `qmv`, four values a lane in
-/// blocks of 128.
+/// expert's gate. 8-bit affine group 64 over an f32 activation, in the order MLX's matvec adds:
+/// `qmv_fast`, eight values a lane in blocks of 256, for the experts' rows and for the shared
+/// gate's one row alike (MLX runs a one-row matvec as `qmv_fast` too since v0.32.5, with
+/// `partial_rows`; before that a row count that is not a multiple of 8 ran as `qmv`, four values a
+/// lane in blocks of 128).
 const ROUTER_LOGITS_SOURCE: &str = r#"
     const int lane = thread_index_in_simdgroup;
     const int row = thread_position_in_grid.y;
@@ -345,15 +348,15 @@ const ROUTER_LOGITS_SOURCE: &str = r#"
             result += qdot8<8>(wr + blk * 256 + lane * 8, x_thread, s, b, sum);
         }
     } else {
-        constexpr int BLOCKS = H / 128;
+        constexpr int BLOCKS = H / 256;
         const device uint8_t* wr = (const device uint8_t*)sw;
         for (int blk = 0; blk < BLOCKS; ++blk) {
-            float x_thread[4];
-            const float sum = load_vector8<4>(x + blk * 128 + lane * 4, x_thread);
-            const int scale_at = blk * 2 + lane / 16;
+            float x_thread[8];
+            const float sum = load_vector8<8>(x + blk * 256 + lane * 8, x_thread);
+            const int scale_at = blk * 4 + lane / 8;
             const float s = ss[scale_at];
             const float b = sb[scale_at];
-            result += qdot8<4>(wr + blk * 128 + lane * 4, x_thread, s, b, sum);
+            result += qdot8<8>(wr + blk * 256 + lane * 8, x_thread, s, b, sum);
         }
     }
     result = simd_sum(result);
@@ -1121,7 +1124,7 @@ mod tests {
         let split = layer.view(false, true);
         assert!(plan(&x, &split.switch_glu, &split.shared_expert, top_k).is_none());
         // Two tokens: prefill shape.
-        let two = mlx_rs::ops::concatenate_axis(&[&x, &x], 1).expect("two tokens");
+        let two = mlx_rs::ops::concatenate(&[&x, &x], 1).expect("two tokens");
         assert!(plan(&two, &stacked.switch_glu, &stacked.shared_expert, top_k).is_none());
         // Not a top-8 router.
         assert!(plan(&x, &stacked.switch_glu, &stacked.shared_expert, 4).is_none());
@@ -1180,7 +1183,7 @@ mod tests {
 
     /// The kernel's routed activations are the composed SwiGLU's, every one of them: the matvec
     /// follows MLX's lane partition and add order, the activation is rounded to bf16 and summed
-    /// four at a time in bf16 as `load_vector` does, and the SwiGLU rounds op by op.
+    /// four at a time in f32 as `load_vector` does, and the SwiGLU rounds op by op.
     #[test]
     fn routed_activations_are_the_composed_swiglu() {
         use crate::native_moe::{moe_router, swiglu_fused};
@@ -1222,7 +1225,7 @@ mod tests {
                 false,
             )
             .expect("gather");
-            let mut halves = mlx_rs::ops::split(&both, 2, -1).unwrap().into_iter();
+            let mut halves = mlx_rs::ops::split_equal(&both, 2, -1).unwrap().into_iter();
             let (gate, up) = (halves.next().unwrap(), halves.next().unwrap());
             let composed = host(&swiglu_fused(&gate, &up).expect("swiglu"));
             // The kernel's shared-expert row comes last; the composed routed rows are all of this.

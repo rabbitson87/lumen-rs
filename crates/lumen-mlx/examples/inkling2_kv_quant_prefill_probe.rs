@@ -49,6 +49,19 @@ const MASK_BUDGET: i64 = 1 << 29;
 
 type Quantized = (Array, Array, Array);
 
+/// Affine quantization as the `(packed, scales, biases)` triple the probe passes around; affine is
+/// the one mode that always returns biases.
+fn quantize_affine(x: &Array, group: i32, bits: i32) -> Result<Quantized> {
+    let options = ops::QuantizeOptions {
+        group_size: Some(group),
+        bits: Some(bits),
+        ..Default::default()
+    };
+    let (packed, scales, biases) = ops::quantize(x, options)?;
+    let biases = biases.ok_or_else(|| anyhow::anyhow!("affine quantization returned no biases"))?;
+    Ok((packed, scales, biases))
+}
+
 fn bf16_normal(shape: &[i32], seed: u64) -> Result<Array> {
     let key = random::key(seed)?;
     Ok(random::normal::<f32>(shape, None, None, &key)?.as_dtype(Dtype::Bfloat16)?)
@@ -98,7 +111,7 @@ impl Chunk {
         let sink = ops::reshape(&bf16_normal(&[HQ], 9)?, &[HQ, 1])?;
         let pad = ops::zeros_dtype(&[HQ, keys - BAND], Dtype::Bfloat16)?;
         let band = bf16_normal(&[HQ, BAND], 8)?;
-        let by_key = ops::concatenate_axis(&[&sink, &pad, &band], -1)?;
+        let by_key = ops::concatenate(&[&sink, &pad, &band], -1)?;
         let neg_inf = Array::from_f32(f32::NEG_INFINITY).as_dtype(Dtype::Bfloat16)?;
         eval([&q, &q_scaled, &by_key, &neg_inf])?;
         let budget_rows = MASK_BUDGET / i64::from(HQ * (keys + 1));
@@ -140,7 +153,7 @@ impl Chunk {
             &ops::reshape(&cols, &[1, self.keys + 1])?,
             &ops::reshape(&own, &[nq, 1])?,
         )?;
-        Ok(ops::r#where(
+        Ok(ops::select(
             &ops::reshape(&visible, &[1, 1, nq, self.keys + 1])?,
             &ops::reshape(&self.by_key, &[1, HQ, 1, self.keys + 1])?,
             &self.neg_inf,
@@ -152,7 +165,7 @@ impl Chunk {
             return Ok(outs.into_iter().next().unwrap());
         }
         let refs: Vec<&Array> = outs.iter().collect();
-        Ok(ops::concatenate_axis(&refs, 2)?)
+        Ok(ops::concatenate(&refs, 2)?)
     }
 
     /// `masked_attention`: the sink row in front of the keys and values, then one SDPA per block
@@ -160,8 +173,8 @@ impl Chunk {
     /// alive at a time).
     fn dense(&self, k: &Array, v: &Array) -> Result<Array> {
         let zero = ops::zeros_dtype(&[1, HKV, 1, D], Dtype::Bfloat16)?;
-        let kz = ops::concatenate_axis(&[&zero, k], 2)?;
-        let vz = ops::concatenate_axis(&[&zero, v], 2)?;
+        let kz = ops::concatenate(&[&zero, k], 2)?;
+        let vz = ops::concatenate(&[&zero, v], 2)?;
         let blocks = self.blocks();
         let mut outs = Vec::new();
         for &(i0, i1) in &blocks {
@@ -184,8 +197,13 @@ impl Chunk {
 
     /// B: dequantize the visit's keys and values, then the dense path.
     fn dequantized(&self, visit: &Visit, bits: (i32, i32), group: i32) -> Result<Array> {
-        let k = ops::dequantize(&visit.kq.0, &visit.kq.1, &visit.kq.2, group, bits.0)?;
-        let v = ops::dequantize(&visit.vq.0, &visit.vq.1, &visit.vq.2, group, bits.1)?;
+        let options = |bits| ops::DequantizeOptions {
+            group_size: Some(group),
+            bits: Some(bits),
+            ..Default::default()
+        };
+        let k = ops::dequantize(&visit.kq.0, &visit.kq.1, &visit.kq.2, options(bits.0))?;
+        let v = ops::dequantize(&visit.vq.0, &visit.vq.1, &visit.vq.2, options(bits.1))?;
         self.dense(&k, &v)
     }
 
@@ -203,6 +221,12 @@ impl Chunk {
             expand(&visit.vq.1)?,
             expand(&visit.vq.2)?,
         );
+        let options = |transpose, bits| ops::QuantizedMatmulOptions {
+            transpose,
+            group_size: Some(group),
+            bits: Some(bits),
+            ..Default::default()
+        };
         let blocks = self.blocks();
         let mut outs = Vec::new();
         for &(i0, i1) in &blocks {
@@ -212,13 +236,13 @@ impl Chunk {
                 &self.q_scaled.try_index((.., .., i0..i1, ..))?,
                 &[1, HKV, N_REP, nq, D],
             )?;
-            let scores = ops::quantized_matmul(&qf, &kp, &ks, Some(&kb), true, group, bits.0)?;
+            let scores = ops::quantized_matmul(&qf, &kp, &ks, Some(&kb), options(true, bits.0))?;
             let zero_col = ops::zeros_dtype(&[1, HKV, N_REP, nq, 1], Dtype::Bfloat16)?;
-            let full = ops::add(&ops::concatenate_axis(&[&zero_col, &scores], -1)?, &mask)?;
+            let full = ops::add(&ops::concatenate(&[&zero_col, &scores], -1)?, &mask)?;
             let probs = ops::softmax_axis(&full, -1, Some(true))?
                 .try_index((.., .., .., .., 1..=self.keys))?
                 .as_dtype(Dtype::Bfloat16)?;
-            let out = ops::quantized_matmul(&probs, &vp, &vs, Some(&vb), false, group, bits.1)?;
+            let out = ops::quantized_matmul(&probs, &vp, &vs, Some(&vb), options(false, bits.1))?;
             let out = ops::reshape(&out, &[1, HQ, nq, D])?;
             if blocks.len() > 1 {
                 out.eval()?;
@@ -274,7 +298,7 @@ fn cosine(a: &Array, b: &Array) -> Result<f64> {
     let nb = ops::sum(&ops::multiply(&b, &b)?, None)?;
     let c = ops::divide(&dot, &ops::sqrt(&ops::multiply(&na, &nb)?)?)?;
     c.eval()?;
-    Ok(c.item::<f32>() as f64)
+    Ok(c.item_cast::<f32>() as f64)
 }
 
 /// Waits for the GPU's pending work and drops MLX's cached buffers. A temporary is freed when the
@@ -292,8 +316,8 @@ fn probe(keys: i32, s: &Setup) -> Result<[Measured; 3]> {
     for i in 0..VISITS {
         let k = bf16_normal(&[1, HKV, keys, D], 100 + i as u64)?;
         let v = bf16_normal(&[1, HKV, keys, D], 200 + i as u64)?;
-        let kq = ops::quantize(&k, s.group, s.bits.0)?;
-        let vq = ops::quantize(&v, s.group, s.bits.1)?;
+        let kq = quantize_affine(&k, s.group, s.bits.0)?;
+        let vq = quantize_affine(&v, s.group, s.bits.1)?;
         visits.push(Visit { k, v, kq, vq });
     }
     let arrays: Vec<&Array> = visits
@@ -378,8 +402,8 @@ fn probe(keys: i32, s: &Setup) -> Result<[Measured; 3]> {
         settle()?;
         let t = Instant::now();
         for _ in 0..VISITS {
-            let kq = ops::quantize(&new_k, s.group, s.bits.0)?;
-            let vq = ops::quantize(&new_v, s.group, s.bits.1)?;
+            let kq = quantize_affine(&new_k, s.group, s.bits.0)?;
+            let vq = quantize_affine(&new_v, s.group, s.bits.1)?;
             eval([&kq.0, &kq.1, &kq.2, &vq.0, &vq.1, &vq.2])?;
         }
         times.push(t.elapsed().as_secs_f64() * 1e3);

@@ -418,7 +418,7 @@ fn a_call_split_into_resident_and_missing_entries_gives_the_whole_calls_bits() {
 fn one_gather_over_stacked_gate_and_up_gives_the_bits_of_two() {
     let layer = build_layer();
     let stack = |part: &str| {
-        let stacked = mlx_rs::ops::concatenate_axis(
+        let stacked = mlx_rs::ops::concatenate(
             &[
                 &layer[&format!("gate_proj.{part}")],
                 &layer[&format!("up_proj.{part}")],

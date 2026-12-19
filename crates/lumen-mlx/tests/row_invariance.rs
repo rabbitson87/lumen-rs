@@ -18,9 +18,12 @@
 //!
 //! What the M3 table says about lumen's cut rule:
 //! - A 4-bit projection with few outputs (the linear-attention gates, 32)
-//!   matches only inside a whole 2048-row call: split-K divides its sums by
-//!   row count. So a cut inside a chunk is inexact on every hybrid model, and
-//!   only the grid's own cuts are safe.
+//!   matches a 2048-row call from 16 rows on under MLX 0.32.5, and only
+//!   inside the whole call under 0.32.3 (split-K divided its sums by row
+//!   count; 0.32.5 changed split-K, but which of its changes moved this was
+//!   not isolated). A cut that leaves 16 rows or more is exact for this
+//!   projection, but lumen's cut rule still uses only the grid's own cuts: the
+//!   other ops below are not that regular.
 //! - Head-dim-256 attention (Qwen 3.5/3.6 full attention) matches no piece
 //!   but a single row; head-dim 128 matches pieces of 16 rows or more.
 //! - Sorted `gather_qmm` matches from 32 rows.
@@ -45,7 +48,8 @@ fn normal(shape: &[i32], std_dev: f32, seed: u64) -> Array {
 }
 
 fn bits(a: &Array) -> Vec<u32> {
-    let f = a.as_dtype(Dtype::Float32).unwrap();
+    // `as_slice` reads row-major data only, and a cast of a strided view keeps its strides.
+    let f = a.as_dtype(Dtype::Float32).unwrap().contiguous().unwrap();
     f.eval().unwrap();
     f.as_slice::<f32>().iter().map(|v| v.to_bits()).collect()
 }
@@ -142,6 +146,21 @@ fn verify_rows_matching_decode(head_dim: i32, seed: u64) -> Vec<(i32, i32)> {
     out
 }
 
+/// Affine quantization at group size 64 and 4 bits: packed words, scales and biases.
+fn quantize_affine4(w: &Array) -> (Array, Array, Array) {
+    let options = mlx_rs::ops::QuantizeOptions {
+        group_size: Some(64),
+        bits: Some(4),
+        ..Default::default()
+    };
+    let (packed, scales, biases) = mlx_rs::ops::quantize(w, options).unwrap();
+    (
+        packed,
+        scales,
+        biases.expect("affine quantization returns biases"),
+    )
+}
+
 /// The regimes, measured on this machine and printed in the form the tables
 /// below take.
 fn measure() -> Vec<(String, String)> {
@@ -149,13 +168,25 @@ fn measure() -> Vec<(String, String)> {
     let mut rows = Vec::new();
     for n in [32, 1024, 4096] {
         let w = normal(&[n, K], 0.02, 10 + n as u64);
-        let (wq, s, b) = mlx_rs::ops::quantize(&w, 64, 4).unwrap();
+        let (wq, s, b) = quantize_affine4(&w);
         rows.push((
             format!("qmm affine4 N={n}"),
             format!(
                 "{:?}",
                 matching_row_counts(&x, |t| {
-                    mlx_rs::ops::quantized_matmul(t, &wq, &s, &b, true, 64, 4).unwrap()
+                    mlx_rs::ops::quantized_matmul(
+                        t,
+                        &wq,
+                        &s,
+                        &b,
+                        mlx_rs::ops::QuantizedMatmulOptions {
+                            transpose: true,
+                            group_size: Some(64),
+                            bits: Some(4),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
                 })
             ),
         ));
@@ -176,14 +207,15 @@ fn measure() -> Vec<(String, String)> {
         "rms_norm".into(),
         format!(
             "{:?}",
-            matching_row_counts(&x, |t| mlx_rs::fast::rms_norm(t, &ones, 1e-6).unwrap())
+            matching_row_counts(&x, |t| mlx_rs::fast::rms_norm(t, Some(&ones), 1e-6)
+                .unwrap())
         ),
     ));
     // Routed experts as the MoE layers call them: each token's top-k routes
     // sorted by expert, one sorted `gather_qmm`.
     let (experts, top_k, n_out) = (64, 8, 512);
     let we = normal(&[experts, n_out, K], 0.02, 20);
-    let (weq, wes, web) = mlx_rs::ops::quantize(&we, 64, 4).unwrap();
+    let (weq, wes, web) = quantize_affine4(&we);
     let route =
         random::randint::<_, u32>(0, experts, &[MREF, top_k], &random::key(21).unwrap()).unwrap();
     let moe = |t: &Array| {
@@ -195,8 +227,22 @@ fn measure() -> Vec<(String, String)> {
         let xs = mlx_rs::ops::repeat_axis::<f32>(xs, top_k, 0).unwrap();
         let xs = xs.take_axis(&order, 0).unwrap();
         let ids = idx.take_axis(&order, 0).unwrap();
-        let y =
-            mlx_rs::ops::gather_qmm(&xs, &weq, &wes, &web, None, &ids, true, 64, 4, true).unwrap();
+        let y = mlx_rs::ops::gather_qmm(
+            &xs,
+            &weq,
+            &wes,
+            &web,
+            mlx_rs::ops::GatherQmmOptions {
+                lhs_indices: None,
+                rhs_indices: Some(&ids),
+                transpose: true,
+                group_size: Some(64),
+                bits: Some(4),
+                sorted_indices: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         y.take_axis(&inverse, 0)
             .unwrap()
             .reshape(&[m, top_k, n_out])
@@ -228,12 +274,15 @@ fn measure() -> Vec<(String, String)> {
 /// What [`measure`] reports on an Apple M3 Max with the MLX fork this crate
 /// pins.
 const M3: &[(&str, &str)] = &[
-    ("qmm affine4 N=32", "[2048]"),
+    (
+        "qmm affine4 N=32",
+        "[16, 32, 64, 128, 256, 512, 600, 1024, 2048]",
+    ),
     (
         "bf16 matmul N=32",
         "[1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 600, 1024, 2048]",
     ),
-    ("qmm affine4 N=1024", "[512, 600, 1024, 2048]"),
+    ("qmm affine4 N=1024", "[256, 512, 600, 1024, 2048]"),
     ("bf16 matmul N=1024", "[1, 600, 1024, 2048]"),
     ("qmm affine4 N=4096", "[128, 256, 512, 600, 1024, 2048]"),
     ("bf16 matmul N=4096", "[256, 512, 600, 1024, 2048]"),

@@ -96,7 +96,8 @@ cargo tauri build --target "$TARGET" --config '{"bundle":{"externalBin":["binari
 ```
 
 The bundle needs an MLX build that looks in `Contents/Resources`
-(rabbitson87/mlx `lumen-rs-patches` from 97685a09). mlx-c fetches that branch
+(rabbitson87/mlx `lumen-rs-patches` from 97685a09, carried on by
+`lumen-rs-patches-v0.32.5`). mlx-c fetches that branch
 when `mlx-sys` builds from scratch, as the release workflow does
 (`cargo clean -p mlx-sys` first); a cached older MLX build would still load the
 library from the build machine's own path and hide the problem until the app

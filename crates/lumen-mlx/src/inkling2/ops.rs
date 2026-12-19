@@ -42,7 +42,7 @@ pub(super) fn dynamic_conv_scale(taps: usize) -> f32 {
 /// config's `rms_norm_eps`.
 pub(super) fn unit_rms(x: &Array) -> Result<Array> {
     let width = *x.shape().last().expect("rank >= 1");
-    Ok(mlx_rs::fast::rms_norm(x, &unit_weight(width)?, 1e-6)?)
+    Ok(mlx_rs::fast::rms_norm(x, Some(&unit_weight(width)?), 1e-6)?)
 }
 
 thread_local! {
@@ -136,7 +136,7 @@ pub(super) fn static_conv(
     let xf = f32_of(x)?;
     let taps = w.shape()[1];
     let length = xf.shape()[1];
-    let xp = mlx_rs::ops::concatenate_axis(&[state, &xf], 1)?;
+    let xp = mlx_rs::ops::concatenate(&[state, &xf], 1)?;
     let tap = |j: i32| -> Result<Array> {
         let wj = w.try_index((.., j))?;
         let window = xp.try_index((.., j..j + length, ..))?;
@@ -165,7 +165,7 @@ pub(super) fn dynamic_conv(
     let xf = f32_of(x)?;
     let (b, length, c) = (xf.shape()[0], xf.shape()[1], xf.shape()[2]);
     let taps = static_w.shape()[0];
-    let xp = mlx_rs::ops::concatenate_axis(&[state, &xf], 1)?;
+    let xp = mlx_rs::ops::concatenate(&[state, &xf], 1)?;
     let dynamic = mlx_rs::ops::reshape(f32_of(dyn_)?, &[b, length, heads, 1, taps])?;
     let per_head = c / heads;
     let mut out: Option<Array> = None;
@@ -199,7 +199,7 @@ pub(super) fn attn_res_mix(
 ) -> Result<Array> {
     let mut sources: Vec<&Array> = blocks.iter().collect();
     sources.push(partial_n);
-    let src = mlx_rs::ops::stack_axis(&sources, 2)?; // [B, L, sources, H]
+    let src = mlx_rs::ops::stack(&sources, 2)?; // [B, L, sources, H]
     let query_t = mlx_rs::ops::transpose_axes(query, &[1, 0])?;
     let logits = mlx_rs::ops::multiply(mlx_rs::ops::matmul(&src, &query_t)?, scalar(scale))?;
     let weights = mlx_rs::ops::softmax_axis(&logits, 2, Some(true))?; // [B, L, sources, Q]
@@ -223,7 +223,7 @@ pub(super) fn project_rows(a: &Array, w: &Array) -> Result<Array> {
         .map(|r| Ok(mlx_rs::ops::matmul(a.try_index((.., r..r + 1, ..))?, w)?))
         .collect::<Result<Vec<Array>>>()?;
     let refs: Vec<&Array> = parts.iter().collect();
-    Ok(mlx_rs::ops::concatenate_axis(&refs, 1)?)
+    Ok(mlx_rs::ops::concatenate(&refs, 1)?)
 }
 
 /// `_mix_messages`: the loop controllers, `(1 - tanh(forget)) * x + tanh(gain) * message`, where
@@ -254,7 +254,7 @@ pub(super) fn mix_messages(
             Ok(a)
         }
     };
-    let z = mlx_rs::ops::stack_axis(&[unit_rms(x)?, unit_rms(message)?], 1)?; // [N, 2, B, L, H]
+    let z = mlx_rs::ops::stack(&[unit_rms(x)?, unit_rms(message)?], 1)?; // [N, 2, B, L, H]
     let z = mlx_rs::ops::reshape(through_bf16(z)?, &[2 * n, rows, hidden])?;
     // One batched matmul over the halves: a single [rows, 2H] x [2H, r] product gets a row-count
     // dependent kernel, so prefill chunking would change the result.
@@ -335,7 +335,7 @@ fn decode_attention(
     let mut tail = take_axis(&by_distance, Array::from_slice(&newest_last, &[near]), 1)?;
     if near < visible {
         let pad = mlx_rs::ops::zeros_dtype(&[hq, visible - near], tail.dtype())?;
-        tail = mlx_rs::ops::concatenate_axis(&[&pad, &tail], -1)?;
+        tail = mlx_rs::ops::concatenate(&[&pad, &tail], -1)?;
     }
     let mask = mlx_rs::ops::reshape(&tail, &[1, hq, 1, visible])?.as_dtype(q.dtype())?;
     let sinks = sink.try_index((0, 0, ..))?.as_dtype(q.dtype())?;
@@ -523,8 +523,8 @@ pub(super) fn composed_band_mask(
     let neg = &geo.neg;
     let rel_q = mlx_rs::ops::transpose_axes(&rel.try_index((.., i0..i1, .., ..))?, &[0, 2, 1, 3])?;
     let bias = take_along_axis(&rel_q, &geo.gather_at, -1)?;
-    let in_band = mlx_rs::ops::r#where(&geo.within, &bias, &geo.zero_bias)?;
-    let near_mask = mlx_rs::ops::r#where(&geo.visible, &in_band, neg)?;
+    let in_band = mlx_rs::ops::select(&geo.within, &bias, &geo.zero_bias)?;
+    let near_mask = mlx_rs::ops::select(&geo.visible, &in_band, neg)?;
     let sink_col = mlx_rs::ops::expand_dims(
         mlx_rs::ops::transpose_axes(&sink.try_index((.., i0..i1, ..))?, &[0, 2, 1])?,
         -1,
@@ -544,7 +544,7 @@ pub(super) fn composed_band_mask(
         parts.push(mlx_rs::ops::broadcast_to(neg, &[b, hq, nq, s - hi])?);
     }
     let refs: Vec<&Array> = parts.iter().collect();
-    Ok(mlx_rs::ops::concatenate_axis(&refs, -1)?)
+    Ok(mlx_rs::ops::concatenate(&refs, -1)?)
 }
 
 /// `_masked_attention`: SDPA over an additive mask that carries the relative-bias band and the
@@ -579,8 +579,8 @@ pub(super) fn masked_attention(
     };
     let hkv = k.shape()[1];
     let zero = sink_row(b, hkv, d, k.dtype())?;
-    let kz = mlx_rs::ops::concatenate_axis(&[&zero, &k.try_index((.., .., lo.., ..))?], 2)?;
-    let vz = mlx_rs::ops::concatenate_axis(&[&zero, &v.try_index((.., .., lo.., ..))?], 2)?;
+    let kz = mlx_rs::ops::concatenate(&[&zero, &k.try_index((.., .., lo.., ..))?], 2)?;
+    let vz = mlx_rs::ops::concatenate(&[&zero, &v.try_index((.., .., lo.., ..))?], 2)?;
     let nk = s - lo;
     let budget_rows = MASK_BUDGET / i64::from((b * hq * (nk + 1)).max(1));
     let qb = (budget_rows.min(i64::from(length)) as i32).max(16);
@@ -626,7 +626,7 @@ pub(super) fn masked_attention(
         return Ok(outs.remove(0));
     }
     let refs: Vec<&Array> = outs.iter().collect();
-    Ok(mlx_rs::ops::concatenate_axis(&refs, 2)?)
+    Ok(mlx_rs::ops::concatenate(&refs, 2)?)
 }
 
 /// `banded_sink_attention`: attention with a relative bias band and one sink logit per query.

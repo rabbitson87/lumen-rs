@@ -275,23 +275,30 @@ inline float4 coefficients(const device float* a, const device float* b, bool ro
 
 /// `z` is `[B, ROWS, K]` and `down` `[B, K, R]` float32; the output is `[B, ROWS, R]`: for every
 /// (matrix `b`, row) the product `z[b, row, :] @ down[b]` as MLX's `gemv_t` (8 x 4 lanes, 4 x 4 values
-/// a thread) adds it: lane `m` of the eight sums rows `4m + 32i + t` one after the other (`i` the block,
-/// `t` 0 to 3, starting from zero), the eight sums are added as `simd_shuffle_down` by 16, 8 and 4
-/// lanes adds them (`((s0 + s4) + (s2 + s6)) + ((s1 + s5) + (s3 + s7))`), and the rows past the last
-/// whole block of 32 are added after the blocks. Each output column is its own chain, so the tile a
-/// simdgroup takes (16 columns) is free to differ from MLX's; what differs is the loads: MLX reads
-/// four rows, adds them, and only then reads the next four, so a thread waits `K / 32` times for
-/// memory. Here a thread reads `U` blocks (`4U` float4 of weights) before it adds any of them.
-/// One simdgroup a tile of 16 columns, `R % 4 == 0`, `K % 4 == 0`.
+/// a thread, `BM` simdgroups along the rows) adds it: lane `m` of the eight of simdgroup `g` sums
+/// rows `4 (8g + m) + 32 BM i + t` one after the other (`i` the block, `t` 0 to 3, starting from
+/// zero), the eight sums are added as `simd_shuffle_down` by 16, 8 and 4 lanes adds them
+/// (`((s0 + s4) + (s2 + s6)) + ((s1 + s5) + (s3 + s7))`), the rows past the last whole block of
+/// `32 BM` are added after the blocks, and with `BM` of 4 the simdgroups' totals are added in order,
+/// `((S0 + S1) + S2) + S3` (MLX splits the rows four ways when the product is too small to fill the
+/// GPU, see [`gemv_t_row_split`]). Each output column is its own chain, so the tile a simdgroup
+/// takes (16 columns) is free to differ from MLX's; what differs is the loads: MLX reads four rows,
+/// adds them, and only then reads the next four, so a thread waits `K / (32 BM)` times for memory.
+/// Here a thread reads `U` blocks (`4U` float4 of weights) before it adds any of them.
+/// A threadgroup of `BM` simdgroups a tile of 16 columns, `R % 4 == 0`, `K % 4 == 0`.
 const DOWN_SOURCE: &str = r#"
     constexpr int TILES = (R + 15) / 16;
-    constexpr int BLOCKS = K / 32;
+    constexpr int STRIDE = 32 * BM;
+    constexpr int BLOCKS = K / STRIDE;
     constexpr int BATCHED = (BLOCKS / U) * U;
+    threadgroup float4 parts[BM][4];
     const int group = threadgroup_position_in_grid.x;
     const int tile = group % TILES;
     const int vec = group / TILES;
     const int lane = thread_index_in_simdgroup;
+    const int sg = simdgroup_index_in_threadgroup;
     const int thr_m = lane / 4;
+    const int first = (sg * 8 + thr_m) * 4;
     const int col = tile * 16 + (lane % 4) * 4;
 
     const device float* v = z + (size_t)vec * K;
@@ -303,7 +310,7 @@ const DOWN_SOURCE: &str = r#"
             float4 w[U][4];
             float4 c[U];
             for (int u = 0; u < U; u++) {
-                const int row0 = thr_m * 4 + (i + u) * 32;
+                const int row0 = first + (i + u) * STRIDE;
                 c[u] = *(const device float4*)(v + row0);
                 for (int t = 0; t < 4; t++) {
                     w[u][t] = *(const device float4*)(mat + (size_t)(row0 + t) * R + col);
@@ -316,7 +323,7 @@ const DOWN_SOURCE: &str = r#"
             }
         }
         for (int i = BATCHED; i < BLOCKS; i++) {
-            const int row0 = thr_m * 4 + i * 32;
+            const int row0 = first + i * STRIDE;
             const float4 c = *(const device float4*)(v + row0);
             float4 w[4];
             for (int t = 0; t < 4; t++) {
@@ -326,7 +333,7 @@ const DOWN_SOURCE: &str = r#"
                 down_step(acc, c[t], w[t]);
             }
         }
-        const int row0 = thr_m * 4 + BLOCKS * 32;
+        const int row0 = first + BLOCKS * STRIDE;
         for (int t = 0; t < 4; t++) {
             if (row0 + t < K) {
                 down_step(acc, v[row0 + t], *(const device float4*)(mat + (size_t)(row0 + t) * R + col));
@@ -347,7 +354,22 @@ const DOWN_SOURCE: &str = r#"
     acc.z += simd_shuffle_down(acc.z, 4);
     acc.w += simd_shuffle_down(acc.w, 4);
 
-    if (thr_m == 0 && col < R) {
+    if (BM > 1) {
+        if (thr_m == 0) {
+            parts[sg][lane] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0 && thr_m == 0) {
+            for (int s = 1; s < BM; s++) {
+                acc.x += parts[s][lane].x;
+                acc.y += parts[s][lane].y;
+                acc.z += parts[s][lane].z;
+                acc.w += parts[s][lane].w;
+            }
+        }
+    }
+
+    if (sg == 0 && thr_m == 0 && col < R) {
         *(device float4*)(out + (size_t)vec * R + col) = acc;
     }
 "#;
@@ -550,7 +572,27 @@ const GATE_BATCH: i32 = 2;
 /// `gemv_t` a row up to a decode pass's rows, whose input is the rank (under 8192, so the lanes are
 /// 8 x 4), four columns a thread, `[R, 2H]` read as `float4`.
 fn gate_serves(hidden: i32, rank: i32, rows: i32) -> bool {
+    // MLX splits a product's rows four ways (`gemv_t_row_split`) only from 256 inputs, and the
+    // second matmul has `2 * hidden` outputs: below 1024 of them, a rank of 256 or more is not
+    // this kernel's order.
+    if rank >= 256 && hidden < 512 {
+        return false;
+    }
     rank >= 4 && rank % 4 == 0 && rank < 512 && hidden % 4 == 0 && rows <= BY_ROW_MAX as i32
+}
+
+/// How many simdgroups MLX's `gemv_t` splits the rows of one `[1, inputs] x [inputs, outputs]`
+/// product across for a batch of `batches` matrices (its `bm`, `gemv_axbpy` in `matmul.cpp`): four
+/// when the product has at least 256 inputs and fewer than 1024 outputs but would launch fewer than
+/// 128 simdgroups of 16 columns (`few_simdgroups`, added in v0.32.5), one otherwise. Only for the
+/// products [`down_serves`] takes (under 8192 inputs, so not MLX's `large_mat`).
+fn gemv_t_row_split(batches: i32, inputs: i32, outputs: i32) -> i32 {
+    let simdgroups = i64::from(batches) * i64::from((outputs + 15) / 16);
+    if inputs >= 256 && outputs < 1024 && simdgroups < 128 {
+        4
+    } else {
+        1
+    }
 }
 
 /// Whether [`down_gemv`] adds in the order MLX's matmul does for these sizes: `project_rows` runs
@@ -582,13 +624,20 @@ fn down_gemv(
     let batches = z.shape()[0];
     let tiles = (rank + 15) / 16;
     let groups = batches * rows * tiles;
+    let split = gemv_t_row_split(batches, hidden, rank);
     let mut out = with_kernels(|k| {
         let config = MetalKernelConfig::new();
-        for (name, value) in [("K", hidden), ("R", rank), ("ROWS", rows), ("U", batch)] {
+        for (name, value) in [
+            ("K", hidden),
+            ("R", rank),
+            ("ROWS", rows),
+            ("U", batch),
+            ("BM", split),
+        ] {
             config.add_template_arg_int(name, value)?;
         }
-        config.set_grid(groups * SIMD, 1, 1)?;
-        config.set_thread_group(SIMD, 1, 1)?;
+        config.set_grid(groups * SIMD * split, 1, 1)?;
+        config.set_thread_group(SIMD * split, 1, 1)?;
         config.add_output_arg(&[batches, rows, rank], Dtype::Float32)?;
         k.down
             .apply(&[z, down], &config, 1)
@@ -885,7 +934,7 @@ mod tests {
                 parts.push(rest.unwrap());
             }
             let refs: Vec<&Array> = parts.iter().collect();
-            mixed = mlx_rs::ops::concatenate_axis(&refs, 1).unwrap();
+            mixed = mlx_rs::ops::concatenate(&refs, 1).unwrap();
         }
         Case {
             mixed,
@@ -909,7 +958,7 @@ mod tests {
             })
             .collect();
         let refs: Vec<&Array> = xs.iter().collect();
-        let x = mlx_rs::ops::stack_axis(&refs, 0).unwrap();
+        let x = mlx_rs::ops::stack(&refs, 0).unwrap();
         let message = mlx_rs::ops::transpose_axes(
             c.m.try_index((.., .., c.first..c.first + n, ..)).unwrap(),
             &[2, 0, 1, 3],
@@ -1090,11 +1139,26 @@ mod tests {
         assert!(!gate_serves(2304, 512, 1));
         assert!(!gate_serves(2302, 64, 1));
         assert!(!gate_serves(2304, 64, 17));
+        // MLX's `gemv_t` splits a product's rows four ways from 256 inputs while the product is
+        // narrow (under 1024 outputs, which is `2 * hidden`): that is not the kernel's order.
+        assert!(!gate_serves(96, 256, 1));
+        assert!(!gate_serves(508, 256, 1));
+        assert!(gate_serves(512, 256, 1));
+        assert!(gate_serves(96, 128, 1));
         // A shape it leaves is still the right answer through the three launches.
         let c = case(5, (96, 6), 2, (3, 3, 4, 0));
         let before = gate_launches();
         let got = bits(&gate::with(true, || kernel_mix(&c, true)));
         assert_eq!(gate_launches(), before, "the gate kernel took a rank of 6");
+        assert_eq!(got, bits(&composed(&c, true, false)));
+        let c = case(11, (96, 256), 1, (3, 3, 4, 0));
+        let before = gate_launches();
+        let got = bits(&gate::with(true, || kernel_mix(&c, true)));
+        assert_eq!(
+            gate_launches(),
+            before,
+            "the gate kernel took a rank of 256 under a narrow width"
+        );
         assert_eq!(got, bits(&composed(&c, true, false)));
     }
 

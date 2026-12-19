@@ -383,7 +383,7 @@ impl Qwen35MtpBlock {
         stat("e_n", &e_n);
         stat("h_n", &h_n);
         // DeepSeek-V3 / Qwen3.6 convention: [embed_norm, hidden_norm].
-        let concat = mlx_rs::ops::concatenate_axis(&[&e_n, &h_n], -1)
+        let concat = mlx_rs::ops::concatenate(&[&e_n, &h_n], -1)
             .context("Qwen35MtpBlock: concat(e_norm, h_norm) failed")?;
 
         // ── (2) eh_proj: [2*hidden] -> [hidden] ──────────────────────────
@@ -554,7 +554,8 @@ impl Qwen35MtpBlock {
         let q_4d = mlx_rs::ops::reshape(&q_proj, &[b, t, num_heads, q_last_dim])
             .context("mtp.q reshape")?;
         let (queries, gate_opt) = if self.dims.attn_output_gate {
-            let parts = mlx_rs::ops::split(&q_4d, 2, -1).context("mtp.q split (queries|gate)")?;
+            let parts =
+                mlx_rs::ops::split_equal(&q_4d, 2, -1).context("mtp.q split (queries|gate)")?;
             if parts.len() != 2 {
                 return Err(anyhow!(
                     "mtp.q split returned {} parts (want 2)",
@@ -717,7 +718,7 @@ impl Qwen35MtpBlock {
 
         let e_n = rms_norm(embeds, &self.enorm, eps)?;
         let h_n = rms_norm(h_pre, &self.hnorm, eps)?;
-        let concat = mlx_rs::ops::concatenate_axis(&[&e_n, &h_n], -1)?;
+        let concat = mlx_rs::ops::concatenate(&[&e_n, &h_n], -1)?;
         let fc_out = self.to_f32(self.eh_proj.apply(&concat)?, "dbg.fc")?;
 
         let b = embeds.shape()[0];
@@ -943,7 +944,7 @@ fn mtp_norm_mean_of_means(tensors: &std::collections::HashMap<String, Array>) ->
         let Ok(mean) = arr
             .as_dtype(mlx_rs::Dtype::Float32)
             .and_then(|a| a.mean(None))
-            .map(|m| m.item::<f32>())
+            .map(|m| m.item_cast::<f32>())
         else {
             continue;
         };
@@ -1449,7 +1450,7 @@ fn stack_prequantized_experts(
                 stack.push(a);
             }
         }
-        let [w, s, b] = parts.map(|p| mlx_rs::ops::stack(&p));
+        let [w, s, b] = parts.map(|p| mlx_rs::ops::stack(&p, 0));
         let (weight, scales, biases) = (w?, s?, b?);
         mlx_rs::transforms::eval([&weight, &scales, &biases])
             .with_context(|| format!("MoE MTP: stack experts.{proj}"))?;
@@ -1546,7 +1547,7 @@ fn load_moe_mlp_from_tensors(
             "mtp.layers.0.mlp.experts.gate_up_proj",
             &[e, 2 * i_per_expert, hidden],
         )?;
-        let halves = mlx_rs::ops::split(&gu_fused_bf16, 2, 1)
+        let halves = mlx_rs::ops::split_equal(&gu_fused_bf16, 2, 1)
             .context("MoE MTP: split fused gate_up_proj")?;
         if halves.len() != 2 {
             return Err(anyhow!(
@@ -1715,13 +1716,13 @@ pub fn smoke_forward_with_synth_trunk(
         .context("smoke_forward: argmax")?;
     argmax.eval().context("smoke_forward: argmax eval")?;
     let argmax_val: u32 = argmax
-        .try_item::<i32>()
+        .try_item_cast::<i32>()
         .context("smoke_forward: argmax item")? as u32;
     let max_val_arr =
         mlx_rs::ops::max_axis(&logits_flat, 0, false).context("smoke_forward: max")?;
     max_val_arr.eval().context("smoke_forward: max eval")?;
     let max_val: f32 = max_val_arr
-        .try_item::<f32>()
+        .try_item_cast::<f32>()
         .context("smoke_forward: max item")?;
 
     Ok((argmax_val, max_val))
@@ -2226,7 +2227,7 @@ mod prequantized_expert_tests {
     }
 
     fn same(a: &Array, b: &Array) -> bool {
-        a.shape() == b.shape() && a.array_eq(b, None).expect("eq").item::<bool>()
+        a.shape() == b.shape() && a.eq_values(b).expect("eq")
     }
 
     /// Experts shipped quantized one at a time stack into exactly what quantizing the stacked

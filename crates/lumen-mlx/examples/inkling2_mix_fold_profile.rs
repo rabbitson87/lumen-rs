@@ -361,9 +361,9 @@ impl Kernel {
         let tail = if form.norm {
             partial.clone()
         } else if form.bf16 {
-            mlx_rs::fast::rms_norm(&partial.as_dtype(Dtype::Float32)?, &i.ones, 1e-6)?
+            mlx_rs::fast::rms_norm(&partial.as_dtype(Dtype::Float32)?, Some(&i.ones), 1e-6)?
         } else {
-            mlx_rs::fast::rms_norm(partial, &i.ones, 1e-6)?
+            mlx_rs::fast::rms_norm(partial, Some(&i.ones), 1e-6)?
         };
         let joined;
         let (first, last): (&Array, &Array) = if form.split {
@@ -371,8 +371,7 @@ impl Kernel {
         } else {
             let mut all: Vec<&Array> = i.each.iter().collect();
             all.push(&tail);
-            joined =
-                mlx_rs::ops::reshape(mlx_rs::ops::stack_axis(&all, 2)?, &[rows, sources, hidden])?;
+            joined = mlx_rs::ops::reshape(mlx_rs::ops::stack(&all, 2)?, &[rows, sources, hidden])?;
             (&joined, &i.unused)
         };
         let last = if form.split {

@@ -8,22 +8,30 @@ versions of some libraries.
 
 `lumen-rs` consumes three upstream-fork dependencies pinned to specific
 commit SHAs on `github.com/rabbitson87/<fork>` branches named
-`lumen-rs-patches-v0.32` (MLX v0.32.3; the MLX 0.30 line stays on
-`lumen-rs-patches`). A clean `cargo build` fetches them automatically —
+`lumen-rs-patches-v0.32.5` (MLX v0.32.5, mlx-rs 0.34; MLX v0.32.3 stays on
+`lumen-rs-patches-v0.32`, the MLX 0.30 line on `lumen-rs-patches`). A clean
+`cargo build` fetches them automatically —
 **no sibling clones required**.
 The `mlx-native` feature triggers a longer first build (cmake +
 fetched mlx C++ source) but works end-to-end without manual setup.
 
 | Fork | Source | Why we fork |
 |---|---|---|
-| `rabbitson87/mlx-rs` | `oxiglade/mlx-rs` | `kestrel_flash_attn_bf16` primitive bindings + `memory` / `metal` modules for direct kernel dispatch. |
+| `rabbitson87/mlx-rs` | `oxiglade/mlx-rs` | Kestrel / TurboQuant primitive bindings and the Metal buffer bridge for direct kernel dispatch, op and timing counters, a `MLX_LOCAL_SOURCE_DIR` build hook, the IOKit link MLX v0.32.5 needs. |
 | `rabbitson87/mlx-c` | `ml-explore/mlx-c` | Kestrel C ABI (`lumen.h` / `lumen.cpp`) + array byte_offset / metal_buffer accessors. |
 | `rabbitson87/mlx` | `ml-explore/mlx` | Kestrel custom primitive declarations + Metal-backend telemetry counters consumed by the perf-gate infrastructure. |
 
-Each fork carries a single squashed `lumen-rs-patches` commit on top
-of a known upstream baseline so future rebases are atomic. The
-Cargo.toml pins to specific commit SHAs — upstream churn does not
-affect lumen-rs until the SHA is explicitly bumped.
+The older branches (`lumen-rs-patches`, `lumen-rs-patches-v0.32`) each carry
+a single squashed commit on top of a known upstream baseline. The
+`lumen-rs-patches-v0.32.5` branches are the previous fork branch with the
+upstream release merged in (a merge commit, not a rebase), so the fork's own
+history stays reachable. The Cargo.toml pins to specific commit SHAs —
+upstream churn does not affect lumen-rs until the SHA is explicitly bumped.
+
+`mlx-sys` builds `mlx.metallib` once and caches it under `$HOME/.mlx/lib/`
+(keyed by the mlx-c commit, target and build type); set `MLX_RS_METAL_PATH=<dir>`
+to build into a directory of your choice, for example to keep a scratch build
+apart from the cache.
 
 ### Local override for fork development
 

@@ -120,7 +120,7 @@ impl ResidentTable {
             return Ok(parts.remove(0));
         }
         let refs: Vec<&Array> = parts.iter().collect();
-        let joined = mlx_rs::ops::concatenate_axis(&refs, 0).context("n-gram: join shards")?;
+        let joined = mlx_rs::ops::concatenate(&refs, 0).context("n-gram: join shards")?;
         // joined[j] holds request position order[j]; invert to request order.
         let mut inverse = vec![0i32; order.len()];
         for (j, &pos) in order.iter().enumerate() {

@@ -496,7 +496,7 @@ mod imp {
         weight: &Array,
         eps: f32,
     ) -> Result<Array> {
-        let x = mlx_rs::fast::rms_norm(hidden_states, weight, eps)
+        let x = mlx_rs::fast::rms_norm(hidden_states, Some(weight), eps)
             .context("rms_norm_gated: fast::rms_norm failed")?;
         let gate_f32 = gate
             .as_dtype(mlx_rs::Dtype::Float32)
@@ -972,7 +972,7 @@ mod capture_kernel_tests {
         assert_eq!(max_abs_diff(&s_b, &s_c), 0.0, "state_out base vs capture");
 
         // state_per_pos[:, T-1] == state_out  (last position == final state).
-        let parts = mlx_rs::ops::split(&sp, t, 1).unwrap(); // T parts [b,1,hv,dv,dk]
+        let parts = mlx_rs::ops::split_equal(&sp, t, 1).unwrap(); // T parts [b,1,hv,dv,dk]
         let last = parts[(t - 1) as usize].reshape(&[b, hv, dv, dk]).unwrap();
         last.eval().unwrap();
         assert_eq!(
@@ -982,11 +982,11 @@ mod capture_kernel_tests {
         );
 
         // state_per_pos[:, 0] == base run over only token 0 (T=1).
-        let q0 = mlx_rs::ops::split(&q, t, 1).unwrap()[0].clone();
-        let k0 = mlx_rs::ops::split(&k, t, 1).unwrap()[0].clone();
-        let v0 = mlx_rs::ops::split(&v, t, 1).unwrap()[0].clone();
-        let g0 = mlx_rs::ops::split(&g, t, 1).unwrap()[0].clone();
-        let beta0 = mlx_rs::ops::split(&beta, t, 1).unwrap()[0].clone();
+        let q0 = mlx_rs::ops::split_equal(&q, t, 1).unwrap()[0].clone();
+        let k0 = mlx_rs::ops::split_equal(&k, t, 1).unwrap()[0].clone();
+        let v0 = mlx_rs::ops::split_equal(&v, t, 1).unwrap()[0].clone();
+        let g0 = mlx_rs::ops::split_equal(&g, t, 1).unwrap()[0].clone();
+        let beta0 = mlx_rs::ops::split_equal(&beta, t, 1).unwrap()[0].clone();
         let (_y0, s0) = gated_delta_step_kernel(&q0, &k0, &v0, &g0, &beta0, &state).unwrap();
         let first = parts[0].reshape(&[b, hv, dv, dk]).unwrap();
         s0.eval().unwrap();
@@ -1196,7 +1196,7 @@ mod fused_kernel_tests {
                 .reshape(&[1, self.taps as i32 - 1, c])
                 .unwrap();
             let mixed3 = self.mixed.reshape(&[1, self.tokens as i32, c]).unwrap();
-            mlx_rs::ops::concatenate_axis(&[&state3, &mixed3], 1).unwrap()
+            mlx_rs::ops::concatenate(&[&state3, &mixed3], 1).unwrap()
         }
     }
 
@@ -1270,11 +1270,11 @@ mod fused_kernel_tests {
         let conv =
             crate::native_conv1d::conv1d(&conv_input, &conv_w, 1, 0, conv_dim as i32).unwrap();
         let conv = mlx_rs::nn::silu(&conv).unwrap();
-        let parts =
-            mlx_rs::ops::split_sections(&conv, &[key_dim as i32, 2 * key_dim as i32], -1).unwrap();
+        let parts = mlx_rs::ops::split_at_indices(&conv, &[key_dim as i32, 2 * key_dim as i32], -1)
+            .unwrap();
         let qk = |part: &Array, weight: &Array| {
             let r = part.reshape(&[1, t, nk as i32, dn as i32]).unwrap();
-            mlx_rs::fast::rms_norm(&r, weight, EPS).unwrap()
+            mlx_rs::fast::rms_norm(&r, Some(weight), EPS).unwrap()
         };
         let want_q = qk(&parts[0], &w.wq);
         let want_k = qk(&parts[1], &w.wk);

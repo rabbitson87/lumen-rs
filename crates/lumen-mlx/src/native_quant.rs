@@ -243,6 +243,7 @@ mod imp {
                     optional_int(group_size),
                     optional_int(bits),
                     mode.as_ptr(),
+                    mlx_sys::mlx_array_new(),
                     optional_dtype_none(),
                     stream.raw(),
                 )
@@ -262,6 +263,7 @@ mod imp {
                 optional_int(group_size),
                 optional_int(bits),
                 mode.as_ptr(),
+                mlx_sys::mlx_array_new(),
                 optional_dtype_none(),
                 stream_raw,
             )
@@ -370,6 +372,7 @@ mod imp {
                     optional_int(group_size),
                     optional_int(bits),
                     mode.as_ptr(),
+                    mlx_sys::mlx_array_new(),
                     sorted_indices,
                     stream.raw(),
                 )
@@ -402,6 +405,7 @@ mod imp {
                 optional_int(group_size),
                 optional_int(bits),
                 mode.as_ptr(),
+                mlx_sys::mlx_array_new(),
                 sorted_indices,
                 stream_raw,
             )
@@ -431,6 +435,7 @@ mod imp {
                 optional_int(group_size),
                 optional_int(bits),
                 mode.as_ptr(),
+                mlx_sys::mlx_array_new(),
                 stream_raw,
             );
             if status != 0 {
@@ -473,13 +478,33 @@ mod imp {
             Ok((Array::from_ptr(packed), Array::from_ptr(scales), biases_opt))
         }
     }
+
+    /// Affine quantization of `w` as the `(packed, scales, biases)` triple the quantized KV caches
+    /// and attention kernels hold. Affine is the one mode whose result always carries biases; the
+    /// biasless modes go through [`quantize_with_mode`].
+    pub(crate) fn quantize_affine(
+        w: &Array,
+        group_size: i32,
+        bits: i32,
+    ) -> Result<(Array, Array, Array)> {
+        let (packed, scales, biases) = mlx_rs::ops::quantize(
+            w,
+            mlx_rs::ops::QuantizeOptions {
+                group_size: Some(group_size),
+                bits: Some(bits),
+                ..Default::default()
+            },
+        )?;
+        let biases = biases.ok_or_else(|| anyhow!("affine quantization gave no biases"))?;
+        Ok((packed, scales, biases))
+    }
 }
 
 #[cfg(feature = "mlx-native")]
 #[allow(unused_imports)] // Consumed by Phase 3b wiring in runner_native.rs.
 pub(crate) use imp::{
     MODE_AFFINE, MODE_MXFP4, MODE_MXFP8, MODE_NVFP4, dequantize_with_mode, gather_qmm_with_mode,
-    quantize_with_mode, quantized_matmul_with_mode,
+    quantize_affine, quantize_with_mode, quantized_matmul_with_mode,
 };
 
 // NVFP4 FFI support smoke test — the decisive check for the gemma4 nvfp4 path.
@@ -627,7 +652,7 @@ mod mxfp4_3d_expert_triage {
             }
             v
         };
-        let halves = mlx_rs::ops::split(&fused, 2, 1).expect("split");
+        let halves = mlx_rs::ops::split_equal(&fused, 2, 1).expect("split");
         let gate_view = halves.into_iter().next().unwrap(); // non-contiguous [E,out,in]
         let (pv, sv, _) = quantize_with_mode(&gate_view, 32, 4, MODE_MXFP4).expect("view quant");
         let dv = dequantize_with_mode(&pv, &sv, None, 32, 4, MODE_MXFP4)
@@ -640,7 +665,7 @@ mod mxfp4_3d_expert_triage {
 
         // ---- (3) per-expert 2-D loop (the proposed fix) ----
         let mut max_rel_2d = 0.0f32;
-        let expert_slices = mlx_rs::ops::split(&w3, e, 0).expect("split experts"); // E × [1,out,in]
+        let expert_slices = mlx_rs::ops::split_equal(&w3, e, 0).expect("split experts"); // E × [1,out,in]
         for slice in &expert_slices {
             let tile = slice.reshape(&[out, inf]).unwrap();
             tile.eval().unwrap();

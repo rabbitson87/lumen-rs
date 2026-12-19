@@ -787,7 +787,9 @@ fn the_forward_pass_runs_on_a_thread_that_did_not_load_the_model() {
         .collect();
     let expected = host_f32(&want["logits_full"]);
     let vocab = model.config().vocab_size;
+    let model = crate::Handoff::new(model);
     let got = std::thread::spawn(move || {
+        let model = model.into_inner();
         f32_kv(|| {
             let mut cache = model.make_cache();
             host_f32(
@@ -1229,7 +1231,7 @@ fn verify_cost_against_a_single_step() {
         let flat = mlx_rs::ops::reshape(l, &[-1]).unwrap();
         let a = mlx_rs::ops::indexing::argmax_axis(&flat, 0, false).unwrap();
         a.eval().unwrap();
-        a.item::<u32>()
+        a.item_cast::<u32>()
     };
     let mut next = argmax(
         &model
@@ -1324,7 +1326,7 @@ fn speculative_rounds_against_plain_steps_per_token() {
         let flat = mlx_rs::ops::reshape(l, &[-1]).unwrap();
         let a = mlx_rs::ops::indexing::argmax_axis(&flat, 0, false).unwrap();
         a.eval().unwrap();
-        a.item::<u32>()
+        a.item_cast::<u32>()
     };
     let mut cache = model.make_cache();
     let logits = model.forward(&ids, &mut cache, true).unwrap();

@@ -417,10 +417,10 @@ pub mod imp {
                 .map(|v| v == "1")
                 .unwrap_or(false);
             let x = if concat_he {
-                mlx_rs::ops::concatenate_axis(&[last_hidden_state, trunk_embed_of_last], -1)
+                mlx_rs::ops::concatenate(&[last_hidden_state, trunk_embed_of_last], -1)
                     .context("draft_step: concat(last_hidden, target_embed)")?
             } else {
-                mlx_rs::ops::concatenate_axis(&[trunk_embed_of_last, last_hidden_state], -1)
+                mlx_rs::ops::concatenate(&[trunk_embed_of_last, last_hidden_state], -1)
                     .context("draft_step: concat(target_embed, last_hidden)")?
             };
             // pre_projection.weight is [out=drafter_hidden, in=2*backbone_hidden].
@@ -464,7 +464,7 @@ pub mod imp {
             // 1024-dimensional subspace of the trunk's lm_head — collapsed
             // to a small set of "default" tokens (1595, 1852, 1902, 2889
             // attractor), producing 0% acceptance regardless of input.
-            let h_drafter_space = mlx_rs::fast::rms_norm(&h, &self.final_norm, eps)
+            let h_drafter_space = mlx_rs::fast::rms_norm(&h, Some(&self.final_norm), eps)
                 .context("draft_step: model.norm")?;
             let post_w_t = mlx_rs::ops::transpose(&self.post_projection)
                 .context("draft_step: transpose(post_projection)")?;
@@ -514,7 +514,7 @@ pub mod imp {
 
             // (a) input_layernorm → q_proj
             let residual = h.clone();
-            let h_in = mlx_rs::fast::rms_norm(h, &lw.input_layernorm, eps)
+            let h_in = mlx_rs::fast::rms_norm(h, Some(&lw.input_layernorm), eps)
                 .context("draft_layer: input_layernorm")?;
             let q_w_t = mlx_rs::ops::transpose(&lw.attn.q_proj)
                 .context("draft_layer: transpose(q_proj)")?;
@@ -524,7 +524,7 @@ pub mod imp {
             // (b) reshape Q to [B, 1, H, head_dim] then transpose to [B, H, 1, head_dim]
             let q_4d = mlx_rs::ops::reshape(&q_flat, &[1, 1, n_heads, head_dim])
                 .context("draft_layer: reshape Q to 4D")?;
-            let q_n = mlx_rs::fast::rms_norm(&q_4d, &lw.attn.q_norm, eps)
+            let q_n = mlx_rs::fast::rms_norm(&q_4d, Some(&lw.attn.q_norm), eps)
                 .context("draft_layer: q_norm")?;
             let q_t = mlx_rs::ops::transpose_axes(&q_n, &[0, 2, 1, 3])
                 .context("draft_layer: transpose Q for SDPA")?;
@@ -584,14 +584,15 @@ pub mod imp {
                 mlx_rs::ops::matmul(&attn_flat, &o_w_t).context("draft_layer: o_proj matmul")?;
 
             // (f) post_attention_layernorm + residual
-            let post_attn_n = mlx_rs::fast::rms_norm(&attn_out, &lw.post_attention_layernorm, eps)
-                .context("draft_layer: post_attention_layernorm")?;
+            let post_attn_n =
+                mlx_rs::fast::rms_norm(&attn_out, Some(&lw.post_attention_layernorm), eps)
+                    .context("draft_layer: post_attention_layernorm")?;
             let h = mlx_rs::ops::add(&residual, &post_attn_n)
                 .context("draft_layer: +residual (attn)")?;
             let residual = h.clone();
 
             // (g) Dense MLP (pre_ff_norm → gate/up GeGLU → down → post_ff_norm)
-            let h_n2 = mlx_rs::fast::rms_norm(&h, &lw.pre_feedforward_layernorm, eps)
+            let h_n2 = mlx_rs::fast::rms_norm(&h, Some(&lw.pre_feedforward_layernorm), eps)
                 .context("draft_layer: pre_feedforward_layernorm")?;
             let gate_w_t = mlx_rs::ops::transpose(&lw.mlp.gate_proj)
                 .context("draft_layer: transpose(gate_proj)")?;
@@ -635,7 +636,7 @@ pub mod imp {
                 mlx_rs::ops::multiply(&gelu_g, &up).context("draft_layer: gelu * up")?;
             let down =
                 mlx_rs::ops::matmul(&activated, &down_w_t).context("draft_layer: down matmul")?;
-            let mlp_out = mlx_rs::fast::rms_norm(&down, &lw.post_feedforward_layernorm, eps)
+            let mlp_out = mlx_rs::fast::rms_norm(&down, Some(&lw.post_feedforward_layernorm), eps)
                 .context("draft_layer: post_feedforward_layernorm")?;
 
             // (h) +residual, ×layer_scalar

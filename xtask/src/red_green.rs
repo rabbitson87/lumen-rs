@@ -1652,10 +1652,10 @@ static DEFECTS: &[Defect] = &[
                   silence instead of guarding the window clamp",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/native_attention.rs",
-            find: r#"            let window_mask = linds
-                .lt_device(&rinds_plus_w, &stream)"#,
-            replace: r#"            let window_mask = linds
-                .ge_device(&rinds_plus_w, &stream)"#,
+            find: r#"                let window_mask = linds
+                    .lt(&rinds_plus_w)"#,
+            replace: r#"                let window_mask = linds
+                    .ge(&rinds_plus_w)"#,
         }],
         guards: &[
             mlx("native_attention::parity_tests::causal_mask_prefill_window_truncates_past_window"),
@@ -1699,10 +1699,11 @@ static DEFECTS: &[Defect] = &[
     Defect {
         name: "short-sliding-query-loses-window",
         symptom: "Gemma 4 sent every multi-token sliding-layer query to the \
-                  windowed kernel, but MLX routes 2-8 rows to sdpa_vector, which \
-                  drops the window; with the rotating cache's window-1+L keys, \
-                  query i saw i keys from before its window (final prefill \
-                  chunks of 2-8 tokens, MTP verify, short extends)",
+                  windowed kernel, but MLX up to v0.32.4 routes 2-8 rows to \
+                  sdpa_vector, which drops the window (v0.32.5 added it); with \
+                  the rotating cache's window-1+L keys, query i saw i keys from \
+                  before its window (final prefill chunks of 2-8 tokens, MTP \
+                  verify, short extends)",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "        query_len > 8 && matches!(head_dim, 64 | 80 | 128 | 256)",
@@ -3292,11 +3293,11 @@ static DEFECTS: &[Defect] = &[
     },
     Defect {
         name: "inkling2-vision-tower-runs-in-float32",
-        symptom: "the vision tower's adapter used mlx-rs's `nn::gelu`, which writes its constants as float32 arrays and so turns a bfloat16 activation into float32: on the checkpoint's bfloat16 weights the whole tower ran in float32 after the first MLP, the features came out `Float32` and sat farther from the reference's bfloat16 run (cosine 0.99974 against 0.99988); a float32 replica cannot see it",
+        symptom: "the vision tower's gelu wrote its constants as float32 arrays (mlx-rs's `nn::gelu` did until 0.34), which turns a bfloat16 activation into float32: on the checkpoint's bfloat16 weights the whole tower ran in float32 after the first MLP, the features came out `Float32` and sat farther from the reference's bfloat16 run (cosine 0.99974 against 0.99988); a float32 replica cannot see it",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/inkling2/vision.rs",
-            find: "Ok(mlx_rs::ops::matmul(gelu(&projected)?, &self.proj_out_t)?)",
-            replace: "Ok(mlx_rs::ops::matmul(mlx_rs::nn::gelu(&projected)?, &self.proj_out_t)?) // defect: promotes bfloat16",
+            find: "let constant = |v: f32| -> Result<Array> { Ok(Array::from_f32(v).as_dtype(dtype)?) };",
+            replace: "let constant = |v: f32| -> Result<Array> { let _ = dtype; Ok(Array::from_f32(v)) }; // defect: float32 constants promote bfloat16",
         }],
         guards: &[mlx(
             "inkling2::vision_tests::a_bfloat16_tower_stays_bfloat16_to_the_end",
@@ -3450,9 +3451,9 @@ static DEFECTS: &[Defect] = &[
         name: "inkling2-reply-ignores-the-context-room",
         symptom: "a reply was bounded by what the client asked for and nothing else, and a `max_tokens` of 0 (the server's \"until the model ends its turn\") was an empty reply: a long reply grew the caches past the context the model has, and an unbounded setting answered with nothing",
         revert: &[Mutation {
-            path: "crates/lumen-mlx/src/inkling2/backend.rs",
-            find: "let room = max_context.saturating_sub(prompt_len);",
-            replace: "let room = { let _ = (max_context, prompt_len); usize::MAX }; // defect: the context's room is not counted",
+            path: "crates/lumen-core/src/context.rs",
+            find: "let room = self.0.saturating_sub(prompt);",
+            replace: "let room = { let _ = (self.0, prompt); usize::MAX }; // defect: the context's room is not counted",
         }],
         guards: &[mlx(
             "inkling2::backend::tests::a_reply_is_bounded_by_what_the_context_has_room_for_and_zero_is_that_room",
@@ -4765,6 +4766,69 @@ static DEFECTS: &[Defect] = &[
         }],
         guards: &[mlx(
             "inkling2::loop_kernel::tests::the_down_kernel_leaves_the_other_shapes_to_the_matmul",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "native-qmv-bf16-quad-sums-in-bf16",
+        symptom: "the bf16 activation helper of the routed-expert matvec kernels added each group of four activations with a bf16 rounding after every add, where MLX's `load_vector` has summed them in f32 since v0.32.5 (#4516), so the correction term, and with it the expert's output, differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_qmv.rs",
+            find: "        sum += a + b + c + d;",
+            replace: "        sum += RB(RB(RB(a + b) + c) + d); // defect: each add rounded to bf16",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::the_expert_kernels_equal_the_composed_experts_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "moe-decode-shared-gate-runs-as-qmv",
+        symptom: "the shared expert's gate was read four values a lane in blocks of 128, the order MLX ran a one-row matvec in before v0.32.5, where it now runs `qmv_fast` (eight a lane, blocks of 256) for a width that `qmv_fast` takes, so the gate's logit differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe_decode.rs",
+            find: "        constexpr int BLOCKS = H / 256;\n        const device uint8_t* wr = (const device uint8_t*)sw;\n        for (int blk = 0; blk < BLOCKS; ++blk) {\n            float x_thread[8];\n            const float sum = load_vector8<8>(x + blk * 256 + lane * 8, x_thread);\n            const int scale_at = blk * 4 + lane / 8;\n            const float s = ss[scale_at];\n            const float b = sb[scale_at];\n            result += qdot8<8>(wr + blk * 256 + lane * 8, x_thread, s, b, sum);",
+            replace: "        constexpr int BLOCKS = H / 128; // defect: qmv, not qmv_fast\n        const device uint8_t* wr = (const device uint8_t*)sw;\n        for (int blk = 0; blk < BLOCKS; ++blk) {\n            float x_thread[4];\n            const float sum = load_vector8<4>(x + blk * 128 + lane * 4, x_thread);\n            const int scale_at = blk * 2 + lane / 16;\n            const float s = ss[scale_at];\n            const float b = sb[scale_at];\n            result += qdot8<4>(wr + blk * 128 + lane * 4, x_thread, s, b, sum);",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::the_router_and_block_equal_the_composed_ones_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "native-qmv-serves-the-rows-mlx-runs-as-qmv-mma",
+        symptom: "the quantized matvec kernels took three to sixteen rows of a large layer, which MLX runs as the matrix-fragment `qmv_mma` kernel (v0.32.5), whose sums are in another order than any matvec's, so a pass of a few rows differed from MLX's own op in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_qmv.rs",
+            find: "            || self.runs_qmv_mma(vectors, inputs, outputs)\n",
+            replace: "            || (false && self.runs_qmv_mma(vectors, inputs, outputs)) // defect: qmv_mma rows are served\n",
+        }],
+        guards: &[mlx("native_qmv::tests::the_gpu_rule_is_mlx_dispatch")],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-never-splits-the-rows",
+        symptom: "the loop message down kernel added the rows of a narrow product in one simdgroup, where MLX's gemv_t (v0.32.5) splits them four ways from 256 inputs when the product would launch fewer than 128 simdgroups, so the first matmul's product differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "    if inputs >= 256 && outputs < 1024 && simdgroups < 128 {",
+            replace: "    if false && inputs >= 256 && outputs < 1024 && simdgroups < 128 { // defect: the rows are never split",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-takes-a-product-mlx-splits-four-ways",
+        symptom: "the loop message gate kernel took a rank of 256 or more for a narrow hidden width, where MLX's gemv_t splits the rows four ways (v0.32.5) and adds in an order the kernel does not, so the gain differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "    if rank >= 256 && hidden < 512 {\n        return false;\n    }\n",
+            replace: "    if false && rank >= 256 && hidden < 512 { // defect: the split product is served\n        return false;\n    }\n",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_leaves_the_other_shapes_to_the_three_launches",
         )],
         ..PLAIN
     },
@@ -6270,8 +6334,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "the sink column of the explicit-scores attention was a zero logit instead of the layer's own, so the sink took the wrong share of every softmax over a quantized global cache",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/inkling2/quant_attention.rs",
-            find: "concatenate_axis(&[sink_logit, &scores], -1)?;",
-            replace: "concatenate_axis(&[&mlx_rs::ops::zeros_like(sink_logit)?, &scores], -1)?; // defect: sink logit lost",
+            find: "concatenate(&[sink_logit, &scores], -1)?;",
+            replace: "concatenate(&[&mlx_rs::ops::zeros_like(sink_logit)?, &scores], -1)?; // defect: sink logit lost",
         }],
         guards: &[mlx(
             "inkling2::quant_attention::tests::the_sink_takes_its_share_of_the_softmax",
@@ -6425,8 +6489,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "an mlx-vlm checkpoint keeps the gate and up experts apart; the loader reads one `w13` whose rows alternate gate, up, gate, up. Joined one half after the other, every expert multiplied the wrong rows: the model loaded and produced words with no sense",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/inkling2/layout.rs",
-            find: "let stacked = mlx_rs::ops::stack_axis(&[a, b], rows_axis + 1)?;",
-            replace: "let stacked = mlx_rs::ops::concatenate_axis(&[a, b], rows_axis)?; // defect: one half after the other",
+            find: "let stacked = mlx_rs::ops::stack(&[a, b], rows_axis + 1)?;",
+            replace: "let stacked = mlx_rs::ops::concatenate(&[a, b], rows_axis)?; // defect: one half after the other",
         }],
         guards: &[
             mlx("inkling2::layout::tests::interleaving_puts_a_row_of_each_half_in_turn"),

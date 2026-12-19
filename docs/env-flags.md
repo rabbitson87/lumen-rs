@@ -989,7 +989,7 @@ Run a single-token decode step's routed and shared experts in two Metal kernels
  layouts keep the composed ops.
 
  Bit-identical to the composed ops: the kernels run MLX's own quantized matvec arithmetic
- (its lane partition, `load_vector`'s division and bf16 quad sum, `qdot`'s expression),
+ (its lane partition, `load_vector`'s division and quad sum, `qdot`'s expression),
  round to bf16 where the composed block does, and add the eight routed outputs in the
  composed reduction's order. An `Optimization` flag. Default on; `=0` restores the
  composed ops.

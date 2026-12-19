@@ -48,9 +48,11 @@ pub mod gemma4_tool_syntax;
 mod gemma4_tools;
 pub mod gemma4_vision;
 pub mod grammar;
+mod handoff;
 /// `inkling2_loop` checkpoint parsing: config, shard headers, manifest, quantization. Ungated, no MLX.
 pub mod inkling2;
 mod jinja_chat;
+pub use handoff::Handoff;
 mod output_counter;
 pub use output_counter::with_output_counter;
 #[doc(hidden)]
@@ -90,8 +92,8 @@ pub mod kv_quant;
 #[cfg(feature = "mlx-native")]
 pub mod metal_memory {
     pub use mlx_rs::memory::{
-        clear_cache, get_active_memory, get_cache_memory, get_peak_memory, set_cache_limit,
-        set_memory_limit, set_wired_limit,
+        active_memory as get_active_memory, cache_memory as get_cache_memory, clear_cache,
+        peak_memory as get_peak_memory, set_cache_limit, set_memory_limit, set_wired_limit,
     };
 
     /// The MLX memory limit in force (what the server or an embedder last set), read by setting

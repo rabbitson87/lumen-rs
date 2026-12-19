@@ -90,13 +90,25 @@ fn main() -> Result<()> {
     let (out_dim, in_dim, gs, bits) = (17408, 5120, 64, 4);
     let w = mlx_rs::random::normal::<f32>(&[out_dim, in_dim], None, None, None)?
         .as_dtype(Dtype::Bfloat16)?;
-    let (wq, scales, biases) = mlx_rs::ops::quantize(&w, gs, bits)?;
+    let options = mlx_rs::ops::QuantizeOptions {
+        group_size: Some(gs),
+        bits: Some(bits),
+        ..Default::default()
+    };
+    let (wq, scales, biases) = mlx_rs::ops::quantize(&w, options)?;
+    let biases = biases.ok_or_else(|| anyhow!("affine quantization returned no biases"))?;
     let x2d =
         mlx_rs::random::normal::<f32>(&[1, in_dim], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
     let x1d = x2d.reshape(&[in_dim])?;
 
     // Reference: mlx quantized_matmul (x[1,in] @ Wᵀ → [1,out]).
-    let y_ref = mlx_rs::ops::quantized_matmul(&x2d, &wq, &scales, Some(&biases), true, gs, bits)?
+    let qmm = mlx_rs::ops::QuantizedMatmulOptions {
+        transpose: true,
+        group_size: Some(gs),
+        bits: Some(bits),
+        ..Default::default()
+    };
+    let y_ref = mlx_rs::ops::quantized_matmul(&x2d, &wq, &scales, Some(&biases), qmm)?
         .reshape(&[out_dim])?
         .as_dtype(Dtype::Float32)?;
     y_ref.eval()?;
@@ -112,8 +124,8 @@ fn main() -> Result<()> {
     let ref_abs = y_ref.abs()?.max(None)?;
     max_abs.eval()?;
     ref_abs.eval()?;
-    let m = max_abs.item::<f32>();
-    let r = ref_abs.item::<f32>();
+    let m = max_abs.item_cast::<f32>();
+    let r = ref_abs.item_cast::<f32>();
     let rel = if r > 0.0 { m / r } else { m };
     println!("=== M1 affine4 QMV custom-kernel parity ===");
     println!("shape: out={out_dim} in={in_dim} gs={gs}");

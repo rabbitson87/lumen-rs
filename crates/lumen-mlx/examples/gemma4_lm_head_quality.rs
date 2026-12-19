@@ -254,7 +254,7 @@ mod imp {
         let bits = |a: &Array| a.view_dtype(Dtype::Uint16);
         let same = mlx_rs::ops::array_eq(bits(&served)?, bits(&ours)?, false)?;
         same.eval()?;
-        if !same.item::<bool>() {
+        if !same.item_cast::<bool>() {
             bail!(
                 "the head on forward_hidden's states differs from the logits forward serves: \
                  the harness would not be scoring the production path"

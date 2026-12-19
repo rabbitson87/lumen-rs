@@ -28,7 +28,7 @@ fn argmax(logits: &mlx_rs::Array) -> Result<u32> {
     let flat = mlx_rs::ops::reshape(logits, &[-1])?;
     let idx = mlx_rs::ops::indexing::argmax_axis(&flat, 0, false)?;
     idx.eval()?;
-    Ok(idx.item::<u32>())
+    Ok(idx.item_cast::<u32>())
 }
 
 fn main() -> Result<()> {

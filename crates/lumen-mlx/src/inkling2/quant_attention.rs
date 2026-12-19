@@ -49,8 +49,13 @@ pub(super) fn quantized_sink_attention(
         explicit_scores(q, k, v, spec, rel, sink, scale)
     } else {
         let QuantSpec { bits, group_size } = spec;
-        let keys = mlx_rs::ops::dequantize(&k.0, &k.1, &k.2, group_size, bits)?;
-        let values = mlx_rs::ops::dequantize(&v.0, &v.1, &v.2, group_size, bits)?;
+        let options = mlx_rs::ops::DequantizeOptions {
+            group_size: Some(group_size),
+            bits: Some(bits),
+            ..Default::default()
+        };
+        let keys = mlx_rs::ops::dequantize(&k.0, &k.1, &k.2, options)?;
+        let values = mlx_rs::ops::dequantize(&v.0, &v.1, &v.2, options)?;
         masked_attention(q, &keys, &values, rel, sink, scale, 0)
     }
 }
@@ -131,7 +136,7 @@ fn explicit_scores(
         outs.remove(0)
     } else {
         let parts: Vec<&Array> = outs.iter().collect();
-        mlx_rs::ops::concatenate_axis(&parts, 3)?
+        mlx_rs::ops::concatenate(&parts, 3)?
     };
     Ok(mlx_rs::ops::reshape(&out, &[b, hq, length, d])?)
 }
@@ -148,18 +153,17 @@ fn one_pass(
     spec: QuantSpec,
 ) -> Result<Array> {
     let QuantSpec { bits, group_size } = spec;
+    let options = |transpose| mlx_rs::ops::QuantizedMatmulOptions {
+        transpose,
+        group_size: Some(group_size),
+        bits: Some(bits),
+        ..Default::default()
+    };
     let s = key_mask.shape()[4];
-    let scores = mlx_rs::ops::quantized_matmul(
-        queries,
-        &keys.0,
-        &keys.1,
-        Some(&keys.2),
-        true,
-        group_size,
-        bits,
-    )?;
+    let scores =
+        mlx_rs::ops::quantized_matmul(queries, &keys.0, &keys.1, Some(&keys.2), options(true))?;
     let scores = mlx_rs::ops::add(&scores, key_mask)?;
-    let with_sink = mlx_rs::ops::concatenate_axis(&[sink_logit, &scores], -1)?;
+    let with_sink = mlx_rs::ops::concatenate(&[sink_logit, &scores], -1)?;
     let probs = mlx_rs::ops::softmax_axis(&with_sink, -1, Some(true))?;
     // The sink's column has taken its share; it has no value to read.
     let probs = probs.try_index((.., .., .., .., 1..=s))?;
@@ -168,9 +172,7 @@ fn one_pass(
         &values.0,
         &values.1,
         Some(&values.2),
-        false,
-        group_size,
-        bits,
+        options(false),
     )?)
 }
 
@@ -208,13 +210,20 @@ mod tests {
     }
 
     fn case(keys: i32, length: i32, band: i32, spec: QuantSpec, dtype: Dtype) -> Case {
-        let quantize = |a: &Array| mlx_rs::ops::quantize(a, spec.group_size, spec.bits).unwrap();
+        let quantize = |a: &Array| {
+            crate::native_quant::quantize_affine(a, spec.group_size, spec.bits).unwrap()
+        };
         let (k, v) = (
             quantize(&normal(&[1, HKV, keys, D], 1, dtype)),
             quantize(&normal(&[1, HKV, keys, D], 2, dtype)),
         );
         let dequantize = |t: &Quantized| {
-            mlx_rs::ops::dequantize(&t.0, &t.1, &t.2, spec.group_size, spec.bits).unwrap()
+            let options = mlx_rs::ops::DequantizeOptions {
+                group_size: Some(spec.group_size),
+                bits: Some(spec.bits),
+                ..Default::default()
+            };
+            mlx_rs::ops::dequantize(&t.0, &t.1, &t.2, options).unwrap()
         };
         Case {
             q: normal(&[1, HQ, length, D], 3, dtype),

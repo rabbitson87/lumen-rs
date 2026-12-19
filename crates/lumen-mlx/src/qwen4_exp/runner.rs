@@ -1160,7 +1160,7 @@ impl Qwen4ExpRunner {
         let flat = mlx_rs::ops::reshape(logits, &[-1])?;
         let idx = mlx_rs::ops::indexing::argmax_axis(&flat, 0, false)?;
         idx.eval().context("qwen4_exp: argmax")?;
-        Ok(idx.item::<u32>())
+        Ok(idx.item_cast::<u32>())
     }
 
     fn seq(&mut self, seq_id: u64, what: &str) -> Result<&mut Seq> {

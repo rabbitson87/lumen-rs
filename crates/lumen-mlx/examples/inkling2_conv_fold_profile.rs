@@ -109,7 +109,7 @@ fn static_conv(
 ) -> std::result::Result<(Array, Array), Exception> {
     let xf = x.as_dtype(Dtype::Float32)?;
     let length = xf.shape()[1];
-    let xp = mlx_rs::ops::concatenate_axis(&[state, &xf], 1)?;
+    let xp = mlx_rs::ops::concatenate(&[state, &xf], 1)?;
     let mut out: Option<Array> = None;
     for j in 0..TAPS {
         let wj = w.try_index((.., j))?;

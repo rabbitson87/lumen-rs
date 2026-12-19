@@ -49,7 +49,7 @@ fn quant(shape: &[i32], bits: i32) -> Result<Quant> {
 }
 
 fn stack(parts: &[&Array], axis: i32) -> Result<Array> {
-    let a = mlx_rs::ops::concatenate_axis(parts, axis)?;
+    let a = mlx_rs::ops::concatenate(parts, axis)?;
     a.eval()?;
     Ok(a)
 }

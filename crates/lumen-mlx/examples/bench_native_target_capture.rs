@@ -139,7 +139,7 @@ fn main() -> anyhow::Result<()> {
         // Quick numerical health check: the post-MLP residual should not be
         // all-zero (would indicate a broken hook) and should not contain
         // NaN/Inf. Use max(abs(.)) which is a single reduce.
-        let max_abs = ops::abs(h)?.max(None)?.item::<f32>();
+        let max_abs = ops::abs(h)?.max(None)?.item_cast::<f32>();
         let dtype_str = format!("{:?}", h.dtype());
         println!(
             "  captured[{i}] layer={lid:2} shape={shape:?} dtype={dtype_str} max|.|={max_abs:.3}"
@@ -161,7 +161,7 @@ fn main() -> anyhow::Result<()> {
 
     // ── Concat-along-channel sanity (matches Python's `mx.concatenate(states, -1)`)
     let cap_refs: Vec<&mlx_rs::Array> = captured.iter().collect();
-    let concat = ops::concatenate_axis(cap_refs.as_slice(), -1)
+    let concat = ops::concatenate(cap_refs.as_slice(), -1)
         .context("concatenate_axis(captured, -1) failed")?;
     concat.eval()?;
     let cs = concat.shape();

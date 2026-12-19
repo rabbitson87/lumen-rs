@@ -369,7 +369,7 @@ mod imp {
         /// layouts keep the composed ops.
         ///
         /// Bit-identical to the composed ops: the kernels run MLX's own quantized matvec arithmetic
-        /// (its lane partition, `load_vector`'s division and bf16 quad sum, `qdot`'s expression),
+        /// (its lane partition, `load_vector`'s division and quad sum, `qdot`'s expression),
         /// round to bf16 where the composed block does, and add the eight routed outputs in the
         /// composed reduction's order. An `Optimization` flag. Default on; `=0` restores the
         /// composed ops.
@@ -1276,14 +1276,13 @@ mod imp {
     /// in/group]` — each output row is packed independently, so row-concat is
     /// exact. The fused QMV output `[.., 2*interm]` splits back to (gate, up).
     fn fuse_gate_up(gate: &ResolvedLinear, up: &ResolvedLinear) -> Result<ResolvedLinear> {
-        let weight = mlx_rs::ops::concatenate_axis(&[&gate.weight, &up.weight], 0)
+        let weight = mlx_rs::ops::concatenate(&[&gate.weight, &up.weight], 0)
             .context("fuse_gate_up: concat weight")?;
-        let scales = mlx_rs::ops::concatenate_axis(&[&gate.scales, &up.scales], 0)
+        let scales = mlx_rs::ops::concatenate(&[&gate.scales, &up.scales], 0)
             .context("fuse_gate_up: concat scales")?;
         let biases = match (&gate.biases, &up.biases) {
             (Some(gb), Some(ub)) => Some(
-                mlx_rs::ops::concatenate_axis(&[gb, ub], 0)
-                    .context("fuse_gate_up: concat biases")?,
+                mlx_rs::ops::concatenate(&[gb, ub], 0).context("fuse_gate_up: concat biases")?,
             ),
             (None, None) => None,
             _ => return Err(anyhow!("fuse_gate_up: gate/up biases presence mismatch")),
@@ -1309,7 +1308,7 @@ mod imp {
     /// separate tensors are free to go once the caller drops them.
     fn fuse_expert_gate_up(gate: &ExpertTensors, up: &ExpertTensors) -> Result<ExpertTensors> {
         let stack = |g: &Array, u: &Array, what: &str| -> Result<Array> {
-            let stacked = mlx_rs::ops::concatenate_axis(&[g, u], 1)
+            let stacked = mlx_rs::ops::concatenate(&[g, u], 1)
                 .with_context(|| format!("fuse_expert_gate_up: concat {what}"))?;
             stacked
                 .eval()
@@ -1992,7 +1991,7 @@ mod imp {
         let hidden = x.shape()[x.ndim() - 1];
         let tiled = if width > hidden {
             let copies = vec![x; ((width + hidden - 1) / hidden) as usize];
-            mlx_rs::ops::concatenate_axis(&copies, -1)
+            mlx_rs::ops::concatenate(&copies, -1)
                 .context("probe attn_proj: tile the layer input")?
         } else {
             x.clone()
@@ -2099,7 +2098,7 @@ mod imp {
             ss.push(s);
             bs.push(b);
         }
-        let whole = |parts: &[Array]| mlx_rs::ops::concatenate_axis(parts, 0);
+        let whole = |parts: &[Array]| mlx_rs::ops::concatenate(parts, 0);
         let (weight, scales, biases) = (whole(&ws)?, whole(&ss)?, whole(&bs)?);
         mlx_rs::transforms::eval([&weight, &scales, &biases])
             .context("coarse lm_head: join the slabs")?;
@@ -2763,8 +2762,17 @@ mod imp {
             let (gs, bits) = (cache.group_size(), cache.bits());
             let attn_out = if causal {
                 let dequantize = |t: &(Array, Array, Array)| {
-                    mlx_rs::ops::dequantize(&t.0, &t.1, &t.2, gs, bits)
-                        .context("layer_full_attn_forward_quant: dequantize")
+                    mlx_rs::ops::dequantize(
+                        &t.0,
+                        &t.1,
+                        &t.2,
+                        mlx_rs::ops::DequantizeOptions {
+                            group_size: Some(gs),
+                            bits: Some(bits),
+                            ..Default::default()
+                        },
+                    )
+                    .context("layer_full_attn_forward_quant: dequantize")
                 };
                 sdpa(&q, &dequantize(&kt)?, &dequantize(&vt)?, p.scale, true)?
             } else {
@@ -3010,7 +3018,7 @@ mod imp {
             //      the last axis into two halves (queries, gate).
             let q_4d = mlx_rs::ops::reshape(&q_proj, &[b, l, num_heads, head_dim * 2])
                 .context("layer_full_attn_forward: reshape q_proj failed")?;
-            let parts = mlx_rs::ops::split(&q_4d, 2, -1)
+            let parts = mlx_rs::ops::split_equal(&q_4d, 2, -1)
                 .context("layer_full_attn_forward: split q_proj failed")?;
             if parts.len() != 2 {
                 return Err(anyhow!(
@@ -3206,7 +3214,7 @@ mod imp {
                 )?);
             }
             let refs: Vec<&Array> = attn_parts.iter().collect();
-            let attn_stacked = mlx_rs::ops::concatenate_axis(&refs, 0)
+            let attn_stacked = mlx_rs::ops::concatenate(&refs, 0)
                 .context("layer_full_attn_forward_batch: stack attn outputs failed")?;
             self.full_attn_finish(
                 &attn_stacked,
@@ -3375,7 +3383,7 @@ mod imp {
                         &_conv_state_owned
                     }
                 };
-                let conv_input = mlx_rs::ops::concatenate_axis(&[conv_state, &mixed_qkv], 1)
+                let conv_input = mlx_rs::ops::concatenate(&[conv_state, &mixed_qkv], 1)
                     .context("probe: concat conv_input failed")?;
                 let new_conv_state = {
                     use mlx_rs::ops::indexing::TryIndexOp;
@@ -3440,7 +3448,7 @@ mod imp {
                     // kernel does not read it, so it is computed only if a rollback asks for it.
                     let window = if self.ssm_capture_enabled() {
                         Some(
-                            mlx_rs::ops::concatenate_axis(&[conv_state, &mixed_qkv], 1)
+                            mlx_rs::ops::concatenate(&[conv_state, &mixed_qkv], 1)
                                 .context("prework: the window a rollback reads")?,
                         )
                     } else {
@@ -3513,7 +3521,7 @@ mod imp {
                     }
                 };
                 let _ = (key_dim, value_dim); // kept for documentation alignment
-                let conv_input = mlx_rs::ops::concatenate_axis(&[conv_state, &mixed_qkv], 1)
+                let conv_input = mlx_rs::ops::concatenate(&[conv_state, &mixed_qkv], 1)
                     .context("layer_linear_attn_forward: concat conv_input failed")?;
                 let total_len = s + n_keep;
                 // Layer-A: decode regime (s=1) reuses cached keep_indices_decode.
@@ -3549,7 +3557,7 @@ mod imp {
                 // q_scaled/k_scaled/v_post directly; bypasses the conv+norm blocks.
                 let (q_scaled, k_scaled, v_post) = if ablate.gdn_conv {
                     let parts =
-                        mlx_rs::ops::split_sections(&mixed_qkv, &[key_dim, 2 * key_dim], -1)?;
+                        mlx_rs::ops::split_at_indices(&mixed_qkv, &[key_dim, 2 * key_dim], -1)?;
                     (
                         mlx_rs::ops::reshape(&parts[0], &[b, s, nk, dn])?,
                         mlx_rs::ops::reshape(&parts[1], &[b, s, nk, dn])?,
@@ -3602,7 +3610,7 @@ mod imp {
                     let conv_out = mlx_rs::nn::silu(&conv_raw)
                         .context("layer_linear_attn_forward: silu(conv1d) failed")?;
                     let conv_parts =
-                        mlx_rs::ops::split_sections(&conv_out, &[key_dim, 2 * key_dim], -1)
+                        mlx_rs::ops::split_at_indices(&conv_out, &[key_dim, 2 * key_dim], -1)
                             .context("layer_linear_attn_forward: split conv_out failed")?;
                     if conv_parts.len() != 3 {
                         return Err(anyhow!(
@@ -3634,13 +3642,13 @@ mod imp {
                             // Bit-identical: rms_norm(x, ones*s) = rms_norm(x, ones) * s.
                             let q_scaled = mlx_rs::fast::rms_norm(
                                 &q_post,
-                                &self.linear_attn_constants.scaled_w_q_dn,
+                                Some(&self.linear_attn_constants.scaled_w_q_dn),
                                 1e-6,
                             )
                             .context("layer_linear_attn_forward: rms_norm(q, scaled_w) failed")?;
                             let k_scaled = mlx_rs::fast::rms_norm(
                                 &k_post,
-                                &self.linear_attn_constants.scaled_w_k_dn,
+                                Some(&self.linear_attn_constants.scaled_w_k_dn),
                                 1e-6,
                             )
                             .context("layer_linear_attn_forward: rms_norm(k, scaled_w) failed")?;
@@ -3650,9 +3658,9 @@ mod imp {
                             (q_scaled.clone(), k_scaled.clone(), q_scaled, k_scaled)
                         } else {
                             let ones_w = &self.linear_attn_constants.ones_w_dn;
-                            let q_n = mlx_rs::fast::rms_norm(&q_post, ones_w, 1e-6)
+                            let q_n = mlx_rs::fast::rms_norm(&q_post, Some(ones_w), 1e-6)
                                 .context("layer_linear_attn_forward: rms_norm(q, cached) failed")?;
-                            let k_n = mlx_rs::fast::rms_norm(&k_post, ones_w, 1e-6)
+                            let k_n = mlx_rs::fast::rms_norm(&k_post, Some(ones_w), 1e-6)
                                 .context("layer_linear_attn_forward: rms_norm(k, cached) failed")?;
                             let q_scaled = mlx_rs::ops::multiply(
                                 &q_n,
@@ -3674,9 +3682,9 @@ mod imp {
                         let inv_scale = (dn as f32).powf(-0.5);
                         let ones_w = mlx_rs::ops::ones::<f32>(&[dn])
                             .context("layer_linear_attn_forward: ones weight failed")?;
-                        let q_n = mlx_rs::fast::rms_norm(&q_post, &ones_w, 1e-6)
+                        let q_n = mlx_rs::fast::rms_norm(&q_post, Some(&ones_w), 1e-6)
                             .context("layer_linear_attn_forward: rms_norm(q) failed")?;
-                        let k_n = mlx_rs::fast::rms_norm(&k_post, &ones_w, 1e-6)
+                        let k_n = mlx_rs::fast::rms_norm(&k_post, Some(&ones_w), 1e-6)
                             .context("layer_linear_attn_forward: rms_norm(k) failed")?;
                         let scale_q = Array::from_f32(inv_scale * inv_scale);
                         let scale_k = Array::from_f32(inv_scale);
@@ -3813,7 +3821,7 @@ mod imp {
             // saves one dispatch/layer — the decode matvec is dispatch-bound).
             let (gate, up) = if let Some(gu) = &d.gate_up_proj {
                 let fused = gu.apply(x)?;
-                let parts = mlx_rs::ops::split(&fused, 2, -1)
+                let parts = mlx_rs::ops::split_equal(&fused, 2, -1)
                     .context("dense mlp: split fused gate_up failed")?;
                 let mut it = parts.into_iter();
                 let gate = it.next().expect("dense mlp: fused split[0] (gate)");
@@ -4550,7 +4558,7 @@ mod imp {
                             parts.push(a.clone());
                         }
                         let refs: Vec<&Array> = parts.iter().collect();
-                        let stacked = mlx_rs::ops::concatenate_axis(&refs, 0)
+                        let stacked = mlx_rs::ops::concatenate(&refs, 0)
                             .context("forward_decode_batch: stack linear state failed")?;
                         transient.set(slot, stacked)?;
                     }
@@ -4614,7 +4622,7 @@ mod imp {
                             });
                         }
                         let refs: Vec<&Array> = parts.iter().collect();
-                        mlx_rs::ops::concatenate_axis(&refs, 0)
+                        mlx_rs::ops::concatenate(&refs, 0)
                             .context("forward_decode_batch: stack TQ full-attn outputs failed")?
                     } else {
                         let mut layer_caches: Vec<&mut NativeLayerCache> = caches
@@ -4799,7 +4807,7 @@ mod imp {
                         })?;
                         let s_verify = spp.shape()[1] as usize; // K+1
                         // SSM state after `keep` tokens = spp[:, keep-1].
-                        let parts = mlx_rs::ops::split(spp, s_verify as i32, 1)
+                        let parts = mlx_rs::ops::split_equal(spp, s_verify as i32, 1)
                             .context("commit_captured: split state_per_pos")?;
                         let sslab = &parts[keep - 1]; // [b,1,nv,dv,dn]
                         let sh = sslab.shape();
@@ -5266,7 +5274,7 @@ mod imp {
             }
             let (rows, next_tokens) = match history.take_pending_for(pos) {
                 Some(p) => {
-                    let rows = mlx_rs::ops::concatenate_axis(&[&p.rows, &rows], 1)
+                    let rows = mlx_rs::ops::concatenate(&[&p.rows, &rows], 1)
                         .context("mtp prime: join the pending rows")?;
                     let mut next = p.tokens;
                     next.extend_from_slice(tokens);
@@ -5564,7 +5572,7 @@ mod imp {
             //     (for the next cycle's carry) + per-position SSM state. ===
             let lead = Array::from_slice(&[lead_token as i32], &[1]);
             let lazy_ids = if lazy {
-                let ids = mlx_rs::ops::concatenate_axis(&lazy_drafts, 0)
+                let ids = mlx_rs::ops::concatenate(&lazy_drafts, 0)
                     .context("mtp_step1: gather the lazy drafts")?;
                 // Start the drafter now: the GPU runs it while the verify graph is built.
                 if mtp_host_timing::get()
@@ -5582,8 +5590,9 @@ mod imp {
                 None
             };
             let verify_ids = match &lazy_ids {
-                Some(d) => mlx_rs::ops::concatenate_axis(&[&lead, d], 0)
-                    .context("mtp_step1: verify ids")?,
+                Some(d) => {
+                    mlx_rs::ops::concatenate(&[&lead, d], 0).context("mtp_step1: verify ids")?
+                }
                 None => {
                     let mut ids: Vec<i32> = Vec::with_capacity(1 + n_draft);
                     ids.push(lead_token as i32);

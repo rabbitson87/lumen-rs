@@ -46,8 +46,16 @@ mod imp {
     /// bias-free). `x`: `[.., in]` → `y`: `[.., out]`.
     pub fn qlinear(x: &Array, qw: &QuantLinear) -> Result<Array> {
         mlx_rs::ops::quantized_matmul(
-            x, &qw.weight, &qw.scales, &qw.biases, true, /* transpose: compute x @ Wᵀ */
-            GROUP_SIZE, BITS,
+            x,
+            &qw.weight,
+            &qw.scales,
+            &qw.biases,
+            mlx_rs::ops::QuantizedMatmulOptions {
+                transpose: true, // compute x @ Wᵀ
+                group_size: Some(GROUP_SIZE),
+                bits: Some(BITS),
+                ..Default::default()
+            },
         )
         .context("qlinear: quantized_matmul FFI failed")
     }

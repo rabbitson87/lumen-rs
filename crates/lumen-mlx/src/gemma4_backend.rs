@@ -3052,7 +3052,7 @@ pub(crate) mod imp {
             // env at server launch. Pre-built caches (from prefix-cache hits)
             // keep whatever choice they were built with.
             let prompt_len = prompt.len();
-            mlx_rs::with_new_default_stream(gen_stream, || -> Result<ParsedResponse> {
+            mlx_rs::with_stream(&gen_stream, || -> Result<ParsedResponse> {
                 let mut cache =
                     pre_built_cache.unwrap_or_else(|| self.make_cache_for_prompt_len(prompt_len));
 

@@ -103,8 +103,17 @@ mod imp {
                 let embed_w = m.u32(&format!("{pfx}.embed_tokens.weight"))?;
                 let embed_s = m.f32(&format!("{pfx}.embed_tokens.scales"))?;
                 let embed_b = m.f32(&format!("{pfx}.embed_tokens.biases"))?;
-                mlx_rs::ops::dequantize(&embed_w, &embed_s, &embed_b, GROUP_SIZE, BITS)
-                    .context("dequantize embed_tokens")?
+                mlx_rs::ops::dequantize(
+                    &embed_w,
+                    &embed_s,
+                    &embed_b,
+                    mlx_rs::ops::DequantizeOptions {
+                        group_size: Some(GROUP_SIZE),
+                        bits: Some(BITS),
+                        ..Default::default()
+                    },
+                )
+                .context("dequantize embed_tokens")?
             } else {
                 m.f32(&format!("{pfx}.embed_tokens.weight"))
                     .context("load dense bf16 embed_tokens")?
@@ -181,7 +190,7 @@ mod imp {
 
                 // ── self-attention ──
                 let r = h.clone();
-                let x = mlx_rs::fast::rms_norm(&h, &lw.input_layernorm, RMS_EPS)
+                let x = mlx_rs::fast::rms_norm(&h, Some(&lw.input_layernorm), RMS_EPS)
                     .context("attn rms_norm")?;
 
                 let q = lw.q_proj.apply(&x)?; // [1,T,4096]
@@ -219,7 +228,7 @@ mod imp {
 
                 // ── SwiGLU MLP ──
                 let r2 = h.clone();
-                let x = mlx_rs::fast::rms_norm(&h, &lw.post_attention_layernorm, RMS_EPS)
+                let x = mlx_rs::fast::rms_norm(&h, Some(&lw.post_attention_layernorm), RMS_EPS)
                     .context("mlp rms_norm")?;
                 let g = silu(&lw.gate_proj.apply(&x)?)?;
                 let u = lw.up_proj.apply(&x)?;
@@ -239,7 +248,7 @@ mod imp {
             }
 
             // stack [10],[20],[30] on axis=1 -> [1,3,T,hidden]
-            let stacked = mlx_rs::ops::stack_axis(
+            let stacked = mlx_rs::ops::stack(
                 &[
                     captured.remove(&10).context("missing layer 10")?,
                     captured.remove(&20).context("missing layer 20")?,

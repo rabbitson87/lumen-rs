@@ -19,7 +19,7 @@
 mod imp {
     use anyhow::{Context, Result};
     use mlx_rs::Array;
-    use mlx_rs::ops::{concatenate_axis, split, stack_axis};
+    use mlx_rs::ops::{concatenate, split_equal, stack};
 
     /// Build the (cos, sin) RoPE tables for a set of position ids.
     ///
@@ -77,7 +77,7 @@ mod imp {
         let x2 = x
             .reshape(&pair_shape)
             .context("rope: reshape to pairs failed")?;
-        let parts = split(&x2, 2, -1).context("rope: split real/imag failed")?;
+        let parts = split_equal(&x2, 2, -1).context("rope: split real/imag failed")?;
         // each [B,H,S,D/2,1] -> squeeze last
         let real = parts[0]
             .reshape(&shape_drop_last(&pair_shape))
@@ -93,7 +93,7 @@ mod imp {
         let rs = real.multiply(sin_b).context("rope: real*sin failed")?;
         let out1 = ic.add(&rs).context("rope: out1 failed")?;
         // stack along new last axis -> [B,H,S,D/2,2] -> reshape [B,H,S,D]
-        let stacked = stack_axis(&[&out0, &out1], -1).context("rope: stack failed")?;
+        let stacked = stack(&[&out0, &out1], -1).context("rope: stack failed")?;
         stacked.reshape(&shape).context("rope: reshape back failed")
     }
 
@@ -124,7 +124,7 @@ mod imp {
 
     // Keep the concat helper visible for callers building joint [txt;img] tables.
     pub fn concat_seq(a: &Array, b: &Array) -> Result<Array> {
-        concatenate_axis(&[a, b], 0).context("rope: concat seq failed")
+        concatenate(&[a, b], 0).context("rope: concat seq failed")
     }
 }
 

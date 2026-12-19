@@ -408,7 +408,7 @@ mod imp {
                 let both = gather(&x_for_qmm, gate_up)
                     .context("switch_glu: gather_qmm(gate_up_proj) failed")?;
                 // `[.., 2 * intermediate]` -> the gate half, then the up half.
-                let mut halves = mlx_rs::ops::split(&both, 2, -1)
+                let mut halves = mlx_rs::ops::split_equal(&both, 2, -1)
                     .context("switch_glu: split(gate_up) failed")?
                     .into_iter();
                 let (x_gate, x_up) = halves
@@ -857,7 +857,7 @@ mod imp {
         order: &Array,
         routing_shape: &[i32],
     ) -> Result<Array> {
-        let both = mlx_rs::ops::concatenate_axis(&[part_a, part_b], 0)
+        let both = mlx_rs::ops::concatenate(&[part_a, part_b], 0)
             .context("moe_block_forward: join the resident and missing experts")?;
         let y = mlx_rs::ops::indexing::take_axis(&both, order, 0)
             .context("moe_block_forward: restore the routing's order")?;

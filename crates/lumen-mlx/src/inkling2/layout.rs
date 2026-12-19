@@ -229,7 +229,7 @@ impl<'a> Translate<'a> {
         }
         let join = |items: &[Array]| -> Result<Array> {
             let refs: Vec<&Array> = items.iter().collect();
-            Ok(mlx_rs::ops::concatenate_axis(&refs, 0)?)
+            Ok(mlx_rs::ops::concatenate(&refs, 0)?)
         };
         Ok(QProj {
             weight: join(&weights)?,
@@ -302,7 +302,7 @@ fn interleave_rows(a: &Array, b: &Array) -> Result<Array> {
     let shape = a.shape();
     ensure!(shape.len() >= 2, "interleaving needs rows");
     let rows_axis = shape.len() as i32 - 2;
-    let stacked = mlx_rs::ops::stack_axis(&[a, b], rows_axis + 1)?;
+    let stacked = mlx_rs::ops::stack(&[a, b], rows_axis + 1)?;
     let mut joined = shape.to_vec();
     joined[rows_axis as usize] *= 2;
     Ok(mlx_rs::ops::reshape(&stacked, &joined)?)
@@ -467,13 +467,12 @@ fn translate_layer(
             let gain_t = mlx_rs::ops::transpose_axes(&gain, &[1, 0])?;
             let forget_t = mlx_rs::ops::transpose_axes(&forget, &[1, 0])?;
             gain_forget.push(
-                mlx_rs::ops::concatenate_axis(&[&gain_t, &forget_t], 1)?
-                    .as_dtype(Dtype::Float32)?,
+                mlx_rs::ops::concatenate(&[&gain_t, &forget_t], 1)?.as_dtype(Dtype::Float32)?,
             );
         }
         let stack = |items: &[Array]| -> Result<Array> {
             let refs: Vec<&Array> = items.iter().collect();
-            Ok(mlx_rs::ops::stack_axis(&refs, 0)?)
+            Ok(mlx_rs::ops::stack(&refs, 0)?)
         };
         t.put(format!("{o}loop_down"), stack(&down)?);
         t.put(format!("{o}loop_gain_forget"), stack(&gain_forget)?);
@@ -847,7 +846,7 @@ mod tests {
             let refs: Vec<&Array> = queries.iter().collect();
             self.put(
                 &format!("{lm}message_queries"),
-                mlx_rs::ops::stack_axis(&refs, 0).unwrap(),
+                mlx_rs::ops::stack(&refs, 0).unwrap(),
             );
             (self.out, self.block)
         }
@@ -908,7 +907,7 @@ mod tests {
                 for (leaf, tail) in [("weight", w), ("scales", s), ("biases", b.unwrap())] {
                     let key = format!("{name}.{leaf}");
                     let head = rows(&native[&key], 0, total - extra);
-                    let both = mlx_rs::ops::concatenate_axis(&[&head, &tail], 0).unwrap();
+                    let both = mlx_rs::ops::concatenate(&[&head, &tail], 0).unwrap();
                     native.insert(key, both);
                 }
             }
@@ -1063,7 +1062,7 @@ mod tests {
                 parts.push(m.forward(&ids[t..=t], &mut cache, false).unwrap());
             }
             let refs: Vec<&Array> = parts.iter().collect();
-            host_f32(&mlx_rs::ops::concatenate_axis(&refs, 1).unwrap())
+            host_f32(&mlx_rs::ops::concatenate(&refs, 1).unwrap())
         };
         let (a, b) = (logits(&vlm), logits(&native));
         let live: Vec<usize> = (0..a.len()).filter(|i| b[*i].is_finite()).collect();

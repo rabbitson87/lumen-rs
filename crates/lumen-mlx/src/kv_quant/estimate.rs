@@ -143,7 +143,8 @@ mod measured {
             (128, 3, 32),
         ] {
             let row = ops::zeros_dtype(&[1, 1, 1, d], Dtype::Bfloat16).unwrap();
-            let (packed, scales, biases) = ops::quantize(&row, gs, bits).unwrap();
+            let (packed, scales, biases) =
+                crate::native_quant::quantize_affine(&row, gs, bits).unwrap();
             let stored = (packed.nbytes() + scales.nbytes() + biases.nbytes()) as u64;
             let estimate = row_bytes(
                 KvRepr::Affine {

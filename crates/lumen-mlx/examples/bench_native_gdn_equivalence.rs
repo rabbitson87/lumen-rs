@@ -136,11 +136,11 @@ fn main() -> anyhow::Result<()> {
         let g_a_refs: Vec<&Array> = g_per_pos.iter().take(n).collect();
         let beta_a_refs: Vec<&Array> = beta_per_pos.iter().take(n).collect();
 
-        let q_a = ops::concatenate_axis(q_a_refs.as_slice(), 1)?;
-        let k_a = ops::concatenate_axis(k_a_refs.as_slice(), 1)?;
-        let v_a = ops::concatenate_axis(v_a_refs.as_slice(), 1)?;
-        let g_a = ops::concatenate_axis(g_a_refs.as_slice(), 1)?;
-        let beta_a = ops::concatenate_axis(beta_a_refs.as_slice(), 1)?;
+        let q_a = ops::concatenate(q_a_refs.as_slice(), 1)?;
+        let k_a = ops::concatenate(k_a_refs.as_slice(), 1)?;
+        let v_a = ops::concatenate(v_a_refs.as_slice(), 1)?;
+        let g_a = ops::concatenate(g_a_refs.as_slice(), 1)?;
+        let beta_a = ops::concatenate(beta_a_refs.as_slice(), 1)?;
 
         let state_zero_a = ops::zeros::<f32>(&[b, hv, dv, dk])?;
         let (y_a, state_a) =
@@ -170,14 +170,14 @@ fn main() -> anyhow::Result<()> {
             state_b = new_state;
         }
         let y_rows_refs: Vec<&Array> = y_rows.iter().collect();
-        let y_b = ops::concatenate_axis(y_rows_refs.as_slice(), 1)?;
+        let y_b = ops::concatenate(y_rows_refs.as_slice(), 1)?;
         y_b.eval()?;
 
         // ─── Compare ────────
         let y_diff = ops::abs(&ops::subtract(&y_a, &y_b)?)?;
-        let y_max_diff: f32 = y_diff.max(None)?.item::<f32>();
+        let y_max_diff: f32 = y_diff.max(None)?.item_cast::<f32>();
         let state_diff = ops::abs(&ops::subtract(&state_a, &state_b)?)?;
-        let state_max_diff: f32 = state_diff.max(None)?.item::<f32>();
+        let state_max_diff: f32 = state_diff.max(None)?.item_cast::<f32>();
 
         // BAR thresholds. fp32 noise from non-associative reductions accumulates
         // ~O(N · ε); 1e-3 is a generous cap for N ≤ 32 and Dk=128, Dv=64.

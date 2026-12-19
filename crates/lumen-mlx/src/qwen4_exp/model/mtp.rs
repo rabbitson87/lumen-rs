@@ -296,10 +296,10 @@ impl Qwen4ExpModel {
         let (hc, d) = (cfg.hc_count as i32, cfg.hidden_size as i32);
         let e = head.fc_embedding.apply(&mlx_rs::fast::rms_norm(
             embedded,
-            &head.pre_norm_embedding,
+            Some(&head.pre_norm_embedding),
             cfg.rms_norm_eps,
         )?)?;
-        let h = mlx_rs::fast::rms_norm(multi, &head.pre_norm_hidden, cfg.rms_norm_eps)?;
+        let h = mlx_rs::fast::rms_norm(multi, Some(&head.pre_norm_hidden), cfg.rms_norm_eps)?;
         let h = mlx_rs::ops::reshape(&h, &[b, s, hc, d])?;
         let h = head.fc_hidden.apply(&h)?;
         let h = mlx_rs::ops::add(&mlx_rs::ops::expand_dims(&e, -2)?, &h)?;
@@ -382,10 +382,7 @@ impl Qwen4ExpModel {
         let (rows, multis) = match (st.last_multi.take(), first) {
             (Some(prev), false) => {
                 let multis = if s > 1 {
-                    mlx_rs::ops::concatenate_axis(
-                        &[&prev, &multi.try_index((.., ..(s - 1), ..))?],
-                        1,
-                    )?
+                    mlx_rs::ops::concatenate(&[&prev, &multi.try_index((.., ..(s - 1), ..))?], 1)?
                 } else {
                     prev
                 };
@@ -430,7 +427,7 @@ impl Qwen4ExpModel {
         let mut pending = LayerStateRef::qsa(&st.qsa);
         pending.extend(st.last_multi.iter());
         mlx_rs::transforms::eval(pending).context("mtp: settle the draft entry")?;
-        Ok(idx.item::<u32>())
+        Ok(idx.item_cast::<u32>())
     }
 
     /// The head's guess for the token that follows `token`'s successor, made before the model

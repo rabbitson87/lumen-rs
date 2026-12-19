@@ -15,7 +15,8 @@ mod imp {
 
     /// RMSNorm along the last axis: `y = x * rsqrt(mean(x*x, axis=-1) + eps) * weight`.
     pub fn rms_norm(x: &Array, weight: &Array, eps: f32) -> Result<Array> {
-        mlx_rs::fast::rms_norm(x, weight, eps).context("mlx-rs fast::rms_norm FFI call failed")
+        mlx_rs::fast::rms_norm(x, Some(weight), eps)
+            .context("mlx-rs fast::rms_norm FFI call failed")
     }
 }
 

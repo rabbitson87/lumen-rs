@@ -458,7 +458,7 @@ mod imp {
                 .max_by(|a, b| (a.distance / a.norm_a).total_cmp(&(b.distance / b.norm_a)));
             eprintln!(
                 "{pos}: KL {:.4}, worst {:?}",
-                kl.item::<f32>() / piece.len() as f32,
+                kl.item_cast::<f32>() / piece.len() as f32,
                 worst.map(|g| (g.layer, g.kind, g.array, g.distance / g.norm_a)),
             );
             for g in gaps {

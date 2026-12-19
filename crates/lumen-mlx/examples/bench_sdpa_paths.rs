@@ -130,11 +130,15 @@ mod imp {
             (exp(&k.0)?, exp(&k.1)?, exp(&k.2)?),
             (exp(&v.0)?, exp(&v.1)?, exp(&v.2)?),
         );
-        let scores =
-            mlx_rs::ops::quantized_matmul(&q, &k.0, &k.1, Some(&k.2), true, GROUP_SIZE, bits)?;
+        let options = |transpose| mlx_rs::ops::QuantizedMatmulOptions {
+            transpose,
+            group_size: Some(GROUP_SIZE),
+            bits: Some(bits),
+            ..Default::default()
+        };
+        let scores = mlx_rs::ops::quantized_matmul(&q, &k.0, &k.1, Some(&k.2), options(true))?;
         let probs = mlx_rs::ops::softmax_axis(&scores, -1, Some(true))?;
-        let out =
-            mlx_rs::ops::quantized_matmul(&probs, &v.0, &v.1, Some(&v.2), false, GROUP_SIZE, bits)?;
+        let out = mlx_rs::ops::quantized_matmul(&probs, &v.0, &v.1, Some(&v.2), options(false))?;
         Ok(mlx_rs::ops::reshape(&out, &[b, h, l, d])?)
     }
 
@@ -353,7 +357,13 @@ mod imp {
                         // Quantize the whole buffer and slice, as the
                         // quantized cache's prealloc hands its triples out.
                         let quantize = |buf: &Array| -> Result<Triple> {
-                            let (w, s, b) = mlx_rs::ops::quantize(buf, GROUP_SIZE, bits)?;
+                            let options = mlx_rs::ops::QuantizeOptions {
+                                group_size: Some(GROUP_SIZE),
+                                bits: Some(bits),
+                                ..Default::default()
+                            };
+                            let (w, s, b) = mlx_rs::ops::quantize(buf, options)?;
+                            let b = b.context("affine quantization returned no biases")?;
                             let cut = |a: Array| a.index((Ellipsis, 0..kv as i32, ..));
                             Ok((cut(w), cut(s), cut(b)))
                         };

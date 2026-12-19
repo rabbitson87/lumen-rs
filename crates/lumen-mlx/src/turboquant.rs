@@ -200,6 +200,8 @@
 //! is required — it's the real lever for the remaining 22% gap.
 
 #[cfg(feature = "mlx-native")]
+use crate::Handoff;
+#[cfg(feature = "mlx-native")]
 use anyhow::{Context, Result, anyhow};
 #[cfg(feature = "mlx-native")]
 use mlx_rs::{Array, Dtype};
@@ -211,7 +213,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 
 #[cfg(feature = "mlx-native")]
-static ROTATION_CACHE_F32: OnceLock<Mutex<HashMap<(usize, u64), Array>>> = OnceLock::new();
+static ROTATION_CACHE_F32: OnceLock<Mutex<HashMap<(usize, u64), Handoff<Array>>>> = OnceLock::new();
 
 /// Get or build a Haar-distributed `[dim, dim]` orthogonal matrix as an f32
 /// `Array`. Cached per `(dim, seed)` so repeated calls cost a HashMap lookup.
@@ -227,7 +229,7 @@ pub fn rotation_matrix_f32(dim: usize, seed: u64) -> Result<Array> {
         .lock()
         .map_err(|e| anyhow!("turboquant: rotation cache mutex poisoned: {e}"))?;
     if let Some(arr) = guard.get(&(dim, seed)) {
-        return Ok(arr.clone());
+        return Ok(arr.get().clone());
     }
     let r = lumen_core::rotation::RotationMatrix::random(dim, seed);
     if r.dim != dim {
@@ -238,7 +240,7 @@ pub fn rotation_matrix_f32(dim: usize, seed: u64) -> Result<Array> {
         ));
     }
     let arr = Array::from_slice(&r.matrix, &[dim as i32, dim as i32]);
-    guard.insert((dim, seed), arr.clone());
+    guard.insert((dim, seed), Handoff::new(arr.clone()));
     Ok(arr)
 }
 
@@ -274,10 +276,10 @@ pub const TURBOQUANT_SEED: u64 = 42;
 // ───────────────────────── Lloyd-Max codebook (fixed N(0,1)) ─────────────────────────
 
 #[cfg(feature = "mlx-native")]
-static CENTROIDS_CACHE: OnceLock<Mutex<HashMap<u32, Array>>> = OnceLock::new();
+static CENTROIDS_CACHE: OnceLock<Mutex<HashMap<u32, Handoff<Array>>>> = OnceLock::new();
 
 #[cfg(feature = "mlx-native")]
-static BOUNDARIES_CACHE: OnceLock<Mutex<HashMap<u32, Array>>> = OnceLock::new();
+static BOUNDARIES_CACHE: OnceLock<Mutex<HashMap<u32, Handoff<Array>>>> = OnceLock::new();
 
 /// Get or build the Lloyd-Max centroids `[n_levels]` (f32 Array) for the
 /// given bit width. Centroids are the conditional means E[X | bin_i] under
@@ -291,13 +293,13 @@ pub fn lloyd_max_centroids(bits: u32) -> Result<Array> {
         .lock()
         .map_err(|e| anyhow!("turboquant: centroids cache mutex poisoned: {e}"))?;
     if let Some(arr) = guard.get(&bits) {
-        return Ok(arr.clone());
+        return Ok(arr.get().clone());
     }
     let codebook = lumen_core::lloyd_max::LloydMaxCodebook::compute(bits, 1000)
         .map_err(|e| anyhow!("turboquant: lloyd-max codebook compute (bits={bits}): {e}"))?;
     let centroids_f32: Vec<f32> = codebook.centroids.iter().map(|&x| x as f32).collect();
     let arr = Array::from_slice(&centroids_f32, &[codebook.centroids.len() as i32]);
-    guard.insert(bits, arr.clone());
+    guard.insert(bits, Handoff::new(arr.clone()));
     Ok(arr)
 }
 
@@ -313,7 +315,7 @@ pub fn lloyd_max_boundaries_inner(bits: u32) -> Result<Array> {
         .lock()
         .map_err(|e| anyhow!("turboquant: boundaries cache mutex poisoned: {e}"))?;
     if let Some(arr) = guard.get(&bits) {
-        return Ok(arr.clone());
+        return Ok(arr.get().clone());
     }
     let codebook = lumen_core::lloyd_max::LloydMaxCodebook::compute(bits, 1000)
         .map_err(|e| anyhow!("turboquant: lloyd-max codebook compute (bits={bits}): {e}"))?;
@@ -326,7 +328,7 @@ pub fn lloyd_max_boundaries_inner(bits: u32) -> Result<Array> {
         .map(|&x| x as f32)
         .collect();
     let arr = Array::from_slice(&inner, &[inner.len() as i32]);
-    guard.insert(bits, arr.clone());
+    guard.insert(bits, Handoff::new(arr.clone()));
     Ok(arr)
 }
 
@@ -465,7 +467,8 @@ pub fn lloyd_max_dequantize_scaled(
 // reuse that matrix and the same scale constant.
 
 #[cfg(feature = "mlx-native")]
-static QJL_PROJECTION_CACHE: OnceLock<Mutex<HashMap<(usize, usize, u64), Array>>> = OnceLock::new();
+static QJL_PROJECTION_CACHE: OnceLock<Mutex<HashMap<(usize, usize, u64), Handoff<Array>>>> =
+    OnceLock::new();
 
 /// QJL projection matrix Φ as a f32 mlx Array shaped `[m, dim]`. Entries
 /// ~ N(0, 1/m) — matches `lumen_core::qjl::QJLProjector::new`. Cached per
@@ -477,7 +480,7 @@ pub fn qjl_projection_matrix_f32(dim: usize, m: usize, seed: u64) -> Result<Arra
         .lock()
         .map_err(|e| anyhow!("turboquant: qjl projection cache mutex poisoned: {e}"))?;
     if let Some(arr) = guard.get(&(dim, m, seed)) {
-        return Ok(arr.clone());
+        return Ok(arr.get().clone());
     }
     let proj = lumen_core::qjl::QJLProjector::new(dim, m, seed);
     if proj.dim != dim || proj.m != m {
@@ -490,7 +493,7 @@ pub fn qjl_projection_matrix_f32(dim: usize, m: usize, seed: u64) -> Result<Arra
         ));
     }
     let arr = Array::from_slice(&proj.proj_matrix, &[m as i32, dim as i32]);
-    guard.insert((dim, m, seed), arr.clone());
+    guard.insert((dim, m, seed), Handoff::new(arr.clone()));
     Ok(arr)
 }
 
@@ -502,7 +505,7 @@ pub fn qjl_correction_scale(m: usize) -> f32 {
 }
 
 #[cfg(feature = "mlx-native")]
-static QJL_SCALE_F32_CACHE: OnceLock<Mutex<HashMap<usize, Array>>> = OnceLock::new();
+static QJL_SCALE_F32_CACHE: OnceLock<Mutex<HashMap<usize, Handoff<Array>>>> = OnceLock::new();
 
 /// Cached 0-D f32 `Array` holding `qjl_correction_scale(m)`. Avoids the
 /// per-decode-step `Array::from_f32(scale)` FFI allocation inside
@@ -515,10 +518,10 @@ fn qjl_correction_scale_array_f32(m: usize) -> Result<Array> {
         .lock()
         .map_err(|e| anyhow!("turboquant: qjl scale cache mutex poisoned: {e}"))?;
     if let Some(arr) = guard.get(&m) {
-        return Ok(arr.clone());
+        return Ok(arr.get().clone());
     }
     let arr = Array::from_f32(qjl_correction_scale(m));
-    guard.insert(m, arr.clone());
+    guard.insert(m, Handoff::new(arr.clone()));
     Ok(arr)
 }
 
@@ -573,7 +576,7 @@ pub fn qjl_encode_stage2(
     let positive = mlx_rs::ops::ge(&r_proj, &zero).context("qjl_encode_stage2: r_proj >= 0")?;
     let plus_one_f32 = Array::from_f32(1.0);
     let minus_one_f32 = Array::from_f32(-1.0);
-    let signs_f32 = mlx_rs::ops::r#where(&positive, &plus_one_f32, &minus_one_f32)
+    let signs_f32 = mlx_rs::ops::select(&positive, &plus_one_f32, &minus_one_f32)
         .context("qjl_encode_stage2: where → ±1")?;
     let signs_bf16 = signs_f32
         .as_dtype(Dtype::Bfloat16)
@@ -955,7 +958,7 @@ mod qjl_correctness_tests {
         let ny = mlx_rs::ops::sqrt(&mlx_rs::ops::sum(&mlx_rs::ops::multiply(&yf, &yf)?, false)?)?;
         let denom = mlx_rs::ops::multiply(&nx, &ny)?;
         let cos = mlx_rs::ops::divide(&dot, &denom)?;
-        Ok(cos.item::<f32>())
+        Ok(cos.item_cast::<f32>())
     }
 
     /// Per-element MSE in f32, reduced to a scalar.
@@ -965,7 +968,7 @@ mod qjl_correctness_tests {
         let d = mlx_rs::ops::subtract(&af, &bf)?;
         let sq = mlx_rs::ops::multiply(&d, &d)?;
         let m = mlx_rs::ops::mean(&sq, false)?;
-        Ok(m.item::<f32>())
+        Ok(m.item_cast::<f32>())
     }
 
     /// Inner-product RMSE across random q. For each row of K we compute
@@ -985,7 +988,7 @@ mod qjl_correctness_tests {
         let dot = mlx_rs::ops::sum_axis(&prod, last, false)?;
         let sq = mlx_rs::ops::multiply(&dot, &dot)?;
         let m = mlx_rs::ops::mean(&sq, false)?;
-        Ok(m.item::<f32>().sqrt())
+        Ok(m.item_cast::<f32>().sqrt())
     }
 
     /// `(MSE, mean square of r, MSE / mean square)` of `f` against the
@@ -996,9 +999,9 @@ mod qjl_correctness_tests {
         let diff = mlx_rs::ops::subtract(&r, &f).unwrap();
         let sq = mlx_rs::ops::multiply(&diff, &diff).unwrap();
         let nelems = r.size() as f32;
-        let mse_val = mlx_rs::ops::sum(&sq, false).unwrap().item::<f32>() / nelems;
+        let mse_val = mlx_rs::ops::sum(&sq, false).unwrap().item_cast::<f32>() / nelems;
         let r_sq = mlx_rs::ops::multiply(&r, &r).unwrap();
-        let r_var = mlx_rs::ops::sum(&r_sq, false).unwrap().item::<f32>() / nelems;
+        let r_var = mlx_rs::ops::sum(&r_sq, false).unwrap().item_cast::<f32>() / nelems;
         (mse_val, r_var, mse_val / (r_var + 1e-12))
     }
 
@@ -1430,7 +1433,7 @@ mod qjl_correctness_tests {
             .unwrap()
             .as_dtype(Dtype::Float32)
             .unwrap()
-            .item::<f32>();
+            .item_cast::<f32>();
         eprintln!(
             "rot+encode fused vs reference: code agreement = {:.4}",
             agree
@@ -1818,10 +1821,10 @@ mod qjl_correctness_tests {
                 let yb_f32 = yb.as_dtype(Dtype::Float32).unwrap();
                 let diff = mlx_rs::ops::subtract(&ya_f32, &yb_f32).unwrap();
                 let abs = mlx_rs::ops::abs(&diff).unwrap();
-                let max_err = mlx_rs::ops::max(&abs, false).unwrap().item::<f32>();
+                let max_err = mlx_rs::ops::max(&abs, false).unwrap().item_cast::<f32>();
                 let ya_max = mlx_rs::ops::max(mlx_rs::ops::abs(&ya_f32).unwrap(), false)
                     .unwrap()
-                    .item::<f32>();
+                    .item_cast::<f32>();
                 let rel = if ya_max > 0.0 {
                     max_err / ya_max
                 } else {

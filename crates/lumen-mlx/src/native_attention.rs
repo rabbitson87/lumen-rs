@@ -262,7 +262,7 @@ mod imp {
             &idx.ge(Array::from_int(p - SPARSE_RECENT_PAGES as i32))?,
         )?;
         let top = Array::from_f32(f32::INFINITY).as_dtype(bound.dtype())?;
-        let bound = mlx_rs::ops::r#where(&pinned, &top, &bound)?;
+        let bound = mlx_rs::ops::select(&pinned, &top, &bound)?;
 
         // The `keep_pages` largest bounds, per KV head: [B, H_kv, keep].
         let keep = keep_pages as i32;
@@ -284,7 +284,7 @@ mod imp {
             let picked = mlx_rs::ops::reshape(&picked, &[b, h_kv, keep * page, d])?;
             if n > p * page {
                 let tail = a.index((Ellipsis, p * page..n, ..));
-                Ok(mlx_rs::ops::concatenate_axis(&[&picked, &tail], 2)?)
+                Ok(mlx_rs::ops::concatenate(&[&picked, &tail], 2)?)
             } else {
                 Ok(picked)
             }
@@ -367,7 +367,7 @@ mod imp {
             let neg_inf = Array::from_f32(f32::NEG_INFINITY)
                 .as_dtype(scores.dtype())
                 .context("apply_attention_mask: cast -inf to the scores dtype")?;
-            mlx_rs::ops::r#where(mask, scores, &neg_inf)
+            mlx_rs::ops::select(mask, scores, &neg_inf)
                 .context("apply_attention_mask: where(mask, scores, -inf)")
         } else {
             mlx_rs::ops::add(scores, mask).context("apply_attention_mask: scores + additive mask")
@@ -422,9 +422,12 @@ mod imp {
             &k.0,
             &k.1,
             Some(&k.2),
-            /* transpose */ true,
-            group_size,
-            bits,
+            mlx_rs::ops::QuantizedMatmulOptions {
+                transpose: true,
+                group_size: Some(group_size),
+                bits: Some(bits),
+                ..Default::default()
+            },
         )
         .context("quantized_kv_attention: quantized_matmul(Q, K)")?;
         let scores = match mask {
@@ -439,9 +442,12 @@ mod imp {
             &v.0,
             &v.1,
             Some(&v.2),
-            /* transpose */ false,
-            group_size,
-            bits,
+            mlx_rs::ops::QuantizedMatmulOptions {
+                transpose: false,
+                group_size: Some(group_size),
+                bits: Some(bits),
+                ..Default::default()
+            },
         )
         .context("quantized_kv_attention: quantized_matmul(scores, V)")?;
         if n_repeats > 1 {
@@ -584,41 +590,41 @@ mod imp {
         //      taking the `where(mask, scores, -inf)` branch instead of
         //      the `add(scores, bf16_mask)` branch. mlx_lm uses the same.
         let stream = mlx_rs::Stream::gpu();
-        let linds = Array::arange_device::<_, i32>(
-            Some(query_start_abs_pos as i32),
-            (query_start_abs_pos + query_len) as i32,
-            None,
-            &stream,
-        )
-        .context("build_causal_mask_abs: arange linds failed")?;
-        let rinds = Array::arange_device::<_, i32>(
-            Some(cache_first_held_pos as i32),
-            (cache_first_held_pos + kv_actual) as i32,
-            None,
-            &stream,
-        )
-        .context("build_causal_mask_abs: arange rinds failed")?;
-        let linds = linds
-            .expand_dims_device(1, &stream)
-            .context("build_causal_mask_abs: expand linds -> [L_q,1] failed")?;
-        let rinds = rinds
-            .expand_dims_device(0, &stream)
-            .context("build_causal_mask_abs: expand rinds -> [1,L_kv] failed")?;
-        let mut mask = linds
-            .ge_device(&rinds, &stream)
-            .context("build_causal_mask_abs: linds >= rinds failed")?;
-        if let Some(w) = window_size {
-            let w_arr = Array::from_int(w as i32);
-            let rinds_plus_w = mlx_rs::ops::add_device(&rinds, &w_arr, &stream)
-                .context("build_causal_mask_abs: rinds + window failed")?;
-            let window_mask = linds
-                .lt_device(&rinds_plus_w, &stream)
-                .context("build_causal_mask_abs: linds < rinds+w failed")?;
-            mask = mask
-                .logical_and_device(&window_mask, &stream)
-                .context("build_causal_mask_abs: causal & window failed")?;
-        }
-        Ok(Some(mask))
+        mlx_rs::with_stream(&stream, || {
+            let linds = Array::arange::<_, i32>(
+                Some(query_start_abs_pos as i32),
+                (query_start_abs_pos + query_len) as i32,
+                None,
+            )
+            .context("build_causal_mask_abs: arange linds failed")?;
+            let rinds = Array::arange::<_, i32>(
+                Some(cache_first_held_pos as i32),
+                (cache_first_held_pos + kv_actual) as i32,
+                None,
+            )
+            .context("build_causal_mask_abs: arange rinds failed")?;
+            let linds = linds
+                .expand_dims(1)
+                .context("build_causal_mask_abs: expand linds -> [L_q,1] failed")?;
+            let rinds = rinds
+                .expand_dims(0)
+                .context("build_causal_mask_abs: expand rinds -> [1,L_kv] failed")?;
+            let mut mask = linds
+                .ge(&rinds)
+                .context("build_causal_mask_abs: linds >= rinds failed")?;
+            if let Some(w) = window_size {
+                let w_arr = Array::from_int(w as i32);
+                let rinds_plus_w = mlx_rs::ops::add(&rinds, &w_arr)
+                    .context("build_causal_mask_abs: rinds + window failed")?;
+                let window_mask = linds
+                    .lt(&rinds_plus_w)
+                    .context("build_causal_mask_abs: linds < rinds+w failed")?;
+                mask = mask
+                    .logical_and(&window_mask)
+                    .context("build_causal_mask_abs: causal & window failed")?;
+            }
+            Ok(Some(mask))
+        })
     }
 }
 
@@ -766,7 +772,7 @@ mod parity_tests {
 
     // ───────────────────── split attention (shared-prefix KV dedup) ─────────────────────
     use super::imp::sdpa_split;
-    use mlx_rs::ops::concatenate_axis;
+    use mlx_rs::ops::concatenate;
 
     /// Deterministic pseudo-random fill in [-1, 1) — avoids Math.random so the
     /// test is reproducible without a fixture file.
@@ -811,8 +817,8 @@ mod parity_tests {
             &[b, hkv, s_len, d],
         );
 
-        let k_full = concatenate_axis(&[&kp, &ks], 2).expect("concat k");
-        let v_full = concatenate_axis(&[&vp, &vs], 2).expect("concat v");
+        let k_full = concatenate(&[&kp, &ks], 2).expect("concat k");
+        let v_full = concatenate(&[&vp, &vs], 2).expect("concat v");
         let full = sdpa(&q, &k_full, &v_full, scale, false).expect("full sdpa");
         let split = sdpa_split(&q, &kp, &vp, &ks, &vs, scale).expect("split sdpa");
 
@@ -994,11 +1000,16 @@ mod quantized_kv_attention_tests {
     const BITS: i32 = 8;
 
     fn quantize(x: &Array) -> QuantizedTriple {
-        mlx_rs::ops::quantize(x, GROUP_SIZE, BITS).expect("quantize")
+        crate::native_quant::quantize_affine(x, GROUP_SIZE, BITS).expect("quantize")
     }
 
     fn dequantize(t: &QuantizedTriple) -> Array {
-        mlx_rs::ops::dequantize(&t.0, &t.1, &t.2, GROUP_SIZE, BITS).expect("dequantize")
+        let options = mlx_rs::ops::DequantizeOptions {
+            group_size: Some(GROUP_SIZE),
+            bits: Some(BITS),
+            ..Default::default()
+        };
+        mlx_rs::ops::dequantize(&t.0, &t.1, &t.2, options).expect("dequantize")
     }
 
     #[test]
@@ -1101,7 +1112,7 @@ mod page_sparse_tests {
             &[1, h_kv, page, d],
         )
         .unwrap();
-        let keys = mlx_rs::ops::concatenate_axis(
+        let keys = mlx_rs::ops::concatenate(
             &[
                 &background.index((Ellipsis, 0..target_page * page, ..)),
                 &strong,

@@ -86,7 +86,7 @@ fn group_rms_norm(
     let mut grouped = shape[..shape.len() - 1].to_vec();
     grouped.push(groups);
     grouped.push(width);
-    let normed = mlx_rs::fast::rms_norm(&mlx_rs::ops::reshape(x, &grouped)?, ones, eps)?;
+    let normed = mlx_rs::fast::rms_norm(&mlx_rs::ops::reshape(x, &grouped)?, Some(ones), eps)?;
     let flat = mlx_rs::ops::reshape(&normed, &shape)?;
     Ok(mlx_rs::ops::multiply(&flat, weight)?)
 }
@@ -204,7 +204,7 @@ fn detect_centered_norms(weights: &NativeWeights, cfg: &Qwen4ExpConfig) -> Resul
     let name = format!("language_model.model.layers.{layer}.self_attn.q_norm.weight");
     let mean = mlx_rs::ops::mean(&to_f32(require(weights, &name)?)?, None)?;
     mean.eval().context("evaluate the q_norm mean")?;
-    Ok(norms_are_centered(mean.item::<f32>()))
+    Ok(norms_are_centered(mean.item_cast::<f32>()))
 }
 
 /// A quantized projection: its bit width comes from the config, its group size
@@ -919,7 +919,7 @@ impl Qwen4ExpCache {
             let n = mlx_rs::ops::sqrt(&n)?;
             let peak = mlx_rs::ops::max(&mlx_rs::ops::abs(x)?, None)?;
             mlx_rs::transforms::eval([&n, &peak])?;
-            Ok((n.item::<f32>(), peak.item::<f32>()))
+            Ok((n.item_cast::<f32>(), peak.item_cast::<f32>()))
         };
         let mut out = Vec::new();
         for (layer, (a, b)) in self.layers.iter().zip(&other.layers).enumerate() {
@@ -1536,7 +1536,7 @@ fn sdpa_with_mask_in_blocks(
         r0 = r1;
     }
     let refs: Vec<&Array> = blocks.iter().collect();
-    Ok(mlx_rs::ops::concatenate_axis(&refs, 2)?)
+    Ok(mlx_rs::ops::concatenate(&refs, 2)?)
 }
 
 // ---- forward -------------------------------------------------------------------------------
@@ -2762,7 +2762,7 @@ impl Qwen4ExpModel {
             Some(c) => c.clone(),
             None => mlx_rs::ops::zeros_dtype(&[b, kernel - 1, conv_dim], Dtype::Float32)?,
         };
-        let conv_input = mlx_rs::ops::concatenate_axis(&[&conv_state, &mixed_qkv], 1)?;
+        let conv_input = mlx_rs::ops::concatenate(&[&conv_state, &mixed_qkv], 1)?;
         let new_conv = owned(&conv_input.try_index((.., s..(s + kernel - 1), ..))?)?;
         let conv_out = mlx_rs::nn::silu(&mlx_rs::ops::conv1d(
             &conv_input,
@@ -2772,7 +2772,7 @@ impl Qwen4ExpModel {
             1,
             conv_dim,
         )?)?;
-        let parts = mlx_rs::ops::split_sections(&conv_out, &[key_dim, 2 * key_dim], -1)?;
+        let parts = mlx_rs::ops::split_at_indices(&conv_out, &[key_dim, 2 * key_dim], -1)?;
         let q = mlx_rs::ops::reshape(&parts[0], &[b, s, nk, dk])?;
         let k = mlx_rs::ops::reshape(&parts[1], &[b, s, nk, dk])?;
         let v = mlx_rs::ops::reshape(&parts[2], &[b, s, nv, dv])?;
@@ -2809,7 +2809,7 @@ impl Qwen4ExpModel {
                     conv: Some(owned(&conv_input.try_index((.., 1..kernel, ..))?)?),
                     state: Some(state0),
                 });
-                (mlx_rs::ops::concatenate_axis(&[&out0, &out1], 1)?, state1)
+                (mlx_rs::ops::concatenate(&[&out0, &out1], 1)?, state1)
             }
             _ => gated_delta_step_kernel(&q, &k, &v, &g, &beta, &state_in)?,
         };
@@ -2817,7 +2817,7 @@ impl Qwen4ExpModel {
         st.state = Some(new_state);
 
         // RMSNormGated with a sigmoid gate: rms_norm(out) * sigmoid(z).
-        let normed = mlx_rs::fast::rms_norm(&out, &w.norm_weight, cfg.rms_norm_eps)?;
+        let normed = mlx_rs::fast::rms_norm(&out, Some(&w.norm_weight), cfg.rms_norm_eps)?;
         let gated = mlx_rs::ops::multiply(&normed, &mlx_rs::ops::sigmoid(&z)?)?;
         let flat = mlx_rs::ops::reshape(&gated, &[b, s, value_dim])?;
         w.out_proj.apply(&flat)
@@ -2837,12 +2837,12 @@ impl Qwen4ExpModel {
         let sparse = self.indexer_mask(&w.indexer, x, offset, &mut st.indexer_keys, at)?;
 
         let q_full = mlx_rs::ops::reshape(&w.q_proj.apply(x)?, &[b, s, nh, hd * 2])?;
-        let halves = mlx_rs::ops::split(&q_full, 2, -1)?;
+        let halves = mlx_rs::ops::split_equal(&q_full, 2, -1)?;
         let gate = mlx_rs::ops::reshape(&halves[1], &[b, s, nh * hd])?;
-        let q = mlx_rs::fast::rms_norm(&halves[0], &w.q_norm, cfg.rms_norm_eps)?;
+        let q = mlx_rs::fast::rms_norm(&halves[0], Some(&w.q_norm), cfg.rms_norm_eps)?;
         let q = mlx_rs::ops::transpose_axes(&q, &[0, 2, 1, 3])?;
         let k = mlx_rs::ops::reshape(&w.k_proj.apply(x)?, &[b, s, nkv, hd])?;
-        let k = mlx_rs::fast::rms_norm(&k, &w.k_norm, cfg.rms_norm_eps)?;
+        let k = mlx_rs::fast::rms_norm(&k, Some(&w.k_norm), cfg.rms_norm_eps)?;
         let k = mlx_rs::ops::transpose_axes(&k, &[0, 2, 1, 3])?;
         let v = mlx_rs::ops::reshape(&w.v_proj.apply(x)?, &[b, s, nkv, hd])?;
         let v = mlx_rs::ops::transpose_axes(&v, &[0, 2, 1, 3])?;
@@ -2897,7 +2897,7 @@ impl Qwen4ExpModel {
         let eps = cfg.rms_norm_eps;
 
         let qk = w.index_qk_proj.apply(x)?;
-        let parts = mlx_rs::ops::split_sections(&qk, &[nh * hd], -1)?;
+        let parts = mlx_rs::ops::split_at_indices(&qk, &[nh * hd], -1)?;
         let q = mlx_rs::ops::reshape(&parts[0], &[b, s, nh, hd])?;
         let raw_k = mlx_rs::ops::reshape(&parts[1], &[b, s, hd])?;
         // `LUMEN_QWEN4_KV_BF16` stores the keys in bf16 too; they are pooled in f32 below.
@@ -2908,7 +2908,7 @@ impl Qwen4ExpModel {
             raw_k
         };
         let all_k = match keys.as_ref() {
-            Some(prev) => mlx_rs::ops::concatenate_axis(&[prev, &raw_k], 1)?,
+            Some(prev) => mlx_rs::ops::concatenate(&[prev, &raw_k], 1)?,
             None => owned(&raw_k)?,
         };
         *keys = Some(all_k.clone());
@@ -2927,7 +2927,7 @@ impl Qwen4ExpModel {
         };
         let blocks = mlx_rs::ops::reshape(&blocks, &[b, n_blocks, ratio, hd])?;
         let pooled = mlx_rs::ops::mean_axis(&blocks, 2, false)?;
-        let pooled = mlx_rs::fast::rms_norm(&pooled, &w.k_layernorm, eps)?;
+        let pooled = mlx_rs::fast::rms_norm(&pooled, Some(&w.k_layernorm), eps)?;
         // Each block sits where its first token does: `j * ratio` for a text sequence, that
         // token's 3-D position for an image one.
         let pooled = match at {
@@ -2941,7 +2941,7 @@ impl Qwen4ExpModel {
             }
         };
 
-        let q = mlx_rs::fast::rms_norm(&q, &w.q_layernorm, eps)?;
+        let q = mlx_rs::fast::rms_norm(&q, Some(&w.q_layernorm), eps)?;
         let q = mlx_rs::ops::transpose_axes(&q, &[0, 2, 1, 3])?; // [b, nh, s, hd]
         let q = self.rotate(&q, offset, at)?;
 
@@ -2966,7 +2966,7 @@ impl Qwen4ExpModel {
         )?;
         let visible = mlx_rs::ops::broadcast_to(&visible, &[b, s, n_blocks])?;
         let neg_inf = scalar(f32::NEG_INFINITY);
-        let scores = mlx_rs::ops::r#where(&visible, &scores, &neg_inf)?;
+        let scores = mlx_rs::ops::select(&visible, &scores, &neg_inf)?;
 
         let top_k = (cfg.indexer_budget as i32 / ratio).min(n_blocks);
         let order =
@@ -2974,7 +2974,7 @@ impl Qwen4ExpModel {
         let top = order.try_index((.., .., ..top_k))?.as_dtype(Dtype::Int32)?;
         let top_visible = take_along_axis(&visible, &top, -1)?;
         // A pick that is not visible (fewer past blocks than `top_k`) goes to a sentinel column.
-        let top = mlx_rs::ops::r#where(&top_visible, &top, Array::from_int(n_blocks))?;
+        let top = mlx_rs::ops::select(&top_visible, &top, Array::from_int(n_blocks))?;
         let keep_block = mlx_rs::ops::zeros_dtype(&[b, s, n_blocks + 1], Dtype::Bool)?;
         let keep_block = put_along_axis(&keep_block, &top, Array::from_bool(true), -1)?;
         let keep_block = keep_block.try_index((.., .., ..n_blocks))?;
@@ -2983,7 +2983,7 @@ impl Qwen4ExpModel {
         let tail = kv_len - n_blocks * ratio;
         if tail > 0 {
             let pad = mlx_rs::ops::zeros_dtype(&[b, s, tail], Dtype::Bool)?;
-            keep = mlx_rs::ops::concatenate_axis(&[&keep, &pad], -1)?;
+            keep = mlx_rs::ops::concatenate(&[&keep, &pad], -1)?;
         }
         // The query's own trailing partial block is always visible, nothing after the query ever is.
         let key_pos: Vec<i32> = (0..kv_len).collect();
@@ -3061,7 +3061,7 @@ impl Qwen4ExpModel {
             Some(c) => c.clone(),
             None => mlx_rs::ops::zeros_dtype(&[1, n, stream], Dtype::Float32)?,
         };
-        let full = mlx_rs::ops::concatenate_axis(&[&history_rows, &normed], 1)?;
+        let full = mlx_rs::ops::concatenate(&[&history_rows, &normed], 1)?;
         if let (Some(first), 2) = (first_row, s) {
             *first = Some(owned(&full.try_index((.., 1..(1 + n), ..))?)?);
         }
@@ -3220,9 +3220,9 @@ mod attention_block_tests {
                 .unwrap();
             diff.eval().unwrap();
             assert!(
-                diff.item::<f32>() < 1e-5,
+                diff.item_cast::<f32>() < 1e-5,
                 "rows {rows}: {}",
-                diff.item::<f32>()
+                diff.item_cast::<f32>()
             );
         }
     }
