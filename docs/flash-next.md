@@ -623,6 +623,12 @@ and writes `mtp.safetensors` and `mtp.json` into the model directory. The server
   because with every expert held a plain step got cheaper (it was 27.9 ms at 12 GB) and the verify did not. The
   governor starts the first rounds cold (it measured 100 ms a token with drafts against 43 plain, switched
   off, and switched on again at 21 against 27), so a 600-token run gains less than a long one.
+- **With every expert resident the head does not pay, so the head keeps the pool path.** Tried: the same checkpoint
+  with all 18.1 GB held (no pool, no routing readback) and the head loaded beside them. A plain step is 14 ms
+  (62-72 tokens/s over four runs); a round is a 2.2 ms draft and a 22.5 ms verify (1.6 plain steps, against 1.4 on the
+  pool path) for 1.85 tokens at 85-86% acceptance on code, which is 13.4 ms a token. The measured server runs gave 66-71
+  tokens/s with the head against 61-72 without, inside the noise of two launches of the same configuration, and
+  the governor mostly had nothing to win. Not adopted: a verify pass would have to cost about 1.2 plain steps there.
 - **What it buys here is little, so it is off unless you ask for it.** A verify pass needs about twice
   the experts of a plain step, and expert reads are what limits decode, so drafting saves only the GPU
   part of one step. Measured on a 36 GB M3 Max with the pack and direct reads (median of three 400-token
