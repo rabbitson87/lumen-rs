@@ -962,6 +962,22 @@ mod startup_tests {
     }
 }
 
+/// Whether a converted Qwen4's plan holds every expert although the allowance cannot. The plan
+/// lets the GPU's share decide that, not the allowance ("beyond the allowance" in the app), but
+/// the runner plans within `LUMEN_MEMORY_LIMIT_GB` as a hard cap: sending the allowance would turn
+/// the plan into a pool, at half the speed it promised and without a word. The server's own cap
+/// applies instead.
+fn resident_beyond_allowance(
+    cfg: &PersistentConfig,
+    qwen4: bool,
+    device: flash_next::DeviceMemory,
+) -> bool {
+    qwen4
+        && cfg.context.auto_memory
+        && crate::memory_plan::preview_with_ram(cfg, None, device)
+            .is_some_and(|plan| plan.resident_experts == Some(true) && plan.exceeds_budget)
+}
+
 /// Map `PersistentConfig` → subprocess env. Typed fields are emitted first;
 /// `env_overrides` is applied last so it wins on collision (the UI surfaces a
 /// "shadowed by override" warning when this happens).
@@ -975,8 +991,10 @@ fn apply_env(
     device: flash_next::DeviceMemory,
 ) {
     // ── Core ────────────────────────────────────────────────────────
-    let qwen4 = crate::models::qwen4_layout(Path::new(model_id))
-        == Some(crate::models::Qwen4Layout::Converted);
+    // An empty id (an image-only launch) would resolve `config.json` against the working directory.
+    let qwen4 = !model_id.is_empty()
+        && crate::models::qwen4_layout(Path::new(model_id))
+            == Some(crate::models::Qwen4Layout::Converted);
     // MODEL_ID selects the LLM; omit it for image-only launches (empty id), which
     // load no LLM. In chat mode the server has no default and asks for one.
     if !model_id.is_empty() {
@@ -1044,7 +1062,9 @@ fn apply_env(
         if let Some(g) = cfg.server.cache_limit_gb {
             cmd.env("LUMEN_CACHE_LIMIT_GB", g.to_string());
         }
-        if let Some(g) = cfg.server.memory_limit_gb {
+        if let Some(g) = cfg.server.memory_limit_gb
+            && !resident_beyond_allowance(cfg, qwen4, device)
+        {
             cmd.env("LUMEN_MEMORY_LIMIT_GB", g.to_string());
         }
     }

@@ -4,7 +4,7 @@ use super::{
     CACHE_GB, DeviceMemory, Family, GIB, MemoryPlan, PersistentConfig, default_on, flash_next,
     models, positive, sessions,
 };
-use crate::config::{ExpertMemory, FlashNextDraftHead};
+use crate::config::ExpertMemory;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -38,13 +38,13 @@ impl Weights {
     }
 }
 
-/// Whether the launch turns the draft head on: `LUMEN_QWEN4_MTP` as the server reads it, from the
-/// override that wins or else the Flash-Next card's choice.
+/// Whether the launch turns the draft head on: `LUMEN_QWEN4_MTP` as the server reads it. Only an
+/// override sets it for a converted Qwen4: the Flash-Next card's choice belongs to that model and
+/// is never sent here, so the server leaves the head off (its default) whatever the card says.
 fn draft_head_on(cfg: &PersistentConfig) -> bool {
-    match cfg.env_overrides.get("LUMEN_QWEN4_MTP") {
-        Some(v) => matches!(v.trim(), "auto" | "on" | "1" | "true"),
-        None => cfg.flash_next.draft_head != FlashNextDraftHead::Off,
-    }
+    cfg.env_overrides
+        .get("LUMEN_QWEN4_MTP")
+        .is_some_and(|v| matches!(v.trim(), "auto" | "on" | "1" | "true"))
 }
 
 // Slider updates change the budget, not the checkpoint. Keep just the most

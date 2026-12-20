@@ -448,8 +448,13 @@ pub(crate) fn preview_with_ram(
     let budget = budget
         .or(cfg.server.memory_limit_gb)
         .unwrap_or_else(|| sysinfo::ram_defaults((ram.ram / GIB) as usize).memory_limit_gb);
-    let config: Value = serde_json::from_slice(&fs::read(dir.join("config.json")).ok()?).ok()?;
-    if models::qwen4_config_layout(&config) == Some(models::Qwen4Layout::Converted) {
+    // Flash-Next's plan never read config.json, so a missing or malformed one costs it nothing.
+    let config: Option<Value> = fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    if let Some(config) = &config
+        && models::qwen4_config_layout(config) == Some(models::Qwen4Layout::Converted)
+    {
         return qwen4::plan(cfg, &dir, &config["text_config"], budget, ram);
     }
     if flash_next::is_flash_next_id(id) {
@@ -477,6 +482,7 @@ pub(crate) fn preview_with_ram(
             disk = disk.checked_add(path.metadata().ok()?.len())?;
         }
     }
+    let config = config?;
     let g = geometry(cfg, id, config.get("text_config").unwrap_or(&config), disk)?;
     Some(ModelProfile::Resident(g).preview(cfg, budget, ram))
 }
@@ -669,6 +675,26 @@ mod tests {
             "Resident is the server's own default, so nothing is sent"
         );
         assert!(env.contains_key("LUMEN_MOE_EXPERT_CACHE_GB"));
+        // The runner reads LUMEN_MEMORY_LIMIT_GB as a hard cap on what it plans within. An
+        // allowance that holds every expert goes through; one that cannot is not sent for a plan
+        // that holds them beyond it (it would come back as a pool), and a Pool choice, which
+        // stays inside the allowance, keeps it.
+        assert_eq!(env["LUMEN_MEMORY_LIMIT_GB"], "8");
+        let mut short_allowance = chosen.clone();
+        apply(&mut short_allowance, Some(calculate(&chosen, 6)));
+        let launch = |c: &PersistentConfig| {
+            launch_env_on(
+                c,
+                &dir.to_string_lossy(),
+                Some(100 * GIB),
+                None,
+                ServeKind::Chat,
+                Some(36 * GIB),
+            )
+        };
+        assert!(!launch(&short_allowance).contains_key("LUMEN_MEMORY_LIMIT_GB"));
+        short_allowance.context.expert_memory = crate::config::ExpertMemory::Pool;
+        assert_eq!(launch(&short_allowance)["LUMEN_MEMORY_LIMIT_GB"], "6");
         cfg.advanced.batched_engine = true;
         cfg.advanced.mlx_batch_max = Some(4);
         assert!(calculate(&cfg, 8).context_tokens < context);
@@ -712,10 +738,24 @@ mod tests {
         assert_eq!(off.expert_pool_bytes, without.expert_pool_bytes);
         assert_eq!(off.resident_experts, Some(true));
 
+        // The Flash-Next card is that model's: a converted Qwen4 launch never sends it, so the
+        // server leaves the head off and the plan must not count it.
         for chosen in [FlashNextDraftHead::Auto, FlashNextDraftHead::On] {
             cfg.flash_next.draft_head = chosen;
+            let card = calculate(&cfg);
+            assert_eq!(card.draft_head_bytes, None);
+            assert_eq!(card.weights_bytes, without.weights_bytes);
+            assert_eq!(card.resident_experts, Some(true));
+        }
+        cfg.flash_next.draft_head = FlashNextDraftHead::Off;
+
+        // The env override the launch does send turns it on, and the server reads it as
+        // `auto` or `on`.
+        for value in ["auto", "on"] {
+            cfg.env_overrides
+                .insert("LUMEN_QWEN4_MTP".into(), value.into());
             let on = calculate(&cfg);
-            assert_eq!(on.draft_head_bytes, Some(head));
+            assert_eq!(on.draft_head_bytes, Some(head), "{value}");
             assert_eq!(
                 on.expert_pool_bytes,
                 Some(5 * GIB),
@@ -729,19 +769,13 @@ mod tests {
             );
             assert!(!on.exceeds_budget);
         }
-
-        // The env override the server would read wins over the card, both ways.
         cfg.env_overrides
             .insert("LUMEN_QWEN4_MTP".into(), "off".into());
         assert_eq!(calculate(&cfg).draft_head_bytes, None);
-        cfg.flash_next.draft_head = FlashNextDraftHead::Off;
-        cfg.env_overrides
-            .insert("LUMEN_QWEN4_MTP".into(), "on".into());
-        assert_eq!(calculate(&cfg).draft_head_bytes, Some(head));
-        cfg.env_overrides.remove("LUMEN_QWEN4_MTP");
 
         // The Pool choice plans the same bytes; only the claim of holding them changes.
-        cfg.flash_next.draft_head = FlashNextDraftHead::On;
+        cfg.env_overrides
+            .insert("LUMEN_QWEN4_MTP".into(), "on".into());
         cfg.context.expert_memory = ExpertMemory::Pool;
         let pooled = calculate(&cfg);
         assert_eq!(pooled.draft_head_bytes, Some(head));

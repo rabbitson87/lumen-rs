@@ -3383,6 +3383,32 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "app-qwen4-plan-counts-the-flash-next-card-as-a-draft-head",
+        symptom: "the app's plan counted the draft head when the Flash-Next card said Auto or On, but a converted Qwen4 launch never sends that card, so the server left the head off and could have held every expert resident: the app showed a pool and a smaller context than the Mac would serve",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "fn draft_head_on(cfg: &PersistentConfig) -> bool {",
+            replace: "fn draft_head_on(cfg: &PersistentConfig) -> bool { if cfg.flash_next.draft_head != crate::config::FlashNextDraftHead::Off { return true; } /* defect: the card counts */",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_plan_counts_the_draft_head_only_while_it_is_on",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-launch-caps-a-resident-plan-at-the-allowance",
+        symptom: "with Expert memory on Resident and an allowance below what holding every expert needs, the app's plan said every expert is held beyond the allowance, but the launch sent the allowance as LUMEN_MEMORY_LIMIT_GB, which the runner plans within as a hard cap: the server fell back to a pool, at about half the speed the plan showed, with no warning",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/server.rs",
+            find: "&& !resident_beyond_allowance(cfg, qwen4, device)",
+            replace: "&& !(false /* defect: the allowance is always sent */)",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_budget_counts_only_resident_weights_and_drives_launch",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "qwen4-experts-held-resident-with-half-a-pool",
         symptom: "the runner held every expert resident whenever the pool covered half of them, so a Mac with room for part of the experts loaded all 18 GB and ran out of memory instead of serving the rest from the SSD",
         revert: &[Mutation {
