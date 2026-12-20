@@ -22,8 +22,11 @@ pub struct MemoryPlan {
     pub exceeds_budget: bool,
     /// Whether the server holds every routed expert in memory (`true`) or serves them from a pool
     /// (`false`); `None` for a model with no expert pool. The Resident choice lands on `false`
-    /// when the machine's GPU cannot hold them.
+    /// when the machine's GPU cannot hold them, or when the draft head is on.
     pub resident_experts: Option<bool>,
+    /// The draft head's weights, counted in the plan because it is on; `None` when it is off or
+    /// not installed. Only a Qwen4 text model has one.
+    pub draft_head_bytes: Option<u64>,
     pub budget_gb: usize,
     pub effective_budget_bytes: u64,
     pub cache_bytes: u64,
@@ -517,6 +520,7 @@ fn apply(cfg: &mut PersistentConfig, plan: Option<MemoryPlan>) -> Option<MemoryP
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::{Path, PathBuf};
 
     fn gemma(cfg: &PersistentConfig) -> Geometry {
         let text = json!({
@@ -529,10 +533,9 @@ mod tests {
         geometry(cfg, "test", &text, 10 * GIB).unwrap()
     }
 
-    #[test]
-    fn qwen4_budget_counts_only_resident_weights_and_drives_launch() {
-        use crate::server::{ServeKind, launch_env_on};
-        let root = std::env::temp_dir().join(format!("lumen-4-plan-{}", std::process::id()));
+    /// A converted Qwen4 folder of four layers whose experts are one 4 GiB sparse tensor.
+    fn qwen4_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("lumen-4-{name}-{}", std::process::id()));
         let dir = root.join("local-q4");
         fs::create_dir_all(&dir).unwrap();
         let config = json!({
@@ -545,23 +548,38 @@ mod tests {
                 "linear_value_head_dim":128,"linear_conv_kernel_dim":4,"max_position_embeddings":1048576}
         });
         fs::write(dir.join("config.json"), config.to_string()).unwrap();
-        let header = json!({
-            "language_model.model.embed_tokens.weight":{"dtype":"U32","data_offsets":[0,64]},
-            "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight":{"dtype":"U32","data_offsets":[64,128]},
-            "language_model.lm_head.scales":{"dtype":"BF16","data_offsets":[128,160]},
-            "language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight":{"dtype":"U32","data_offsets":[160,160+4*GIB]}
-        }).to_string();
+        sparse_safetensors(
+            &dir.join("model.safetensors"),
+            &json!({
+                "language_model.model.embed_tokens.weight":{"dtype":"U32","data_offsets":[0,64]},
+                "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight":{"dtype":"U32","data_offsets":[64,128]},
+                "language_model.lm_head.scales":{"dtype":"BF16","data_offsets":[128,160]},
+                "language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight":{"dtype":"U32","data_offsets":[160,160+4*GIB]}
+            }),
+            160 + 4 * GIB,
+        );
+        (root, dir)
+    }
+
+    /// A safetensors file of `header`'s tensors whose body is `body` sparse bytes, so a bank
+    /// larger than the spare budget costs no disk.
+    fn sparse_safetensors(path: &Path, header: &Value, body: u64) {
+        let header = header.to_string();
         let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
         bytes.extend(header.as_bytes());
-        // A sparse file exercises a bank larger than the spare budget.
-        let shard = dir.join("model.safetensors");
-        fs::write(&shard, &bytes).unwrap();
+        fs::write(path, &bytes).unwrap();
         fs::OpenOptions::new()
             .write(true)
-            .open(shard)
+            .open(path)
             .unwrap()
-            .set_len(bytes.len() as u64 + 160 + 4 * GIB)
+            .set_len(bytes.len() as u64 + body)
             .unwrap();
+    }
+
+    #[test]
+    fn qwen4_budget_counts_only_resident_weights_and_drives_launch() {
+        use crate::server::{ServeKind, launch_env_on};
+        let (root, dir) = qwen4_fixture("plan");
         let mut cfg = PersistentConfig {
             models_dir: root.clone(),
             active_model: Some("local-q4".into()),
@@ -657,6 +675,77 @@ mod tests {
         cfg.env_overrides
             .insert("LUMEN_MOE_EXPERT_CACHE_GB".into(), "5".into());
         assert!(preview_with_ram(&cfg, Some(8), 36 * GIB).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The draft head's file sits in the model folder whether or not it is used. The plan counts
+    /// it only while it is on, and a load with a head is served from the pool, never resident.
+    #[test]
+    fn qwen4_plan_counts_the_draft_head_only_while_it_is_on() {
+        use crate::config::{ExpertMemory, FlashNextDraftHead};
+        let (root, dir) = qwen4_fixture("head");
+        let mut cfg = PersistentConfig {
+            models_dir: root.clone(),
+            active_model: Some("local-q4".into()),
+            ..Default::default()
+        };
+        cfg.context.default_max_tokens = 0;
+        cfg.advanced.batched_engine = false;
+        let calculate = |c: &PersistentConfig| preview_with_ram(c, Some(12), 36 * GIB).unwrap();
+        let without = calculate(&cfg);
+        assert_eq!(without.resident_experts, Some(true));
+        assert_eq!(without.draft_head_bytes, None);
+
+        // A 1 GiB bank of experts and a pair of BF16 scales, which the server widens.
+        sparse_safetensors(
+            &dir.join("mtp.safetensors"),
+            &json!({
+                "mtp.fc_hidden.scales":{"dtype":"BF16","data_offsets":[0,64]},
+                "mtp.layers.0.mlp.switch_mlp.gate_proj.weight":{"dtype":"U32","data_offsets":[64,64+GIB]}
+            }),
+            64 + GIB,
+        );
+        let head = GIB + 128;
+        let off = calculate(&cfg);
+        assert_eq!(off.draft_head_bytes, None, "the file alone costs nothing");
+        assert_eq!(off.weights_bytes, without.weights_bytes);
+        assert_eq!(off.expert_pool_bytes, without.expert_pool_bytes);
+        assert_eq!(off.resident_experts, Some(true));
+
+        for chosen in [FlashNextDraftHead::Auto, FlashNextDraftHead::On] {
+            cfg.flash_next.draft_head = chosen;
+            let on = calculate(&cfg);
+            assert_eq!(on.draft_head_bytes, Some(head));
+            assert_eq!(
+                on.expert_pool_bytes,
+                Some(5 * GIB),
+                "the head's experts join the pool"
+            );
+            assert_eq!(on.weights_bytes, without.weights_bytes + head);
+            assert_eq!(
+                on.resident_experts,
+                Some(false),
+                "the server never holds every expert beside a draft head"
+            );
+            assert!(!on.exceeds_budget);
+        }
+
+        // The env override the server would read wins over the card, both ways.
+        cfg.env_overrides
+            .insert("LUMEN_QWEN4_MTP".into(), "off".into());
+        assert_eq!(calculate(&cfg).draft_head_bytes, None);
+        cfg.flash_next.draft_head = FlashNextDraftHead::Off;
+        cfg.env_overrides
+            .insert("LUMEN_QWEN4_MTP".into(), "on".into());
+        assert_eq!(calculate(&cfg).draft_head_bytes, Some(head));
+        cfg.env_overrides.remove("LUMEN_QWEN4_MTP");
+
+        // The Pool choice plans the same bytes; only the claim of holding them changes.
+        cfg.flash_next.draft_head = FlashNextDraftHead::On;
+        cfg.context.expert_memory = ExpertMemory::Pool;
+        let pooled = calculate(&cfg);
+        assert_eq!(pooled.draft_head_bytes, Some(head));
+        assert_eq!(pooled.expert_pool_bytes, Some(5 * GIB));
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -224,6 +224,8 @@ mod imp {
     thread_local! {
         static GATED_DELTA: std::cell::OnceCell<crate::metal_kernel::MetalKernel> =
             const { std::cell::OnceCell::new() };
+        static GATED_DELTA_FIRST: std::cell::OnceCell<crate::metal_kernel::MetalKernel> =
+            const { std::cell::OnceCell::new() };
         static GATED_DELTA_CAPTURE: std::cell::OnceCell<crate::metal_kernel::MetalKernel> =
             const { std::cell::OnceCell::new() };
     }
@@ -249,15 +251,25 @@ mod imp {
         beta: &Array,
         state_in: &Array,
     ) -> Result<(Array, Array)> {
-        let mut outputs = gated_delta_dispatch(q, k, v, g, beta, state_in, false)?.into_iter();
+        let mut outputs =
+            gated_delta_dispatch(q, k, v, g, beta, state_in, Keep::Nothing)?.into_iter();
         let y = outputs.next().expect("kernel produced y");
         let state_out = outputs.next().expect("kernel produced state_out");
         Ok((y, state_out))
     }
 
+    /// Which states a gated-delta launch writes besides the one after its last position.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Keep {
+        Nothing,
+        /// Every position's, as `state_per_pos`.
+        EveryPosition,
+        /// The first position's only, as `first_state`.
+        FirstPosition,
+    }
+
     /// Shared dispatch of the two gated-delta kernels: one shape check, one
-    /// template set, one grid. `capture` picks the capture kernel and its
-    /// extra `state_per_pos` output.
+    /// template set, one grid. `keep` picks the kernel and its extra state output.
     fn gated_delta_dispatch(
         q: &Array,
         k: &Array,
@@ -265,14 +277,14 @@ mod imp {
         g: &Array,
         beta: &Array,
         state_in: &Array,
-        capture: bool,
+        keep: Keep,
     ) -> Result<Vec<Array>> {
         use crate::metal_kernel::{MetalKernel, MetalKernelConfig, with_thread_kernel};
 
-        let fn_name = if capture {
-            "gated_delta_step_kernel_capture"
-        } else {
-            "gated_delta_step_kernel"
+        let fn_name = match keep {
+            Keep::Nothing => "gated_delta_step_kernel",
+            Keep::EveryPosition => "gated_delta_step_kernel_capture",
+            Keep::FirstPosition => "gated_delta_step_kernel_first",
         };
         // Pull dimensions from input shapes. Indices follow the Python ref.
         let q_shape = q.shape();
@@ -318,11 +330,15 @@ mod imp {
 
         config.add_output_arg(&[b, seq, n_v_heads, head_v_dim], q.dtype())?;
         config.add_output_arg(&[b, n_v_heads, head_v_dim, head_k_dim], state_in.dtype())?;
-        if capture {
-            config.add_output_arg(
+        match keep {
+            Keep::Nothing => {}
+            Keep::EveryPosition => config.add_output_arg(
                 &[b, seq, n_v_heads, head_v_dim, head_k_dim],
                 state_in.dtype(),
-            )?;
+            )?,
+            Keep::FirstPosition => {
+                config.add_output_arg(&[b, n_v_heads, head_v_dim, head_k_dim], state_in.dtype())?
+            }
         }
 
         // T is a 0-d int scalar input. MLX dereferences scalar arrays at
@@ -332,8 +348,8 @@ mod imp {
         // Each kernel is constructed with its name as a literal: `cargo xtask
         // test` reads the names off `MetalKernel::new` calls to check that
         // every kernel ran in its Metal 3.1 pass.
-        if capture {
-            with_thread_kernel(
+        match keep {
+            Keep::EveryPosition => with_thread_kernel(
                 &GATED_DELTA_CAPTURE,
                 || {
                     MetalKernel::new(
@@ -346,9 +362,22 @@ mod imp {
                     )
                 },
                 |kernel| kernel.apply(&inputs, &config, 3),
-            )
-        } else {
-            with_thread_kernel(
+            ),
+            Keep::FirstPosition => with_thread_kernel(
+                &GATED_DELTA_FIRST,
+                || {
+                    MetalKernel::new(
+                        "gated_delta_step_first",
+                        &["q", "k", "v", "g", "beta", "state_in", "T"],
+                        &["y", "state_out", "first_state"],
+                        GATED_DELTA_FIRST_KERNEL_SOURCE,
+                        /* ensure_row_contiguous */ true,
+                        /* atomic_outputs */ false,
+                    )
+                },
+                |kernel| kernel.apply(&inputs, &config, 3),
+            ),
+            Keep::Nothing => with_thread_kernel(
                 &GATED_DELTA,
                 || {
                     MetalKernel::new(
@@ -361,7 +390,7 @@ mod imp {
                     )
                 },
                 |kernel| kernel.apply(&inputs, &config, 2),
-            )
+            ),
         }
     }
 
@@ -440,6 +469,80 @@ mod imp {
         }
     "#;
 
+    /// [`GATED_DELTA_KERNEL_SOURCE`]'s recurrence with the state after position 0 also written, to
+    /// `first_state` `[B, Hv, Dv, Dk]`: the same arithmetic in the same order, so `y` and
+    /// `state_out` are the plain kernel's bit for bit, and `first_state` is what a launch over
+    /// position 0 alone writes.
+    pub const GATED_DELTA_FIRST_KERNEL_SOURCE: &str = r#"
+        auto n = thread_position_in_grid.z;
+        auto b_idx = n / Hv;
+        auto hv_idx = n % Hv;
+        auto hk_idx = hv_idx / (Hv / Hk);
+        constexpr int n_per_t = Dk / 32;
+
+        auto q_ = q + b_idx * T * Hk * Dk + hk_idx * Dk;
+        auto k_ = k + b_idx * T * Hk * Dk + hk_idx * Dk;
+        auto v_ = v + b_idx * T * Hv * Dv + hv_idx * Dv;
+        y += b_idx * T * Hv * Dv + hv_idx * Dv;
+
+        auto dk_idx = thread_position_in_threadgroup.x;
+        auto dv_idx = thread_position_in_grid.y;
+
+        auto i_state = state_in + (n * Dv + dv_idx) * Dk;
+        auto o_state = state_out + (n * Dv + dv_idx) * Dk;
+        auto f_state = first_state + (n * Dv + dv_idx) * Dk;
+
+        float state[n_per_t];
+        for (int i = 0; i < n_per_t; ++i) {
+          auto s_idx = n_per_t * dk_idx + i;
+          state[i] = static_cast<float>(i_state[s_idx]);
+        }
+
+        auto g_ = g + b_idx * T * Hv;
+        auto beta_ = beta + b_idx * T * Hv;
+
+        for (int t = 0; t < T; ++t) {
+          float kv_mem = 0.0f;
+          for (int i = 0; i < n_per_t; ++i) {
+            auto s_idx = n_per_t * dk_idx + i;
+            state[i] = state[i] * g_[hv_idx];
+            kv_mem += state[i] * k_[s_idx];
+          }
+          kv_mem = simd_sum(kv_mem);
+
+          auto delta = (v_[dv_idx] - kv_mem) * beta_[hv_idx];
+
+          float out = 0.0f;
+          for (int i = 0; i < n_per_t; ++i) {
+            auto s_idx = n_per_t * dk_idx + i;
+            state[i] = state[i] + k_[s_idx] * delta;
+            out += state[i] * q_[s_idx];
+          }
+          out = simd_sum(out);
+          if (thread_index_in_simdgroup == 0) {
+            y[dv_idx] = static_cast<InT>(out);
+          }
+
+          if (t == 0) {
+            for (int i = 0; i < n_per_t; ++i) {
+              auto s_idx = n_per_t * dk_idx + i;
+              f_state[s_idx] = static_cast<StT>(state[i]);
+            }
+          }
+
+          q_ += Hk * Dk;
+          k_ += Hk * Dk;
+          v_ += Hv * Dv;
+          y += Hv * Dv;
+          g_ += Hv;
+          beta_ += Hv;
+        }
+        for (int i = 0; i < n_per_t; ++i) {
+          auto s_idx = n_per_t * dk_idx + i;
+          o_state[s_idx] = static_cast<StT>(state[i]);
+        }
+    "#;
+
     /// Capture-variant dispatch. Returns `(y, state_out, state_per_pos)` where
     /// `state_per_pos: [B, seq, Hv, Dv, Dk]` (dtype = state_in.dtype).
     pub fn gated_delta_step_kernel_capture(
@@ -450,11 +553,42 @@ mod imp {
         beta: &Array,
         state_in: &Array,
     ) -> Result<(Array, Array, Array)> {
-        let mut outputs = gated_delta_dispatch(q, k, v, g, beta, state_in, true)?.into_iter();
+        let mut outputs =
+            gated_delta_dispatch(q, k, v, g, beta, state_in, Keep::EveryPosition)?.into_iter();
         let y = outputs.next().expect("kernel produced y");
         let state_out = outputs.next().expect("kernel produced state_out");
         let state_per_pos = outputs.next().expect("kernel produced state_per_pos");
         Ok((y, state_out, state_per_pos))
+    }
+
+    /// The capture kernel's recurrence with only the state after the first position kept:
+    /// [`GATED_DELTA_FIRST_KERNEL_SOURCE`]. A verify block of two rows needs the state after its
+    /// first row when the second is rejected, and writing that one state is two thirds of what
+    /// [`gated_delta_step_kernel_capture`] writes. Returns `(y, state_out, first_state)`.
+    ///
+    /// Each position equals a launch of its own over the state before it only while the state is
+    /// f32: the kernel carries it in registers between positions, a launch of its own would round
+    /// it to the state dtype first. Any other state dtype is refused.
+    pub fn gated_delta_step_kernel_first(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        g: &Array,
+        beta: &Array,
+        state_in: &Array,
+    ) -> Result<(Array, Array, Array)> {
+        if state_in.dtype() != mlx_rs::Dtype::Float32 {
+            return Err(anyhow::anyhow!(
+                "gated_delta_step_kernel_first: the state must be f32 for each position to equal a launch of its own, got {:?}",
+                state_in.dtype()
+            ));
+        }
+        let mut outputs =
+            gated_delta_dispatch(q, k, v, g, beta, state_in, Keep::FirstPosition)?.into_iter();
+        let y = outputs.next().expect("kernel produced y");
+        let state_out = outputs.next().expect("kernel produced state_out");
+        let first_state = outputs.next().expect("kernel produced first_state");
+        Ok((y, state_out, first_state))
     }
 
     /// `Qwen3NextRMSNormGated.__call__` (gate path):
@@ -910,12 +1044,15 @@ mod imp {
 #[allow(unused_imports)] // Consumed by Phase 3b.5 SSM block assembly.
 pub use imp::{
     LinAttnPrework, compute_g, gated_delta_step_kernel, gated_delta_step_kernel_capture,
-    linattn_prework_fused, rms_norm_gated, rms_norm_gated_fused, rms_norm_gated_legacy,
+    gated_delta_step_kernel_first, linattn_prework_fused, rms_norm_gated, rms_norm_gated_fused,
+    rms_norm_gated_legacy,
 };
 
 #[cfg(all(test, feature = "mlx-native"))]
 mod capture_kernel_tests {
-    use super::imp::{gated_delta_step_kernel, gated_delta_step_kernel_capture};
+    use super::imp::{
+        gated_delta_step_kernel, gated_delta_step_kernel_capture, gated_delta_step_kernel_first,
+    };
     use mlx_rs::{Array, Dtype};
 
     /// Deterministic inputs in [-0.5, 0.5]: `sin((i + 1) * seed) / 2`.
@@ -944,6 +1081,45 @@ mod capture_kernel_tests {
     #[test]
     fn capture_matches_base_and_per_position_in_bf16() {
         capture_matches_base_and_per_position_as(Dtype::Bfloat16);
+    }
+
+    /// The first-position kernel is two launches of the plain kernel in one: `y` and the final
+    /// state from both, the first state from the first launch, bit for bit, over distinct
+    /// activations; and a state that is not f32 is refused, because there the carry would differ.
+    #[test]
+    fn the_first_position_kernel_equals_two_plain_launches() {
+        let (b, t, hk, hv, dk, dv) = (1i32, 2i32, 2i32, 4i32, 64i32, 8i32);
+        let act = |n: i32, seed: f32, shape: &[i32]| {
+            Array::from_slice(&mk(n as usize, seed), shape)
+                .as_dtype(Dtype::Bfloat16)
+                .unwrap()
+        };
+        let q = act(b * t * hk * dk, 0.11, &[b, t, hk, dk]);
+        let k = act(b * t * hk * dk, 0.13, &[b, t, hk, dk]);
+        let v = act(b * t * hv * dv, 0.17, &[b, t, hv, dv]);
+        let g = act(b * t * hv, 0.23, &[b, t, hv]);
+        let beta = act(b * t * hv, 0.19, &[b, t, hv]);
+        let state = Array::from_slice(&mk((b * hv * dv * dk) as usize, 0.05), &[b, hv, dv, dk]);
+        // The plain kernel takes one position per launch: split each input along its T axis.
+        let parts = |a: &Array| mlx_rs::ops::split_equal(a, t, 1).unwrap();
+        let (qs, ks, vs, gs, bs) = (parts(&q), parts(&k), parts(&v), parts(&g), parts(&beta));
+        let launch = |r: usize, s: &Array| {
+            gated_delta_step_kernel(&qs[r], &ks[r], &vs[r], &gs[r], &bs[r], s).unwrap()
+        };
+        let (y0, s0) = launch(0, &state);
+        let (y1, s1) = launch(1, &s0);
+        let (y, last, first) =
+            gated_delta_step_kernel_first(&q, &k, &v, &g, &beta, &state).unwrap();
+        let both = mlx_rs::ops::concatenate(&[&y0, &y1], 1).unwrap();
+        for a in [&both, &s1, &s0, &y, &last, &first] {
+            a.eval().unwrap();
+        }
+        assert_eq!(max_abs_diff(&y, &both), 0.0, "y");
+        assert_eq!(max_abs_diff(&last, &s1), 0.0, "the state after position 1");
+        assert_eq!(max_abs_diff(&first, &s0), 0.0, "the state after position 0");
+
+        let bf16 = state.as_dtype(Dtype::Bfloat16).unwrap();
+        assert!(gated_delta_step_kernel_first(&q, &k, &v, &g, &beta, &bf16).is_err());
     }
 
     fn capture_matches_base_and_per_position_as(dt: Dtype) {

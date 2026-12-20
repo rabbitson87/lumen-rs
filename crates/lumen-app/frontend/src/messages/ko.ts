@@ -39,6 +39,7 @@ export const ko: Record<string, string> = {
   "memory.experts.resident.hint": "모든 전문가를 메모리에 올립니다: 속도가 약 2배입니다. 다른 앱이 메모리를 쓰고 있으면 시작할 때 한 번 시스템이 압축하거나 스왑합니다.",
   "memory.experts.pool.hint": "시작 시 남은 메모리에 맞춘 풀을 쓰고 나머지는 SSD에서 읽습니다: 느리지만 다른 앱을 건드리지 않고 긴 프롬프트 여유가 큽니다.",
   "memory.experts.cannot": "이 Mac의 GPU는 모든 전문가를 담을 수 없어 풀로 서비스합니다.",
+  "memory.experts.head": "드래프트 헤드가 켜져 있어 전문가를 풀로 서비스하고, 헤드의 전문가는 풀 옆에 둡니다. 모든 전문가를 메모리에 올리려면 드래프트 헤드를 끄세요.",
   "memory.experts.beyond": "전문가를 모두 메모리에 올리면 허용량을 넘습니다. 시스템이 다른 앱을 압축하거나 스왑해 자리를 만듭니다. 허용량 안에 머물려면 풀을 고르세요.",
   "memory.pool": "전문가 풀",
   "memory.streamed": "SSD 스트리밍 및 컨텍스트 조절",

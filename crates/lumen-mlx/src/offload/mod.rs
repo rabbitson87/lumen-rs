@@ -79,8 +79,9 @@ lumen_flags::flag! {
     /// not resident are read into slots on an async ticket. The next layer call waits for those
     /// reads, usually landed by then, and finds them resident. Only which experts are resident
     /// when changes, never the output (with `LUMEN_QWEN4_MTP`, the draft governor picks rounds
-    /// by measured speed, so a faster step can change which tokens a verify pass computes; that
-    /// holds for any speed change). Only Flash-Next (`qwen4_exp`) asks; other models are
+    /// by measured speed, so a faster step changes which rounds run; the text is the same, since a
+    /// verify pass computes what the decode steps it stands in for would). Only Flash-Next
+    /// (`qwen4_exp`) asks; other models are
     /// unaffected. Measured on the real checkpoint (M3 Max, server, ABBA, warm tok/s, pools
     /// exact): at 15 GB, +14.6% plain, +17.3% with drafts, +7.1% on the `3,64,top` copy, +18.5%
     /// on the copy with drafts; at 6.7 GB, +10.7%, +13.8%, +14.2%, +15.9%. The hit rate rises

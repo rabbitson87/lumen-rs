@@ -3344,6 +3344,45 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "app-qwen4-plan-counts-a-draft-head-that-is-off",
+        symptom: "the app's plan summed every safetensors file in the model folder, so an installed draft head that was switched off (the default) took its bytes (about 1.5 GB) out of the context and could turn a Resident plan into a pool",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "let head = (draft_head_on(cfg) && w.head() > 0).then(|| w.head());",
+            replace: "let head = (w.head() > 0).then(|| w.head()); // defect: the head counts while it is off",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_plan_counts_the_draft_head_only_while_it_is_on",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-plan-ignores-a-draft-head-that-is-on",
+        symptom: "the app's plan left the draft head's bytes out when speculation was on, so the pool the server was told to plan around was smaller than its experts and the context was sized on memory the head then took",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "let w = if head.is_some() { w.with_head() } else { w };",
+            replace: "let w = w; // defect: the head's bytes are never counted",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_plan_counts_the_draft_head_only_while_it_is_on",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-plan-promises-resident-experts-with-a-draft-head",
+        symptom: "the app's plan said every expert would be held resident while the draft head was on, but the server serves a load with a head from the pool, so the Resident chip showed a speed the launch did not have",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "&& head.is_none()",
+            replace: "&& true /* defect: the head is not asked */",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_plan_counts_the_draft_head_only_while_it_is_on",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "qwen4-experts-held-resident-with-half-a-pool",
         symptom: "the runner held every expert resident whenever the pool covered half of them, so a Mac with room for part of the experts loaded all 18 GB and ran out of memory instead of serving the rest from the SSD",
         revert: &[Mutation {
@@ -3743,6 +3782,123 @@ static DEFECTS: &[Defect] = &[
         }],
         guards: &[mlx(
             "qwen4_exp::model::gdn::tests::a_verify_pass_equals_the_composed_ops_and_each_row_its_own_step",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-first-state-is-the-last",
+        symptom: "the gated-delta kernel that runs a verify block's two rows in one launch wrote the state after the last row where the state after the first belongs, so a rejected draft rolled the layer back to a state that had already taken the draft",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_ssm.rs",
+            find: "if (t == 0) {",
+            replace: "if (t == T - 1) { // defect: the first state is the last",
+        }],
+        guards: &[mlx(
+            "native_ssm::capture_kernel_tests::the_first_position_kernel_equals_two_plain_launches",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-rollback-state-is-the-final-state",
+        symptom: "a verify block's gated-delta layer handed back its final state as the state after the first row, so the state a rejected draft rolls back to had taken the draft",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: "(y, state, Some(first))",
+            replace: "(y, state.clone(), Some(state)) // defect: the rollback state is the final state",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::a_verify_pass_equals_the_composed_ops_and_each_row_its_own_step",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-shared-expert-takes-a-verify-block-whole",
+        symptom: "the shared expert multiplied a verify block's rows in one matmul, which MLX runs as another kernel than a decode step's, so each row's shared-expert output differed from that row's own step in the low bits, the second row's text diverged from plain decoding, and MTP's greedy text was not the plain text",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe.rs",
+            find: "let rows = gate_block_rows(w, x);",
+            replace: "let rows: Option<i32> = None; // defect: the block's rows are not asked",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::a_verify_block_runs_the_shared_expert_as_each_row_alone",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-shared-expert-gate-takes-a-verify-block-whole",
+        symptom: "the shared expert's gate projected a verify block's rows in one matmul, so the sigmoid that scales the shared expert differed from each row's own step in the low bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe.rs",
+            find: "project_gate_block(x, &w.shared_gate, rows)",
+            replace: "project_gate_block(x, &w.shared_gate, None /* defect: the gate takes the block whole */)",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::a_verify_block_runs_the_shared_expert_as_each_row_alone",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-shared-expert-down-takes-a-verify-block-whole",
+        symptom: "the shared expert's down projection took a verify block's rows in one matmul, so its output differed from each row's own step in the low bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe.rs",
+            find: "linear_block(&activated, &down_proj, rows)",
+            replace: "linear_block(&activated, &down_proj, None /* defect: the down projection takes the block whole */)",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::a_verify_block_runs_the_shared_expert_as_each_row_alone",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-shared-expert-gate-and-up-swap-in-one-launch",
+        symptom: "the launch that projects the shared expert's gate and up together handed them back swapped, so silu was applied to the up projection and a verify block's shared expert was another function",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe.rs",
+            find: "let [gate, up]: [Array; 2] = outputs",
+            replace: "let [up, gate]: [Array; 2] /* defect: the outputs are swapped */ = outputs",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::a_verify_block_runs_the_shared_expert_as_each_row_alone",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-verify-block-attends-whole",
+        symptom: "a verify block's two query rows attended as one block, which MLX runs with another kernel than a decode step's one query where the key count crosses 1,024 or 8,193, so the round that crossed left a state the plain loop would not and a near-tied token went the other way later in the text",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "if each_row_alone && rows == VERIFY_ROWS_I32 {",
+            replace: "if false /* defect: the block attends whole */ && each_row_alone && rows == VERIFY_ROWS_I32 {",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::attention_block_tests::two_query_rows_attend_as_each_row_alone_at_every_key_length",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-verify-row-zero-attends-the-key-after-it",
+        symptom: "a verify block's first row attended over the block's whole key range instead of the keys up to itself, so it saw one key more than the decode step it stands in for and its attention differed",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "let keys = kv - (VERIFY_ROWS_I32 - 1 - r);",
+            replace: "let keys = kv; /* defect: every row sees every key */",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::attention_block_tests::two_query_rows_attend_as_each_row_alone_at_every_key_length",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-host-argmax-takes-the-last-of-equal-maxima",
+        symptom: "a speculative round picked the highest-index token where the best logits are equal, while a plain step's GPU argmax picks the lowest, so a draft that was accepted could emit a different token than plain decoding and the text diverged at the first near-tie",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: "        .enumerate()\n        .rev()\n        .max_by(|a, b| a.1.total_cmp(b.1))",
+            replace: "        .enumerate()\n        .max_by(|a, b| a.1.total_cmp(b.1))",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::the_host_argmax_names_the_token_the_gpu_argmax_names_where_the_best_are_equal",
         )],
         ..PLAIN
     },

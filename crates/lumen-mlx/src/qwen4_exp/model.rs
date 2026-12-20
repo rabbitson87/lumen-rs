@@ -25,6 +25,7 @@ use crate::native_moe::{
     SwitchExpertWeights, SwitchGluWeights, moe_after_routing, moe_after_routing_with_shared,
     moe_block_forward, moe_ranked, moe_router, shared_graph,
 };
+use crate::native_qmv::decode_qmv_rows;
 use crate::native_quant::MODE_AFFINE;
 use crate::native_rope::rope;
 use crate::native_ssm::{compute_g, gated_delta_step_kernel};
@@ -1002,6 +1003,45 @@ pub struct Qwen4ExpCache {
     mrope: Option<MropeState>,
 }
 
+#[cfg(test)]
+impl Qwen4ExpCache {
+    /// Every array of this state with its valid contents on the host (a key-value buffer cut at
+    /// its offset, so two states of one text compare whatever room their buffers have), labelled
+    /// by layer and array: for tests that ask whether two ways to reach a position left the same
+    /// bits.
+    pub(crate) fn state_dump(&self) -> Result<Vec<(String, Vec<f32>)>> {
+        let host = |a: &Array| -> Result<Vec<f32>> {
+            let f = a.as_dtype(Dtype::Float32)?;
+            f.eval()?;
+            Ok(f.try_as_slice::<f32>()?.to_vec())
+        };
+        let mut out = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            match layer {
+                LayerState::Gdn(g) => {
+                    for (j, a) in g.conv.iter().chain(g.state.iter()).enumerate() {
+                        out.push((format!("layer {i} gdn array {j}"), host(a)?));
+                    }
+                }
+                LayerState::Qsa(q) => {
+                    let (k, v) = q.kv.prefix_views(q.kv.offset())?;
+                    if let (Some(k), Some(v)) = (&k, &v) {
+                        out.push((format!("layer {i} qsa keys"), host(k)?));
+                        out.push((format!("layer {i} qsa values"), host(v)?));
+                    }
+                    if let Some(keys) = &q.indexer_keys {
+                        out.push((format!("layer {i} qsa indexer keys"), host(keys)?));
+                    }
+                }
+            }
+        }
+        for (k, a) in self.ple_conv.iter().flatten().enumerate() {
+            out.push((format!("n-gram injection {k} conv"), host(a)?));
+        }
+        Ok(out)
+    }
+}
+
 /// How far one array of a layer's state is from the same array in another cache.
 #[derive(Debug, Clone, Copy)]
 pub struct StateGap {
@@ -1807,6 +1847,75 @@ fn load_ple(
         table,
         dilation: cfg.ngram_size as i32,
     })
+}
+
+/// Rows of a verify block.
+const VERIFY_ROWS_I32: i32 = 2;
+
+/// The new query rows `q` (`[1, heads, rows, dim]`) attending over the cache `k`, `v`: dense, or
+/// through the indexer's boolean `mask` (already causal) once the context outgrew its budget.
+/// `each_row_alone` asks for the two rows of a verify block to attend as the decode steps they
+/// stand in for (see [`attend_each_row_alone`]). `scores_budget` bounds the bytes of the scores a
+/// masked attention builds at once.
+fn attend(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    mask: Option<&Array>,
+    each_row_alone: bool,
+    scores_budget: i64,
+) -> Result<Array> {
+    let rows = q.shape()[2];
+    if each_row_alone && rows == VERIFY_ROWS_I32 {
+        return attend_each_row_alone(q, k, v, scale, mask);
+    }
+    match mask {
+        Some(mask) => {
+            let kv_len = i64::from(k.shape()[2]);
+            // Query rows attended together: the scores are `heads x rows x kv_len` f32.
+            let per_block = (scores_budget / (i64::from(q.shape()[1]) * kv_len * 4).max(1))
+                .max(MIN_ATTENTION_ROWS);
+            sdpa_with_mask_in_blocks(q, k, v, scale, mask, per_block)
+        }
+        None => sdpa(q, k, v, scale, rows > 1),
+    }
+}
+
+/// Attention of a verify block's two query rows, each as the decode step it stands in for runs
+/// it: one query over the keys up to itself (row 0 one key fewer than the block holds), with that
+/// row's slice of the mask where the indexer made one. MLX picks its attention kernel by the
+/// number of keys and of queries, and a block of two over `n + 2` keys is not one query over `n + 1`
+/// in the last bits at the lengths where the choice changes (1,024, 1,025 and 8,193 keys, in bf16
+/// and f32, dense and masked): the round that crosses one leaves a state the plain loop would
+/// not, and a near-tied token later goes the other way.
+fn attend_each_row_alone(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    mask: Option<&Array>,
+) -> Result<Array> {
+    let kv = k.shape()[2];
+    let mut rows = Vec::with_capacity(VERIFY_ROWS_I32 as usize);
+    for r in 0..VERIFY_ROWS_I32 {
+        let keys = kv - (VERIFY_ROWS_I32 - 1 - r);
+        let q_r = q.try_index((.., .., r..r + 1, ..))?;
+        let k_r = k.try_index((.., .., ..keys, ..))?;
+        let v_r = v.try_index((.., .., ..keys, ..))?;
+        rows.push(match mask {
+            Some(m) => sdpa_with_mask(
+                &q_r,
+                &k_r,
+                &v_r,
+                scale,
+                &m.try_index((.., .., r..r + 1, ..keys))?,
+            )?,
+            None => sdpa(&q_r, &k_r, &v_r, scale, false)?,
+        });
+    }
+    let refs: Vec<&Array> = rows.iter().collect();
+    Ok(mlx_rs::ops::concatenate(&refs, 2)?)
 }
 
 /// `sdpa_with_mask`, `rows` query rows at a time. A row's attention does not depend on the
@@ -2878,7 +2987,9 @@ impl Qwen4ExpModel {
         probe::stage(Stage::HcAttn, &[&x, &inject])?;
         let x = match (&layer.mixer, &mut *state) {
             (Mixer::Gdn(w), LayerState::Gdn(st)) => self.gdn_forward(w, &x, st, first_row)?,
-            (Mixer::Qsa(w), LayerState::Qsa(st)) => self.qsa_forward(w, &x, st, at)?,
+            (Mixer::Qsa(w), LayerState::Qsa(st)) => {
+                self.qsa_forward(w, &x, st, at, first_row.is_some())?
+            }
             _ => bail!("cache layer kind does not match the layer"),
         };
         if probe::sync_on() {
@@ -3061,8 +3172,17 @@ impl Qwen4ExpModel {
         gdn_ops(&dims, w, x, st, first_row)
     }
 
-    /// `Attention.__call__` with the QSA indexer.
-    fn qsa_forward(&self, w: &Qsa, x: &Array, st: &mut QsaState, at: RopeAt<'_>) -> Result<Array> {
+    /// `Attention.__call__` with the QSA indexer. `verify` says the two rows are an MTP verify
+    /// block, which attends as the two decode steps it stands in for (see
+    /// [`attend_each_row_alone`]).
+    fn qsa_forward(
+        &self,
+        w: &Qsa,
+        x: &Array,
+        st: &mut QsaState,
+        at: RopeAt<'_>,
+        verify: bool,
+    ) -> Result<Array> {
         let cfg = &self.cfg;
         let (b, s) = (x.shape()[0], x.shape()[1]);
         let (nh, nkv, hd) = (
@@ -3100,17 +3220,15 @@ impl Qwen4ExpModel {
         let (k_all, v_all) = st.kv.update_and_fetch(&k, &v)?;
 
         let scale = (hd as f32).powf(-0.5);
-        let attn = match &sparse {
-            // The mask is boolean and already causal.
-            Some(mask) => {
-                let kv_len = k_all.shape()[2] as i64;
-                // Query rows attended together: the scores are `heads x rows x kv_len` f32.
-                let rows = (self.scores_budget as i64 / (i64::from(nh) * kv_len * 4).max(1))
-                    .max(MIN_ATTENTION_ROWS);
-                sdpa_with_mask_in_blocks(&q, &k_all, &v_all, scale, mask, rows)?
-            }
-            None => sdpa(&q, &k_all, &v_all, scale, s > 1)?,
-        };
+        let attn = attend(
+            &q,
+            &k_all,
+            &v_all,
+            scale,
+            sparse.as_ref(),
+            verify && decode_qmv_rows::get(),
+            self.scores_budget as i64,
+        )?;
         let attn = mlx_rs::ops::transpose_axes(&attn, &[0, 2, 1, 3])?;
         let attn = mlx_rs::ops::reshape(&attn, &[b, s, nh * hd])?;
         let gated = mlx_rs::ops::multiply(&attn, &mlx_rs::ops::sigmoid(&gate)?)?;
@@ -3420,6 +3538,107 @@ mod staging_choice_tests {
 #[cfg(test)]
 mod attention_block_tests {
     use super::*;
+
+    fn bits(a: &Array) -> Vec<u32> {
+        let f = a.as_dtype(Dtype::Float32).unwrap();
+        f.eval().unwrap();
+        f.as_slice::<f32>().iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The key lengths at which `attend` over a block of two query rows differs in its bits from
+    /// the two single-row attentions a plain loop makes (row 0 sees one key fewer than row 1), with
+    /// a dense attention or through a mask that keeps most keys of each row.
+    fn key_lengths_where_two_rows_differ(
+        (h, kvh, d): (i32, i32, i32),
+        dtype: Dtype,
+        masked: bool,
+        each_row_alone: bool,
+        lengths: impl IntoIterator<Item = i32>,
+    ) -> Vec<i32> {
+        let normal = |shape: &[i32]| {
+            mlx_rs::random::normal::<f32>(shape, None, None, &crate::test_support::key())
+                .unwrap()
+                .as_dtype(dtype)
+                .unwrap()
+        };
+        let mut differ = Vec::new();
+        for kv in lengths {
+            let q = normal(&[1, h, 2, d]);
+            let k = normal(&[1, kvh, kv, d]);
+            let v = normal(&[1, kvh, kv, d]);
+            // Row r keeps every key up to itself but each seventh.
+            let pos = Array::from_slice(&(0..kv).collect::<Vec<i32>>(), &[1, 1, kv]);
+            let own = Array::from_slice(&[kv - 2, kv - 1], &[1, 2, 1]);
+            let seventh = mlx_rs::ops::ne(
+                mlx_rs::ops::remainder(&pos, Array::from_int(7)).unwrap(),
+                Array::from_int(3),
+            )
+            .unwrap();
+            let keep =
+                mlx_rs::ops::logical_and(mlx_rs::ops::le(&pos, &own).unwrap(), &seventh).unwrap();
+            let mask = mlx_rs::ops::expand_dims(&keep, 1).unwrap();
+            let mask = masked.then_some(&mask);
+            let both = attend(&q, &k, &v, 0.0625, mask, each_row_alone, 1 << 30).unwrap();
+            let row = |r: i32, keys: i32| {
+                let q_r = q.try_index((.., .., r..r + 1, ..)).unwrap();
+                let (k_r, v_r) = (
+                    k.try_index((.., .., ..keys, ..)).unwrap(),
+                    v.try_index((.., .., ..keys, ..)).unwrap(),
+                );
+                match mask {
+                    Some(m) => sdpa_with_mask(
+                        &q_r,
+                        &k_r,
+                        &v_r,
+                        0.0625,
+                        &m.try_index((.., .., r..r + 1, ..keys)).unwrap(),
+                    ),
+                    None => sdpa(&q_r, &k_r, &v_r, 0.0625, false),
+                }
+                .unwrap()
+            };
+            let alone = mlx_rs::ops::concatenate(&[&row(0, kv - 1), &row(1, kv)], 2).unwrap();
+            if bits(&both) != bits(&alone) {
+                differ.push(kv);
+            }
+        }
+        differ
+    }
+
+    /// Qwen4's attention shape (16 query heads, 2 key heads, head dim 256). A verify block's two
+    /// rows attend as each row alone does in a decode step at every key length, dense and masked.
+    /// Without `each_row_alone` they do not at 1,024, 1,025 and 8,193 keys: MLX's attention
+    /// kernel changes there, and the round that crosses one leaves a state a plain loop would not.
+    #[test]
+    fn two_query_rows_attend_as_each_row_alone_at_every_key_length() {
+        for dtype in [Dtype::Bfloat16, Dtype::Float32] {
+            for masked in [false, true] {
+                crate::test_support::seed(7);
+                let lengths = (2..40)
+                    .chain(250..262)
+                    .chain(500..520)
+                    .chain(1000..1100)
+                    .chain(2040..2060)
+                    .chain(4090..4106)
+                    .chain(8186..8198)
+                    .chain(16378..16392)
+                    .collect::<Vec<_>>();
+                let without = key_lengths_where_two_rows_differ(
+                    (16, 2, 256),
+                    dtype,
+                    masked,
+                    false,
+                    lengths.clone(),
+                );
+                eprintln!(
+                    "{dtype:?} masked {masked}: a block that is not split differs at {without:?}"
+                );
+                let split =
+                    key_lengths_where_two_rows_differ((16, 2, 256), dtype, masked, true, lengths);
+                assert!(split.is_empty(), "{dtype:?} masked {masked}: {split:?}");
+            }
+        }
+    }
 
     /// Attending 200 query rows in blocks gives the attention of all of them at once (to the
     /// rounding of a differently shaped matmul), for a causal-ish boolean mask.

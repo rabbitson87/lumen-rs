@@ -808,7 +808,8 @@
   const supportsBatch = $derived(plan?.supports_batch ?? activeModel?.supports_batch ?? true);
   const overrides = $derived(config?.env_overrides ?? {});
   // Where the Qwen4 text model keeps its experts. `plan.resident_experts` is what the launch will
-  // do; the choice can land on a pool when this Mac's GPU cannot hold every expert.
+  // do; the choice can land on a pool when this Mac's GPU cannot hold every expert, or when the
+  // draft head is on.
   const expertMemory = $derived(config?.context.expert_memory ?? "resident");
   const expertOverride = $derived(overrides.LUMEN_QWEN4_RESIDENT_EXPERTS);
   const expertChips = $derived<Chip[]>([
@@ -822,7 +823,9 @@
         ? t("memory.experts.pool.hint")
         : plan?.resident_experts
           ? t("memory.experts.resident.hint")
-          : t("memory.experts.cannot"),
+          : plan?.draft_head_bytes != null
+            ? t("memory.experts.head")
+            : t("memory.experts.cannot"),
   );
   const gpuBypassed = $derived(!!config?.active_image_model || !!config?.server.disable_wired_limit ||
     overrides.LUMEN_DISABLE_WIRED_LIMIT === "1");

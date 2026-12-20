@@ -588,44 +588,97 @@ mod imp {
         pub mode: &'a CStr,
     }
 
+    impl<'a> SharedMlpWeights<'a> {
+        /// The gate, up and down projections as the row kernels read them.
+        fn projections(&self) -> [crate::native_qmv::Weights<'a>; 3] {
+            let one = |weight, scales, biases| crate::native_qmv::Weights {
+                weight,
+                scales,
+                biases,
+                group_size: self.group_size,
+                bits: self.bits,
+                mode: self.mode,
+            };
+            [
+                one(self.gate_proj_w, self.gate_proj_s, self.gate_proj_b),
+                one(self.up_proj_w, self.up_proj_s, self.up_proj_b),
+                one(self.down_proj_w, self.down_proj_s, self.down_proj_b),
+            ]
+        }
+    }
+
     /// `Qwen3NextMLP.__call__` — `down_proj(silu(gate_proj(x)) * up_proj(x))`.
     pub fn shared_mlp(x: &Array, w: &SharedMlpWeights<'_>) -> Result<Array> {
-        let gate = linear_with_mode(
-            x,
-            w.gate_proj_w,
-            w.gate_proj_s,
-            w.gate_proj_b,
-            w.group_size,
-            w.bits,
-            w.mode,
-        )
-        .context("shared_mlp: gate_proj failed")?;
-        let up = linear_with_mode(
-            x,
-            w.up_proj_w,
-            w.up_proj_s,
-            w.up_proj_b,
-            w.group_size,
-            w.bits,
-            w.mode,
-        )
-        .context("shared_mlp: up_proj failed")?;
+        shared_mlp_block(x, w, None)
+    }
+
+    /// [`shared_mlp`] over the `rows` rows of a verify block ([`gate_block_rows`]; `None` for every
+    /// other pass), each row projected as a decode step of that row alone projects it
+    /// ([`linear_block`]). The gate and up projections read one activation, so the row kernels
+    /// take both in one launch when they read them.
+    fn shared_mlp_block(x: &Array, w: &SharedMlpWeights<'_>, rows: Option<i32>) -> Result<Array> {
+        let [gate_proj, up_proj, down_proj] = w.projections();
+        let together = match rows {
+            Some(_) => crate::native_qmv::matvec_shared(x, &[gate_proj, up_proj])
+                .context("shared_mlp: gate_proj and up_proj failed")?,
+            None => None,
+        };
+        let (gate, up) = match together {
+            Some(outputs) => {
+                let [gate, up]: [Array; 2] = outputs
+                    .try_into()
+                    .map_err(|_| anyhow!("shared_mlp: two projections gave another count"))?;
+                (gate, up)
+            }
+            None => (
+                linear_block(x, &gate_proj, rows).context("shared_mlp: gate_proj failed")?,
+                linear_block(x, &up_proj, rows).context("shared_mlp: up_proj failed")?,
+            ),
+        };
         let activated = if swiglu_fuse_enabled() {
             swiglu_fused(&gate, &up).context("shared_mlp: fused swiglu failed")?
         } else {
             let silu_gate = mlx_rs::nn::silu(&gate).context("shared_mlp: silu(gate) failed")?;
             mlx_rs::ops::multiply(&silu_gate, &up).context("shared_mlp: silu(gate) * up failed")?
         };
-        linear_with_mode(
-            &activated,
-            w.down_proj_w,
-            w.down_proj_s,
-            w.down_proj_b,
-            w.group_size,
-            w.bits,
-            w.mode,
-        )
-        .context("shared_mlp: down_proj failed")
+        linear_block(&activated, &down_proj, rows).context("shared_mlp: down_proj failed")
+    }
+
+    /// [`linear_with_mode`] of one projection over the `rows` rows of a verify block
+    /// ([`gate_block_rows`]; `None` for every other pass, which is `linear_with_mode` itself):
+    /// each row comes out as a decode step of that row alone computes it. MLX runs two to four
+    /// rows of one matvec as `qmv_wide` on some GPUs, another lane partition than the one-row
+    /// `qmv_fast`, so the low bits would differ. The row kernels of `native_qmv` run the block
+    /// with the one-row arithmetic where they read the projection; where they do not, MLX's
+    /// matvec runs on each row alone.
+    fn linear_block(
+        x: &Array,
+        w: &crate::native_qmv::Weights<'_>,
+        rows: Option<i32>,
+    ) -> Result<Array> {
+        use crate::native_qmv::{matvec, plan, row_by_row, rows_on_mlx};
+
+        let one = |x: &Array| {
+            linear_with_mode(
+                x,
+                w.weight,
+                w.scales,
+                w.biases,
+                w.group_size,
+                w.bits,
+                w.mode,
+            )
+        };
+        let Some(rows) = rows else {
+            return one(x);
+        };
+        if let Some(plan) = plan(x, w) {
+            return matvec(&plan, x, w);
+        }
+        if rows_on_mlx(x, w).is_some() {
+            return row_by_row(x, rows, one);
+        }
+        one(x)
     }
 
     /// Resolved tensors for the gate / shared_expert_gate (8-bit affine,
@@ -663,9 +716,33 @@ mod imp {
         }
     }
 
-    /// How many rows `x` holds, when that is a verify block the router gate projects one row at a
-    /// time ([`MoeBlockWeights::gate_rows_exact`]): two to `MAX_ROW_VECTORS` while
-    /// `decode_qmv_rows` is on, `None` otherwise.
+    /// [`project_gate`] over the `rows` rows of a verify block ([`gate_block_rows`]; `None` for
+    /// every other pass): each row comes out as the gate's projection of that row alone
+    /// ([`linear_block`]).
+    fn project_gate_block(x: &Array, gate: &GateProj<'_>, rows: Option<i32>) -> Result<Array> {
+        match (gate, rows) {
+            (GateProj::Affine(g), _) => linear_block(
+                x,
+                &crate::native_qmv::Weights {
+                    weight: g.weight,
+                    scales: g.scales,
+                    biases: Some(g.biases),
+                    group_size: g.group_size,
+                    bits: g.bits,
+                    mode: MODE_AFFINE,
+                },
+                rows,
+            ),
+            (GateProj::Dense(_), Some(rows)) if x.dtype() == mlx_rs::Dtype::Float32 => {
+                crate::native_qmv::row_by_row(x, rows, |row| project_gate(row, gate))
+            }
+            _ => project_gate(x, gate),
+        }
+    }
+
+    /// How many rows `x` holds, when that is a verify block whose gate and shared expert are
+    /// projected as each row alone ([`MoeBlockWeights::gate_rows_exact`]): two to
+    /// `MAX_ROW_VECTORS` while `decode_qmv_rows` is on, `None` otherwise.
     pub(crate) fn gate_block_rows(w: &MoeBlockWeights<'_>, x: &Array) -> Option<i32> {
         use crate::native_qmv::{MAX_ROW_VECTORS, decode_qmv_rows};
 
@@ -711,9 +788,10 @@ mod imp {
         /// kernels equal that graph bit for bit, so this changes no output.
         pub route_kernels: bool,
         /// Give each row of a verify block (two to `MAX_ROW_VECTORS` f32 rows, while
-        /// `decode_qmv_rows` is on) the router logits a decode step of that row alone computes,
-        /// by projecting the block through the gate one row at a time in the composed graph and
-        /// by the router kernels' per-row arithmetic. MLX's matmul over that many rows is another
+        /// `decode_qmv_rows` is on) what a decode step of that row alone computes: the router
+        /// logits, by projecting the block through the gate one row at a time in the composed
+        /// graph and by the router kernels' per-row arithmetic, and the shared expert's gate and
+        /// three projections ([`shared_graph`]). MLX's matmul over that many rows is another
         /// kernel with other low bits. Off keeps the matmul, and the router kernels then serve one
         /// row only.
         pub gate_rows_exact: bool,
@@ -911,9 +989,12 @@ mod imp {
     /// never the routing, so a caller can submit it before the routing is read back and let the
     /// GPU run it while the host plans the experts; [`moe_after_routing_with_shared`] adds it in.
     pub(crate) fn shared_graph(x: &Array, w: &MoeBlockWeights<'_>) -> Result<Array> {
-        let shared_gate_logits = project_gate(x, &w.shared_gate)
+        // A verify block's rows go through the shared expert as each row alone (see
+        // [`linear_block`]); every other pass is unchanged.
+        let rows = gate_block_rows(w, x);
+        let shared_gate_logits = project_gate_block(x, &w.shared_gate, rows)
             .context("moe_block_forward: shared_expert_gate(x) failed")?;
-        let shared_y_raw = shared_mlp(x, &w.shared_expert)
+        let shared_y_raw = shared_mlp_block(x, &w.shared_expert, rows)
             .context("moe_block_forward: shared_expert(x) failed")?;
         let shared_y = if sigmoid_mul_fuse_enabled() {
             sigmoid_mul_fused(&shared_gate_logits, &shared_y_raw)

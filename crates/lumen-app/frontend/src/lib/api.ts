@@ -62,6 +62,8 @@ export interface MemoryPlan {
   /** Whether the server holds every routed expert in memory (`true`) or serves them from a
    *  pool (`false`); `null` for a model with no expert pool. */
   resident_experts: boolean | null;
+  /** The draft head's weights, counted because it is on; `null` when it is off or not installed. */
+  draft_head_bytes: number | null;
 }
 
 /** Where the Qwen4 text model keeps its routed experts: every one in memory, even when other

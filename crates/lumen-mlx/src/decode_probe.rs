@@ -48,7 +48,7 @@ lumen_flags::flag! {
 
 /// The stages of a decode step, in execution order. `Route` is the offload's readback and expert
 /// loading, timed rather than evaluated.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Stage {
     Embed,
     Ple,
@@ -155,6 +155,10 @@ fn with_totals<R>(f: impl FnOnce(&mut Totals) -> R) -> R {
 /// Whether the pass in progress evaluates stage by stage.
 #[inline]
 pub(crate) fn sync_on() -> bool {
+    #[cfg(test)]
+    if tap::on() {
+        return true;
+    }
     stage_sync::get() && ACTIVE.with(Cell::get)
 }
 
@@ -199,6 +203,10 @@ pub(crate) fn end_step() {
 /// `arrays` are evaluated and the counters of that evaluation recorded. No-op unless
 /// [`sync_on`].
 pub(crate) fn stage(which: Stage, arrays: &[&Array]) -> Result<()> {
+    #[cfg(test)]
+    if tap::on() {
+        return tap::record(which, arrays);
+    }
     if !sync_on() {
         return Ok(());
     }
@@ -350,4 +358,87 @@ fn render(t: &Totals) -> String {
         build_sum, eval_sum
     ));
     out
+}
+
+/// Test-only capture of what every stage produces, for comparing two passes that should agree
+/// (a verify pass against the plain steps it stands for). While a capture runs, `sync_on` is
+/// true so the pass takes the stage-by-stage path, and each [`stage`] copies its arrays to the
+/// host instead of timing them. Evaluating an array early does not change its bits.
+#[cfg(test)]
+pub(crate) mod tap {
+    use std::cell::{Cell, RefCell};
+
+    use anyhow::{Context, Result};
+    use mlx_rs::{Array, Dtype};
+
+    use super::Stage;
+
+    /// One array a stage produced.
+    pub(crate) struct Tapped {
+        pub stage: Stage,
+        /// The layer the stage belongs to: 0 for the embedding, the layer's index otherwise.
+        pub layer: usize,
+        /// Which of the stage's arrays this is.
+        pub slot: usize,
+        pub shape: Vec<i32>,
+        pub data: Vec<f32>,
+    }
+
+    thread_local! {
+        static SINK: RefCell<Option<Vec<Tapped>>> = const { RefCell::new(None) };
+        /// Attention hyper-connections seen so far in the pass: the layers started.
+        static STARTED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn start() {
+        SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
+        STARTED.with(|c| c.set(0));
+    }
+
+    pub(crate) fn finish() -> Vec<Tapped> {
+        SINK.with(|s| s.borrow_mut().take()).unwrap_or_default()
+    }
+
+    pub(super) fn on() -> bool {
+        SINK.with(|s| s.borrow().is_some())
+    }
+
+    pub(super) fn record(which: Stage, arrays: &[&Array]) -> Result<()> {
+        // The tail's arrays are the whole cache, not a stage's output.
+        if which == Stage::Tail {
+            return Ok(());
+        }
+        let started = STARTED.with(Cell::get);
+        let layer = match which {
+            Stage::Embed => 0,
+            Stage::Ple | Stage::HcAttn => started,
+            _ => started.saturating_sub(1),
+        };
+        if which == Stage::HcAttn {
+            STARTED.with(|c| c.set(started + 1));
+        }
+        for (slot, a) in arrays.iter().enumerate() {
+            let f = a
+                .as_dtype(Dtype::Float32)
+                .with_context(|| format!("tap {which:?}: to f32"))?;
+            f.eval()
+                .with_context(|| format!("tap {which:?}: evaluate"))?;
+            let data = f
+                .try_as_slice::<f32>()
+                .with_context(|| format!("tap {which:?}: read back"))?
+                .to_vec();
+            SINK.with(|s| {
+                if let Some(v) = s.borrow_mut().as_mut() {
+                    v.push(Tapped {
+                        stage: which,
+                        layer,
+                        slot,
+                        shape: a.shape().to_vec(),
+                        data,
+                    });
+                }
+            });
+        }
+        Ok(())
+    }
 }

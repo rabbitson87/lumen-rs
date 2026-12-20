@@ -559,10 +559,17 @@ fn rows_to_host(logits: &Array) -> Result<Vec<Vec<f32>>> {
     Ok((0..n).map(|i| all[i * v..(i + 1) * v].to_vec()).collect())
 }
 
+/// The index of the largest logit, the lowest index among equal ones: what [`Qwen4ExpRunner::argmax`]
+/// (MLX `argmax`) returns on the GPU. A plain step takes that one and a speculative round this one,
+/// and they must name the same token, or speculation changes the text. Equal maxima are not rare:
+/// logits come out of a bf16 matmul, so the two best tokens tie whenever they differ by less than
+/// one bf16 step.
 fn argmax_host(logits: &[f32]) -> Result<u32> {
+    // `max_by` keeps the last of equal elements, so walk from the end.
     logits
         .iter()
         .enumerate()
+        .rev()
         .max_by(|a, b| a.1.total_cmp(b.1))
         .map(|(i, _)| i as u32)
         .ok_or_else(|| anyhow!("qwen4_exp: empty logits"))
@@ -570,10 +577,11 @@ fn argmax_host(logits: &[f32]) -> Result<u32> {
 
 /// `LUMEN_QWEN4_MTP`: `off` (the default), `auto` or `on`.
 ///
-/// Off by default: speculative decoding is not bit-identical to plain decoding, and on a 36 GB
-/// M3 Max it gained at most 4% and lost up to 4.4% (a verify pass reads about twice the experts
-/// of a plain step, and expert reads are what limit decode). `auto` and `on` run the same
-/// governor; `on` refuses to start when the head's weights are missing.
+/// Off by default: on a 36 GB M3 Max with a pool it gained at most 4% and lost up to 4.4% (a
+/// verify pass reads about twice the experts of a plain step, and expert reads are what limit
+/// decode). The text is the plain text either way: a verify pass computes each of its rows as the
+/// decode step it stands in for. `auto` and `on` run the same governor; `on` refuses to start when
+/// the head's weights are missing.
 fn mtp_mode_from_env() -> Result<MtpMode> {
     parse_mtp_mode(std::env::var("LUMEN_QWEN4_MTP").ok().as_deref())
 }
@@ -2336,6 +2344,144 @@ pub(crate) mod tests {
         assert_eq!(a.as_ref().unwrap().1, "3b64.lsq");
         assert_ne!(a, b);
         assert_ne!(a, c);
+    }
+
+    /// A plain step picks with MLX `argmax` on the GPU and a speculative round with `argmax_host`
+    /// on the host. Where the best logits are equal they must name the same token, the lowest
+    /// one, or a round that accepts its draft would emit a different text than plain decoding.
+    #[test]
+    fn the_host_argmax_names_the_token_the_gpu_argmax_names_where_the_best_are_equal() {
+        let gpu = |row: &[f32]| -> u32 {
+            let logits = Array::from_slice(row, &[1, 1, row.len() as i32]);
+            Qwen4ExpRunner::argmax(&logits).unwrap()
+        };
+        // A vocabulary-sized row with the maximum repeated at scattered places.
+        let mut long: Vec<f32> = (0..248_320usize)
+            .map(|i| ((i * 2_654_435_761) % 1000) as f32 / 1000.0)
+            .collect();
+        for at in [1_234, 99_999, 200_001] {
+            long[at] = 5.0;
+        }
+        let rows = [
+            vec![1.0, 7.5, 3.0, 7.5, 7.5, 0.0],
+            vec![7.5, 7.5],
+            vec![0.0, 1.0],
+            long,
+        ];
+        for row in &rows {
+            assert_eq!(argmax_host(row).unwrap(), gpu(row), "row of {}", row.len());
+        }
+        assert_eq!(argmax_host(&rows[0]).unwrap(), 1);
+        assert_eq!(argmax_host(&rows[3]).unwrap(), 1_234);
+        assert!(argmax_host(&[]).is_err());
+    }
+
+    /// The runner as the server drives it (greedy `decode_step`, the draft head on, the governor
+    /// forced to its floor 0 by `LUMEN_QWEN4_MTP_FLOOR=0`), against plain steps taken from the same
+    /// state on the same model: after every call the sequence's state must be what the plain walk
+    /// holds, bit for bit, and the token the one the plain walk picks. Prints the first call
+    /// that is not, and what differs. `QWEN4_PROMPT_IDS` is a JSON array of the prompt's ids,
+    /// `QWEN4_TOKENS` how many tokens to walk (default 1200).
+    #[test]
+    #[ignore = "needs the real Flash-Next checkpoint; set LUMEN_QWEN4_MODEL_DIR, QWEN4_PROMPT_IDS"]
+    fn the_runners_state_follows_a_plain_walk_on_the_checkpoint() {
+        let (Ok(dir), Ok(ids)) = (
+            std::env::var("LUMEN_QWEN4_MODEL_DIR"),
+            std::env::var("QWEN4_PROMPT_IDS"),
+        ) else {
+            return;
+        };
+        let wanted: usize = std::env::var("QWEN4_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1200);
+        let prompt: Vec<u32> =
+            serde_json::from_str(&std::fs::read_to_string(ids).unwrap()).unwrap();
+        let (mut runner, _) = Qwen4ExpRunner::load(Path::new(&dir)).unwrap();
+        let (first, _) = Runner::prefill(&mut runner, 1, &prompt).unwrap();
+        let mut shadow = runner.seqs[&1].cache.clone();
+        let (mut last, mut buffered_before) = (first, false);
+        let mut history: Vec<&str> = Vec::new();
+        let (mut rounds, mut served_from_buffer) = (0usize, 0usize);
+        for call in 1..wanted {
+            let (next, _) = Runner::decode_step(&mut runner, 1, last, 0).unwrap();
+            let logits = runner.model.forward(&[last], &mut shadow, true).unwrap();
+            let want = Qwen4ExpRunner::argmax(&logits).unwrap();
+            let seq = &runner.seqs[&1];
+            if buffered_before {
+                served_from_buffer += 1;
+            } else {
+                rounds += 1;
+            }
+            let (kept, plain) = (
+                seq.cache.state_dump().unwrap(),
+                shadow.state_dump().unwrap(),
+            );
+            let differing = kept.iter().zip(&plain).find(|((_, a), (_, b))| {
+                a.len() != b.len() || a.iter().zip(b).any(|(x, y)| x.to_bits() != y.to_bits())
+            });
+            let moved = differing.map(|((label, a), (_, b))| {
+                let bad: Vec<usize> = (0..a.len().min(b.len()))
+                    .filter(|&i| a[i].to_bits() != b[i].to_bits())
+                    .collect();
+                let width = (b.len() / 3).max(1);
+                let (lo, hi) = (bad[0], bad[bad.len() - 1]);
+                let worst = bad
+                    .iter()
+                    .map(|&i| (a[i] - b[i]).abs())
+                    .fold(0f32, f32::max);
+                let others = kept
+                    .iter()
+                    .zip(&plain)
+                    .filter(|((_, a), (_, b))| {
+                        a.iter().zip(b).any(|(x, y)| x.to_bits() != y.to_bits())
+                    })
+                    .map(|((l, _), _)| l.as_str())
+                    .take(8)
+                    .collect::<Vec<_>>();
+                format!(
+                    "{label}: {} of {} elements (indices {lo}..={hi}, thirds {}..={}; \
+                     first {} vs {}; max|d| {worst:.3e}); arrays that differ: {others:?}",
+                    bad.len(),
+                    b.len(),
+                    lo / width,
+                    hi / width,
+                    a[lo],
+                    b[lo]
+                )
+            });
+            if next != want || moved.is_some() {
+                eprintln!(
+                    "the calls before: {:?}",
+                    &history[history.len().saturating_sub(8)..]
+                );
+                eprintln!(
+                    "call {call} (token {}): the runner returned {next}, the plain walk {want}; \
+                     {}; after {rounds} rounds and {served_from_buffer} buffered tokens; \
+                     the call was {}",
+                    call + 1,
+                    moved.as_deref().unwrap_or("state equal"),
+                    if buffered_before {
+                        "served from the buffer"
+                    } else {
+                        "a step or a round"
+                    },
+                );
+                panic!("the runner left the plain walk at call {call}");
+            }
+            let kind = match (buffered_before, seq.pending.is_some()) {
+                (true, _) => "buffered",
+                (false, true) => "accepted",
+                (false, false) => "plain-or-rejected",
+            };
+            history.push(kind);
+            buffered_before = seq.pending.is_some();
+            last = next;
+        }
+        eprintln!(
+            "{wanted} tokens: the state and the tokens equal the plain walk after every call \
+             ({rounds} steps or rounds, {served_from_buffer} tokens served from the buffer)"
+        );
     }
 
     #[test]

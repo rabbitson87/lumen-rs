@@ -49,6 +49,26 @@ fn host_f32(a: &Array) -> Vec<f32> {
     a.try_as_slice::<f32>().unwrap().to_vec()
 }
 
+/// The prompt of the real-checkpoint tests below: a request for a B-tree map, repeated
+/// `QWEN4_PROMPT_COPIES` times (default 1, each copy numbered) to try a context past the long-context
+/// thresholds of the attention kernels.
+fn checkpoint_prompt_ids(tok: &tokenizers::Tokenizer) -> Vec<u32> {
+    let text = "Write a complete, well-commented Rust implementation of an in-memory B-tree map \
+                with insert, get, remove and ordered iteration, and unit tests.";
+    let copies: usize = std::env::var("QWEN4_PROMPT_COPIES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let full = if copies <= 1 {
+        text.to_string()
+    } else {
+        (0..copies)
+            .map(|i| format!("Request {i}: {text}\n"))
+            .collect::<String>()
+    };
+    tok.encode(full.as_str(), false).unwrap().get_ids().to_vec()
+}
+
 /// (max |a-b|, min cosine over rows of `width`) between two flat buffers.
 fn compare(a: &[f32], b: &[f32], width: usize) -> (f32, f32) {
     assert_eq!(a.len(), b.len());
@@ -1489,7 +1509,9 @@ fn verify_cost_against_a_single_step() {
 /// successor to `forward_verify` and, from the same state, as two plain steps. Prints how many
 /// rows match bit for bit, the largest difference, how often the argmax moves, and the margin
 /// between the top two logits of the rows that differ (a flip needs a margin below the
-/// difference). Asserts nothing.
+/// difference). With `decode_qmv_rows` on (the default) every row must equal its plain step
+/// bit for bit: that is what makes MTP's text the plain text. When a row differs, run
+/// `verify_rows_against_plain_steps_by_component` to see which stage is the first to.
 #[test]
 #[ignore = "needs the real Flash-Next checkpoint; set LUMEN_QWEN4_MODEL_DIR"]
 fn verify_rows_against_plain_steps_on_the_checkpoint() {
@@ -1507,9 +1529,7 @@ fn verify_rows_against_plain_steps_on_the_checkpoint() {
     let model = load_with_head(std::path::Path::new(&dir), Some((pool_gb * 1e9) as u64));
     let tok = tokenizers::Tokenizer::from_file(std::path::Path::new(&dir).join("tokenizer.json"))
         .expect("tokenizer");
-    let text = "Write a complete, well-commented Rust implementation of an in-memory B-tree map \
-                with insert, get, remove and ordered iteration, and unit tests.";
-    let ids: Vec<u32> = tok.encode(text, false).unwrap().get_ids().to_vec();
+    let ids = checkpoint_prompt_ids(&tok);
     let top_two = |row: &[f32]| -> (u32, f32) {
         let (mut best, mut second) = ((0usize, f32::MIN), f32::MIN);
         for (i, &x) in row.iter().enumerate() {
@@ -1567,6 +1587,400 @@ fn verify_rows_against_plain_steps_on_the_checkpoint() {
         "{equal} of {total} verify rows equal their plain step bit for bit; largest difference \
          {worst:.3e}; argmax moved on {flips}"
     );
+    if crate::native_qmv::decode_qmv_rows::get() {
+        assert_eq!(
+            equal, total,
+            "a verify row differs from its plain step although decode_qmv_rows is on"
+        );
+    }
+}
+
+/// Speculative rounds as the server runs them, against plain steps, on the real checkpoint: each
+/// round verifies `[pending, draft]` from the state the previous round left, then keeps the full
+/// state (the draft is right) or the state after the first row alone (it is not), like
+/// `mtp_finish_round`. The draft is the true next token about seven times in ten, a wrong one
+/// otherwise, from a fixed sequence. A reference walks the same text with plain steps; after every
+/// round the logits of each row that counts and every mixer state array must equal it bit for bit,
+/// so that a state a round hands on cannot be what makes MTP's text another than the plain text.
+/// Prints the first round and array that differ; with `decode_qmv_rows` on it must be none.
+#[test]
+#[ignore = "needs the real Flash-Next checkpoint; set LUMEN_QWEN4_MODEL_DIR"]
+fn speculative_rounds_carry_the_plain_state_on_the_checkpoint() {
+    let Ok(dir) = std::env::var("LUMEN_QWEN4_MODEL_DIR") else {
+        return;
+    };
+    let pool_gb: f64 = std::env::var("LUMEN_QWEN4_POOL_GB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(19.8);
+    let rounds: usize = std::env::var("QWEN4_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    let model = load_with_head(std::path::Path::new(&dir), Some((pool_gb * 1e9) as u64));
+    let tok = tokenizers::Tokenizer::from_file(std::path::Path::new(&dir).join("tokenizer.json"))
+        .expect("tokenizer");
+    let ids = checkpoint_prompt_ids(&tok);
+    let top1 = |row: &[f32]| -> u32 {
+        row.iter()
+            .enumerate()
+            .fold(
+                (0usize, f32::MIN),
+                |b, (i, &x)| if x > b.1 { (i, x) } else { b },
+            )
+            .0 as u32
+    };
+    let mut plain = model.make_cache();
+    let mut next = top1(&host_f32(&model.forward(&ids, &mut plain, true).unwrap()));
+    let mut spec = plain.clone();
+    let vocab = model.config().vocab_size as u32;
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let (mut accepted, mut rejected, mut bad_rows, mut bad_states) = (0, 0, 0, 0);
+    let mut first_bad: Option<String> = None;
+    for round in 0..rounds {
+        let l0 = host_f32(&model.forward(&[next], &mut plain, true).unwrap());
+        let truth = top1(&l0);
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let accept = (rng >> 33) % 10 < 7;
+        let draft = if accept { truth } else { (truth + 1) % vocab };
+        let v = model.forward_verify(&[next, draft], &mut spec).unwrap();
+        let got = host_f32(&v.logits);
+        let width = l0.len();
+        let mut note = |what: String| {
+            first_bad.get_or_insert(what);
+        };
+        if got[..width] != l0[..] {
+            bad_rows += 1;
+            note(format!("round {round}: row 0 logits differ"));
+        }
+        if accept {
+            accepted += 1;
+            let l1 = host_f32(&model.forward(&[draft], &mut plain, true).unwrap());
+            if got[width..] != l1[..] {
+                bad_rows += 1;
+                note(format!(
+                    "round {round}: row 1 logits differ (draft accepted)"
+                ));
+            }
+            next = top1(&l1);
+        } else {
+            rejected += 1;
+            spec = v.first;
+            next = truth;
+        }
+        let (kept, want) = (spec.state_dump().unwrap(), plain.state_dump().unwrap());
+        assert_eq!(
+            kept.len(),
+            want.len(),
+            "the two states hold different arrays"
+        );
+        let differing = kept.iter().zip(&want).find(|((_, a), (_, b))| {
+            a.len() != b.len() || a.iter().zip(b).any(|(x, y)| x.to_bits() != y.to_bits())
+        });
+        if let Some(((label, a), (_, b))) = differing {
+            bad_states += 1;
+            let (bad, worst) = if a.len() == b.len() {
+                bits_differ(a, b)
+            } else {
+                (usize::MAX, f32::NAN)
+            };
+            note(format!(
+                "round {round} ({}): {label}: {bad} of {} elements differ (max|d| {worst:.3e})",
+                if accept { "accepted" } else { "rejected" },
+                b.len()
+            ));
+        }
+    }
+    eprintln!(
+        "{rounds} rounds ({accepted} accepted, {rejected} rejected): rows differing {bad_rows}, \
+         rounds whose state differs {bad_states}; first: {}",
+        first_bad.as_deref().unwrap_or("none")
+    );
+    if crate::native_qmv::decode_qmv_rows::get() {
+        assert_eq!(
+            (bad_rows, bad_states),
+            (0, 0),
+            "a speculative round differs from plain steps: {first_bad:?}"
+        );
+    }
+}
+
+/// The greedy tokens the server's runner emits on the real checkpoint, written to `QWEN4_OUT` as a
+/// JSON array: run once with `LUMEN_QWEN4_MTP=off` and once with `LUMEN_QWEN4_MTP=on
+/// LUMEN_QWEN4_MTP_FLOOR=0` and compare the two files. `QWEN4_PROMPT_IDS` is a JSON array of the
+/// prompt's token ids, `QWEN4_TOKENS` how many tokens to emit (default 600).
+#[test]
+#[ignore = "needs the real Flash-Next checkpoint; set LUMEN_QWEN4_MODEL_DIR, QWEN4_PROMPT_IDS, QWEN4_OUT"]
+fn the_runner_writes_its_greedy_tokens() {
+    use crate::Runner;
+    let (Ok(dir), Ok(ids), Ok(out)) = (
+        std::env::var("LUMEN_QWEN4_MODEL_DIR"),
+        std::env::var("QWEN4_PROMPT_IDS"),
+        std::env::var("QWEN4_OUT"),
+    ) else {
+        return;
+    };
+    let wanted: usize = std::env::var("QWEN4_TOKENS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
+    let prompt: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(ids).unwrap()).unwrap();
+    let (mut runner, _) = super::runner::Qwen4ExpRunner::load(Path::new(&dir)).unwrap();
+    let (first, _) = runner.prefill(1, &prompt).unwrap();
+    let mut tokens = vec![first];
+    while tokens.len() < wanted {
+        let (next, _) = runner.decode_step(1, *tokens.last().unwrap(), 0).unwrap();
+        tokens.push(next);
+    }
+    std::fs::write(out, serde_json::to_string(&tokens).unwrap()).unwrap();
+}
+
+/// Run `f` with every stage's output captured (see `decode_probe::tap`).
+fn tapped<R>(f: impl FnOnce() -> R) -> (R, Vec<crate::decode_probe::tap::Tapped>) {
+    crate::decode_probe::tap::start();
+    let out = f();
+    (out, crate::decode_probe::tap::finish())
+}
+
+/// (elements that differ in their bits, largest |difference|).
+fn bits_differ(a: &[f32], b: &[f32]) -> (usize, f32) {
+    assert_eq!(a.len(), b.len());
+    let mut bad = 0;
+    let mut worst = 0f32;
+    for (x, y) in a.iter().zip(b) {
+        if x.to_bits() != y.to_bits() {
+            bad += 1;
+            worst = worst.max((x - y).abs());
+        }
+    }
+    (bad, worst)
+}
+
+/// Which of a verify pass's stage outputs equal the plain steps' own, in execution order?
+/// Each round runs, from one state, the two plain steps and the two-row verify pass with every
+/// stage's output copied to the host. A verify array with a row axis is split and each row is
+/// compared with the plain step of that row (row 0 with the first step, row 1 with the second);
+/// a state array (the mixers' conv / recurrent / key-value state) is compared with the plain
+/// state after both steps. Prints the first stage whose output differs, per row, the stages
+/// that differ although the layer's input row was equal (their own arithmetic, nothing
+/// inherited), and a per-stage tally. Asserts nothing.
+#[test]
+#[ignore = "needs the real Flash-Next checkpoint; set LUMEN_QWEN4_MODEL_DIR"]
+fn verify_rows_against_plain_steps_by_component() {
+    use crate::decode_probe::Stage;
+
+    let Ok(dir) = std::env::var("LUMEN_QWEN4_MODEL_DIR") else {
+        return;
+    };
+    let pool_gb: f64 = std::env::var("LUMEN_QWEN4_POOL_GB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(19.8);
+    let rounds: usize = std::env::var("QWEN4_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    let model = load_with_head(std::path::Path::new(&dir), Some((pool_gb * 1e9) as u64));
+    let tok = tokenizers::Tokenizer::from_file(std::path::Path::new(&dir).join("tokenizer.json"))
+        .expect("tokenizer");
+    let ids = checkpoint_prompt_ids(&tok);
+    let top1 = |row: &[f32]| -> u32 {
+        row.iter()
+            .enumerate()
+            .fold(
+                (0usize, f32::MIN),
+                |b, (i, &x)| if x > b.1 { (i, x) } else { b },
+            )
+            .0 as u32
+    };
+    let mut cache = model.make_cache();
+    let mut next = top1(&host_f32(&model.forward(&ids, &mut cache, true).unwrap()));
+
+    // (row, stage, layer) -> times the first differing output of that row was there.
+    let mut first_at: HashMap<(String, String, usize), usize> = HashMap::new();
+    // (row, stage) -> (outputs compared, outputs that differ, with an equal layer input).
+    let mut tally: HashMap<(usize, String), (usize, usize, usize, usize)> = HashMap::new();
+    let mut tap_is_free = true;
+    for round in 0..rounds {
+        // What production runs: no capture.
+        let mut steps = cache.clone();
+        let plain_a = host_f32(&model.forward(&[next], &mut steps, true).unwrap());
+        let draft = top1(&plain_a);
+        let plain_b = host_f32(&model.forward(&[draft], &mut steps, true).unwrap());
+        let mut full = cache.clone();
+        let verified = host_f32(
+            &model
+                .forward_verify(&[next, draft], &mut full)
+                .unwrap()
+                .logits,
+        );
+        let vocab = plain_a.len();
+
+        // The same three passes with the capture on.
+        let mut steps_t = cache.clone();
+        let (la, ta) = tapped(|| host_f32(&model.forward(&[next], &mut steps_t, true).unwrap()));
+        let (lb, tb) = tapped(|| host_f32(&model.forward(&[draft], &mut steps_t, true).unwrap()));
+        let mut full_t = cache.clone();
+        let (lv, tv) = tapped(|| {
+            host_f32(
+                &model
+                    .forward_verify(&[next, draft], &mut full_t)
+                    .unwrap()
+                    .logits,
+            )
+        });
+        let free = la == plain_a && lb == plain_b && lv == verified;
+        tap_is_free &= free;
+        if !free {
+            eprintln!("round {round}: the capture changed the logits; read nothing below");
+        }
+
+        let key = |t: &crate::decode_probe::tap::Tapped| (t.stage, t.layer, t.slot);
+        let by_a: HashMap<_, _> = ta.iter().map(|t| (key(t), t)).collect();
+        let by_b: HashMap<_, _> = tb.iter().map(|t| (key(t), t)).collect();
+        // Per verify output: Some([row0, row1]) as (bad, n, max) each, or the state compared.
+        let mut order: Vec<(Stage, usize, usize)> = Vec::new();
+        let mut cmp: HashMap<(Stage, usize, usize), [Option<(usize, usize, f32)>; 3]> =
+            HashMap::new();
+        for v in &tv {
+            let (Some(p1), Some(p2)) = (by_a.get(&key(v)), by_b.get(&key(v))) else {
+                eprintln!(
+                    "round {round}: {:?} layer {} slot {} has no plain twin",
+                    v.stage, v.layer, v.slot
+                );
+                continue;
+            };
+            let mut out = [None, None, None];
+            let rows = v.shape.len() >= 2
+                && v.shape[0] == 1
+                && v.shape[1] == 2
+                && p1.shape.len() == v.shape.len()
+                && p1.shape[1] == 1
+                && v.shape[2..] == p1.shape[2..];
+            if rows {
+                let half = v.data.len() / 2;
+                for (r, (got, want)) in [(&v.data[..half], &p1.data), (&v.data[half..], &p2.data)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (bad, worst) = bits_differ(got, want);
+                    out[r] = Some((bad, got.len(), worst));
+                }
+            } else if v.shape == p2.shape {
+                let (bad, worst) = bits_differ(&v.data, &p2.data);
+                out[2] = Some((bad, v.data.len(), worst));
+            }
+            order.push(key(v));
+            cmp.insert(key(v), out);
+        }
+
+        // The first output of each row that differs, in the order the pass made them.
+        for (slot, name) in [(0usize, "row 0"), (1, "row 1"), (2, "state")] {
+            let first = order
+                .iter()
+                .find(|k| cmp[*k][slot].is_some_and(|(bad, _, _)| bad > 0));
+            match first {
+                Some(k) => {
+                    let (bad, n, worst) = cmp[k][slot].unwrap();
+                    let before = order.iter().position(|o| o == k).unwrap();
+                    if round == 0 || slot == 0 {
+                        eprintln!(
+                            "round {round} {name}: first differing output is layer {} {:?} \
+                             slot {} ({bad} of {n} elements, max|d| {worst:.3e}) after {before} \
+                             equal outputs",
+                            k.1, k.0, k.2
+                        );
+                    }
+                    *first_at
+                        .entry((name.into(), format!("{:?}", k.0), k.1))
+                        .or_default() += 1;
+                }
+                None => eprintln!("round {round} {name}: every output equal"),
+            }
+        }
+
+        // Per stage, per row: does it differ when its layer's input row was equal?
+        let layer_input = |layer: usize| -> Vec<(Stage, usize, usize)> {
+            // The streams a layer starts from: after its n-gram injection when it has one,
+            // else the previous layer's write-back (the embedding for layer 0).
+            if cmp.contains_key(&(Stage::Ple, layer, 0)) {
+                vec![(Stage::Ple, layer, 0)]
+            } else if layer == 0 {
+                vec![(Stage::Embed, 0, 0)]
+            } else {
+                vec![(Stage::Wb2, layer - 1, 0)]
+            }
+        };
+        for k in &order {
+            if matches!(k.0, Stage::Embed | Stage::Ple) {
+                continue;
+            }
+            for row in 0..2 {
+                let Some((bad, _, _)) = cmp[k][row] else {
+                    continue;
+                };
+                let input_equal = layer_input(k.1).iter().all(|i| {
+                    cmp.get(i)
+                        .and_then(|c| c[row])
+                        .is_some_and(|(b, _, _)| b == 0)
+                });
+                let e = tally.entry((row, format!("{:?}", k.0))).or_default();
+                e.0 += 1;
+                e.1 += usize::from(bad > 0);
+                if input_equal {
+                    e.2 += 1;
+                    e.3 += usize::from(bad > 0);
+                }
+            }
+        }
+
+        if round == 0 {
+            eprintln!("round 0, layers 0..=2, outputs per stage (bad/n  max|d|):");
+            for k in order.iter().filter(|k| k.1 <= 2) {
+                let f = |c: Option<(usize, usize, f32)>| match c {
+                    Some((b, n, w)) => format!("{b}/{n} {w:.2e}"),
+                    None => "-".into(),
+                };
+                eprintln!(
+                    "  layer {} {:<9} slot {}: row0 {:<22} row1 {:<22} state {}",
+                    k.1,
+                    format!("{:?}", k.0),
+                    k.2,
+                    f(cmp[k][0]),
+                    f(cmp[k][1]),
+                    f(cmp[k][2]),
+                );
+            }
+            let (b0, w0) = bits_differ(&verified[..vocab], &plain_a);
+            let (b1, w1) = bits_differ(&verified[vocab..], &plain_b);
+            eprintln!(
+                "logits: row 0 {b0}/{vocab} differ (max|d| {w0:.3e}), row 1 {b1}/{vocab} (max|d| {w1:.3e})"
+            );
+        }
+
+        cache = steps;
+        next = top1(&plain_b);
+    }
+
+    eprintln!("capture left the logits unchanged in every pass: {tap_is_free}");
+    let mut firsts: Vec<_> = first_at.into_iter().collect();
+    firsts.sort();
+    eprintln!("first differing output, by (what, stage, layer) -> rounds:");
+    for ((what, stage, layer), n) in firsts {
+        eprintln!("  {what} {stage} layer {layer}: {n}");
+    }
+    let mut rows: Vec<_> = tally.into_iter().collect();
+    rows.sort();
+    eprintln!(
+        "per stage and row: outputs differing / compared; and, where the layer's input row was equal, differing / compared:"
+    );
+    for ((row, stage), (n, bad, n_eq, bad_eq)) in rows {
+        eprintln!(
+            "  row {row} {stage:<9}: {bad:>4}/{n:<4}   with equal input: {bad_eq:>3}/{n_eq:<3}"
+        );
+    }
 }
 
 /// Decode cost per token: plain steps against oracle-draft verify rounds, over different

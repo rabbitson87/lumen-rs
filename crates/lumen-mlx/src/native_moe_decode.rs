@@ -1718,6 +1718,55 @@ mod tests {
         }
     }
 
+    /// The shared expert (its gate and the three projections of its MLP) of a verify block gives
+    /// each row what a decode step of that row alone gives, bit for bit: MLX runs two to four rows
+    /// of one matvec as a different kernel on some GPUs (`qmv_wide`: another lane partition), so
+    /// the block's rows have to take the row-exact route instead.
+    #[test]
+    fn a_verify_block_runs_the_shared_expert_as_each_row_alone() {
+        use crate::native_moe::shared_graph;
+
+        for (label, layer) in [
+            ("2048x512", Layer::build(2048, 512, 256).expect("layer")),
+            (
+                "f32 gate scales 2048x512",
+                Layer::build(2048, 512, 256)
+                    .expect("layer")
+                    .with_f32_gate_scales()
+                    .expect("f32 gates"),
+            ),
+            ("512x512", Layer::build(512, 512, 16).expect("layer")),
+        ] {
+            let hidden = layer.hidden as usize;
+            let mut w = layer.view(true, false);
+            w.gate_rows_exact = true;
+            let mut off = 0;
+            decode_qmv_rows::with(true, || {
+                for rows in 2..=MAX_ROW_VECTORS {
+                    for seed in 0..10 {
+                        let x = stacked_rows(&layer, rows, 900 + seed);
+                        let block = host(&shared_graph(&x, &w).expect("shared expert block"));
+                        assert_eq!(block.len(), rows as usize * hidden);
+                        for r in 0..rows {
+                            let row = x.try_index((.., r..r + 1, ..)).expect("row");
+                            let alone = host(&shared_graph(&row, &w).expect("shared expert row"));
+                            let got = &block[r as usize * hidden..(r as usize + 1) * hidden];
+                            off += alone
+                                .iter()
+                                .zip(got)
+                                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                                .count();
+                        }
+                    }
+                }
+            });
+            assert_eq!(
+                off, 0,
+                "{label}: {off} elements of a block row differ from its own step"
+            );
+        }
+    }
+
     #[test]
     fn the_router_kernels_decline_what_they_do_not_reproduce() {
         let layer = Layer::build(2048, 512, 256).expect("layer");

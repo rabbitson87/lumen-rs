@@ -4,16 +4,47 @@ use super::{
     CACHE_GB, DeviceMemory, Family, GIB, MemoryPlan, PersistentConfig, default_on, flash_next,
     models, positive, sessions,
 };
-use crate::config::ExpertMemory;
+use crate::config::{ExpertMemory, FlashNextDraftHead};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+/// The draft head's file: the server reads it only when speculation is on.
+const HEAD_FILE: &str = "mtp.safetensors";
+
 #[derive(Clone, Copy, Default)]
 struct Weights {
     trunk: u64,
     experts: u64,
+    /// What the head adds to each, kept apart because it counts only while it is on.
+    head_trunk: u64,
+    head_experts: u64,
+}
+
+impl Weights {
+    fn head(self) -> u64 {
+        self.head_trunk.saturating_add(self.head_experts)
+    }
+
+    /// The head's tensors count like the trunk's: its experts live in the pool, which holds them
+    /// beside the trunk's or among them, and the rest is resident.
+    fn with_head(self) -> Self {
+        Self {
+            trunk: self.trunk.saturating_add(self.head_trunk),
+            experts: self.experts.saturating_add(self.head_experts),
+            ..self
+        }
+    }
+}
+
+/// Whether the launch turns the draft head on: `LUMEN_QWEN4_MTP` as the server reads it, from the
+/// override that wins or else the Flash-Next card's choice.
+fn draft_head_on(cfg: &PersistentConfig) -> bool {
+    match cfg.env_overrides.get("LUMEN_QWEN4_MTP") {
+        Some(v) => matches!(v.trim(), "auto" | "on" | "1" | "true"),
+        None => cfg.flash_next.draft_head != FlashNextDraftHead::Off,
+    }
 }
 
 // Slider updates change the budget, not the checkpoint. Keep just the most
@@ -37,6 +68,7 @@ fn weights(dir: &Path) -> Option<Weights> {
     }
     let mut total = Weights::default();
     for (path, len, _) in &files {
+        let is_head = path.file_name().is_some_and(|name| name == HEAD_FILE);
         let (header, tensors) = models::safetensors_header(path)?;
         let body = len.checked_sub(header + 8)?;
         for (name, t) in tensors.as_object()? {
@@ -50,14 +82,21 @@ fn weights(dir: &Path) -> Option<Weights> {
             let end = offsets[1].as_u64().filter(|&n| n <= body)?;
             let bytes = end.checked_sub(offsets[0].as_u64()?)?;
             if name.contains(".switch_mlp.") {
-                total.experts = total.experts.checked_add(bytes)?;
+                let sum = if is_head {
+                    &mut total.head_experts
+                } else {
+                    &mut total.experts
+                };
+                *sum = sum.checked_add(bytes)?;
             } else {
                 // resident_weight_bytes widens the trunk's BF16 scales and biases.
                 let wide = matches!(t["dtype"].as_str()?, "BF16" | "F16");
-                total.trunk =
-                    total
-                        .trunk
-                        .checked_add(bytes.checked_mul(if wide { 2 } else { 1 })?)?;
+                let sum = if is_head {
+                    &mut total.head_trunk
+                } else {
+                    &mut total.trunk
+                };
+                *sum = sum.checked_add(bytes.checked_mul(if wide { 2 } else { 1 })?)?;
             }
         }
     }
@@ -84,6 +123,10 @@ pub(super) fn plan(
         return None;
     }
     let w = weights(dir)?;
+    // A head that is on counts like the trunk; one that is off stays on disk, unread. The server
+    // serves a load with a head from the pool, never with every expert held.
+    let head = (draft_head_on(cfg) && w.head() > 0).then(|| w.head());
+    let w = if head.is_some() { w.with_head() } else { w };
     let effective = device.cap(cfg).min((budget_gb as u64).saturating_mul(GIB));
     let sessions = sessions(cfg, Family::Qwen4);
     // Each live sequence can also hold one rollback point.
@@ -145,7 +188,8 @@ pub(super) fn plan(
     // expert in memory is about twice the speed of any pool, so a short allowance does not
     // turn it into one. The GPU's share, not the allowance, says whether the machine can: the
     // system compresses or swaps other apps to make room, and the plan then keeps the default
-    // prompt's context rather than none.
+    // prompt's context rather than none. With the draft head on the server serves a pool
+    // whatever was chosen, so the plan does not promise otherwise.
     let can_hold = device
         .cap(cfg)
         .saturating_sub(cache)
@@ -153,6 +197,7 @@ pub(super) fn plan(
         >= w.experts.saturating_add(needed(reserved));
     let resident = cfg.context.expert_memory == ExpertMemory::Resident
         && default_on(cfg, "LUMEN_QWEN4_RESIDENT_EXPERTS")
+        && head.is_none()
         && can_hold;
     let pool = if resident {
         w.experts
@@ -182,6 +227,7 @@ pub(super) fn plan(
             weights_bytes: w.trunk.checked_add(pool)?,
             expert_pool_bytes: Some(pool),
             resident_experts: Some(resident),
+            draft_head_bytes: head,
             exceeds_budget: beyond_allowance,
             overhead_bytes: overhead(low),
             kv_bytes: available.saturating_sub(overhead(low)),

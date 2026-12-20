@@ -14,7 +14,8 @@
 //!    `l2norm` as MLX's `sum` reduces it (`row_reduce_looped`: a lane adds four squares in order,
 //!    `simd_sum` adds the lanes), the q scale, the new convolution state and the two gates. A
 //!    threadgroup is one head.
-//! 3. the recurrence, [`gated_delta_step_kernel`], unchanged.
+//! 3. the recurrence, [`gated_delta_step_kernel`], unchanged; a verify block's rows run in one
+//!    launch of [`gated_delta_step_kernel_first`], which also keeps the state after the first.
 //! 4. `gate`: `rms_norm(y) * sigmoid(z)`, one threadgroup a head, reduced as `rms_single_row` is.
 //!
 //! The out-projection stays a composed matvec. Every step is MLX's own arithmetic, transcribed from
@@ -28,7 +29,6 @@
 use std::cell::OnceCell;
 
 use anyhow::{Result, anyhow};
-use mlx_rs::ops::indexing::TryIndexOp;
 use mlx_rs::{Array, Dtype};
 
 use super::hyper::MAX_ROWS;
@@ -37,7 +37,7 @@ use super::{Gdn, GdnDims, GdnState};
 use crate::gemma4_norm_kernels::ROW_INV_RMS;
 use crate::metal_kernel::MetalKernel;
 use crate::native_qmv::{QMV_F32, decode_qmv_rows};
-use crate::native_ssm::gated_delta_step_kernel;
+use crate::native_ssm::{gated_delta_step_kernel, gated_delta_step_kernel_first};
 use crate::qwen3_5_moe::ResolvedLinear;
 
 lumen_flags::flag! {
@@ -438,13 +438,14 @@ pub(super) fn decode(
         None => mlx_rs::ops::zeros_dtype(&[1, nv, dv, dk], Dtype::Float32)?,
     };
     let qscale = constant((dk as f32).powf(-0.5));
+    // The rows lie along the recurrence's time axis: one launch runs all of them.
     let mut outputs = vec![
-        f32s(&[rows, 1, nk, dk]),
-        f32s(&[rows, 1, nk, dk]),
-        f32s(&[rows, 1, nv, dv]),
+        f32s(&[1, rows, nk, dk]),
+        f32s(&[1, rows, nk, dk]),
+        f32s(&[1, rows, nv, dv]),
         f32s(&[1, taps - 1, conv_dim]),
-        f32s(&[rows, 1, nv]),
-        f32s(&[rows, 1, nv]),
+        f32s(&[1, rows, nv]),
+        f32s(&[1, rows, nv]),
     ];
     if keep_first {
         outputs.push(f32s(&[1, taps - 1, conv_dim]));
@@ -521,30 +522,12 @@ pub(super) fn decode(
     let (q, k, v, new_conv, beta, g) = (next()?, next()?, next()?, next()?, next()?, next()?);
     let first_conv = if keep_first { Some(next()?) } else { None };
 
-    // The recurrence one row at a time: a row's input state is the previous row's output.
+    // A verify block's two rows run as one launch, which also writes the state after the first:
+    // the state a rejected draft rolls back to. A row's input state is the previous row's output,
+    // carried in registers, which is the same f32 number a launch of its own would write.
     let (y, new_state, first_state) = if keep_first {
-        let row = |a: &Array, r: i32| a.try_index(r..r + 1);
-        let (y0, state0) = gated_delta_step_kernel(
-            &row(&q, 0)?,
-            &row(&k, 0)?,
-            &row(&v, 0)?,
-            &row(&g, 0)?,
-            &row(&beta, 0)?,
-            &state_in,
-        )?;
-        let (y1, state1) = gated_delta_step_kernel(
-            &row(&q, 1)?,
-            &row(&k, 1)?,
-            &row(&v, 1)?,
-            &row(&g, 1)?,
-            &row(&beta, 1)?,
-            &state0,
-        )?;
-        (
-            mlx_rs::ops::concatenate(&[&y0, &y1], 1)?,
-            state1,
-            Some(state0),
-        )
+        let (y, state, first) = gated_delta_step_kernel_first(&q, &k, &v, &g, &beta, &state_in)?;
+        (y, state, Some(first))
     } else {
         let (y, state) = gated_delta_step_kernel(&q, &k, &v, &g, &beta, &state_in)?;
         (y, state, None)
@@ -597,6 +580,7 @@ mod tests {
     use super::super::gdn_ops;
     use super::super::kernel::testing::{bf16, differing, heavy, normal, projection, scaled};
     use super::*;
+    use mlx_rs::ops::indexing::TryIndexOp;
 
     const HIDDEN: i32 = 2048;
 

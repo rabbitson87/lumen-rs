@@ -77,8 +77,13 @@ lumen_flags::flag! {
     /// stands in for would, and a sequence decoded beside others exactly what it would alone.
     /// A projection the kernels do not read (a checkpoint's 8-bit layers, other group sizes, or
     /// every projection under `LUMEN_NATIVE_DECODE_QMV=0`) runs such matvecs on MLX one row at a
-    /// time, which is what its decode step runs. Qwen4's router gate is one of those: its block is
-    /// projected a row at a time in the composed routing graph and by the router kernels alike.
+    /// time, which is what its decode step runs. Qwen4's router gate and its shared expert's gate
+    /// are two of those: a block is projected a row at a time there, in the composed graph and by
+    /// the router kernels alike. The shared expert's other projections take the kernels, its gate
+    /// and up in one launch. A verify block's two query rows also attend one at a time over their
+    /// own keys (MLX runs a block of two queries with another attention kernel than one query at
+    /// 1,024, 1,025 and 8,193 keys, so the round that crosses one would leave a state the decode
+    /// steps would not).
     ///
     /// M3 Max, 17408x5120, bench wall time: one vector 183 us; two, three, four 186 / 244 / 320 us
     /// here, 258 / 387 / 543 us as `qmv_wide` on the f32 activation. A Qwen3.6-27B forward of two,

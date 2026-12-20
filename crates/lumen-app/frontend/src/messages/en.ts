@@ -44,6 +44,7 @@ export const en: Record<string, string> = {
   "memory.experts.resident.hint": "Every expert in memory: about twice the speed. If other apps hold the memory, the system compresses or swaps them once, at launch.",
   "memory.experts.pool.hint": "A pool sized to the memory free at launch, the rest read from the SSD: slower, leaves other apps alone and more room for a long prompt.",
   "memory.experts.cannot": "This Mac's GPU cannot hold every expert, so they are served from a pool.",
+  "memory.experts.head": "The draft head is on, so the experts are served from a pool and the head's own sit beside it. Turn the draft head off to hold every expert in memory.",
   "memory.experts.beyond": "Every expert in memory goes beyond the allowance; the system compresses or swaps other apps to make room. Choose Pool to stay within it.",
   "memory.pool": "Expert pool",
   "memory.streamed": "Adjust SSD streaming and context",
