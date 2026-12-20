@@ -169,7 +169,9 @@ order, 600 tokens: 33.20 against 34.04 tok/s (+2.5%, twelve runs a side). The GP
 falls from about 370 to 320 us. (The two pairs were measured in different sessions, and the machine's
 baseline moved by about 1 tok/s between them; each pair is one session's interleaved runs.) Each flag set
 to `0` restores the plain order. `LUMEN_MOE_OVERLAP`, which hides an SSD read behind resident experts, is
-not reached by a one-row step in this order; set `LUMEN_QWEN4_BUILD_AHEAD=0` to use it.
+not reached by a one-row step in this order; set `LUMEN_QWEN4_BUILD_AHEAD=0` to use it. These
+figures are the 35B-A3B checkpoint's. The 125B Flash-Next shares the runner, so it runs this order too,
+and was not measured with it; `=0` brings back the order it had.
 
 ### Smaller command buffers (`LUMEN_QWEN4_SMALL_COMMAND_BUFFERS`, on by default)
 
@@ -184,7 +186,8 @@ the runner sets it with the flag switched on and off between fresh servers, 33.1
 prompt did not slow (725-751 against 756-763 tok/s); the 24-layer resident cut 98.3 against 99.2
 (+0.9%, within noise). The limit is the process's, so another MLX model in the same server sees it too,
 and it was measured only on an M3 Max, where MLX's own limit is 50. Other limits on the pool path: 30 gave +2.5%, 400 was slower, and 5 gave +6.0% there
-but 7.9% less on the resident cut, which is why 20 is the default.
+but 7.9% less on the resident cut, which is why 20 is the default. As above, the measurements are the
+35B-A3B checkpoint's; the 125B Flash-Next gets the limit too, unmeasured.
 
 What did not help, so it is not in the tree: building the next layer's router graph before reading the
 routing back (34.32 against 34.07 tok/s, within noise). On the pool path the host already waits about
