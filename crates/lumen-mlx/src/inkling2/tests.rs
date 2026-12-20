@@ -204,7 +204,7 @@ fn prefill_then_single_token_decode_against_the_reference(label: &str) {
         parts.push(model.forward(&ids[t..t + 1], &mut cache, false).unwrap());
     }
     let refs: Vec<&Array> = parts.iter().collect();
-    let logits = mlx_rs::ops::concatenate_axis(&refs, 1).unwrap();
+    let logits = mlx_rs::ops::concatenate(&refs, 1).unwrap();
     assert_logits_match(label, &logits, &want["logits_split"], &model);
     assert_eq!(cache.len(), ids.len());
 }
@@ -245,7 +245,7 @@ fn chunked_prefill_matches_a_single_prefill() {
     }
     assert_eq!(at, ids.len());
     let refs: Vec<&Array> = parts.iter().collect();
-    let logits = mlx_rs::ops::concatenate_axis(&refs, 1).unwrap();
+    let logits = mlx_rs::ops::concatenate(&refs, 1).unwrap();
     assert_logits_match("chunked prefill", &logits, &want["logits_full"], &model);
 }
 
@@ -1177,8 +1177,9 @@ fn a_float32_input_is_normed_with_the_widened_weight() {
     for rows in [1, 5, 16] {
         let x = spread(2, &[1, rows, 2304], 3.0, Dtype::Float32);
         let narrow =
-            mlx_rs::fast::rms_norm(&x, spread(1, &[2304], 1.0, Dtype::Bfloat16), eps).unwrap();
-        let wide = mlx_rs::fast::rms_norm(&x, weight.for_input(&x), eps).unwrap();
+            mlx_rs::fast::rms_norm(&x, Some(&spread(1, &[2304], 1.0, Dtype::Bfloat16)), eps)
+                .unwrap();
+        let wide = mlx_rs::fast::rms_norm(&x, Some(weight.for_input(&x)), eps).unwrap();
         assert_eq!(wide.dtype(), narrow.dtype());
         assert_eq!(bit_pattern(&narrow), bit_pattern(&wide), "{rows} rows");
     }

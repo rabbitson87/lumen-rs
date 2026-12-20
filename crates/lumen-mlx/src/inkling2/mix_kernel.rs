@@ -304,7 +304,7 @@ pub(super) fn stack_blocks(blocks: &[Array]) -> Result<Option<Array>> {
     let sources: Vec<&Array> = blocks.iter().collect();
     let count = i32::try_from(sources.len()).context("block count")?;
     Ok(Some(mlx_rs::ops::reshape(
-        mlx_rs::ops::stack_axis(&sources, 2)?,
+        mlx_rs::ops::stack(&sources, 2)?,
         &[b * length, count, hidden],
     )?))
 }

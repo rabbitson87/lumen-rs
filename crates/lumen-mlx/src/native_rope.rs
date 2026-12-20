@@ -162,10 +162,10 @@ mod imp {
         .context("mrope: x2·cos + x1·sin")?;
 
         if dimensions == head_dim {
-            mlx_rs::ops::concatenate_axis(&[&out1, &out2], -1).context("mrope: concat halves")
+            mlx_rs::ops::concatenate(&[&out1, &out2], -1).context("mrope: concat halves")
         } else {
             let tail = x.index((Ellipsis, dimensions..head_dim));
-            mlx_rs::ops::concatenate_axis(&[&out1, &out2, &tail], -1)
+            mlx_rs::ops::concatenate(&[&out1, &out2, &tail], -1)
                 .context("mrope: concat halves + pass-through tail")
         }
     }

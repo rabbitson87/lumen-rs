@@ -464,15 +464,15 @@ pub mod imp {
                 let pos = mlx_rs::ops::reshape(&pos, &[n, 1]).context("rope: reshape positions")?;
                 let freqs =
                     mlx_rs::ops::multiply(&pos, &inv_freq).context("rope: pos × inv_freq")?;
-                let emb = mlx_rs::ops::concatenate_axis(&[&freqs, &freqs], -1)
+                let emb = mlx_rs::ops::concatenate(&[&freqs, &freqs], -1)
                     .context("rope: concat(freqs, freqs)")?;
                 coses.push(mlx_rs::ops::cos(&emb).context("rope: cos")?);
                 sins.push(mlx_rs::ops::sin(&emb).context("rope: sin")?);
             }
-            let cos = mlx_rs::ops::concatenate_axis(&[&coses[0], &coses[1]], -1)
+            let cos = mlx_rs::ops::concatenate(&[&coses[0], &coses[1]], -1)
                 .context("rope: concat cos over dims")?
                 .as_dtype(self.dtype)?;
-            let sin = mlx_rs::ops::concatenate_axis(&[&sins[0], &sins[1]], -1)
+            let sin = mlx_rs::ops::concatenate(&[&sins[0], &sins[1]], -1)
                 .context("rope: concat sin over dims")?
                 .as_dtype(self.dtype)?;
             Ok((cos, sin))
@@ -500,7 +500,7 @@ pub mod imp {
                 let b = mlx_rs::ops::multiply(&rotated, &s).context("rope: rotate_half(x)·sin")?;
                 parts.push(mlx_rs::ops::add(&a, &b).context("rope: x·cos + rot·sin")?);
             }
-            mlx_rs::ops::concatenate_axis(&[&parts[0], &parts[1]], -1)
+            mlx_rs::ops::concatenate(&[&parts[0], &parts[1]], -1)
                 .context("rope: concat rotated chunks")
         }
 
@@ -603,7 +603,7 @@ pub mod imp {
         let first = x.index((Ellipsis, 0..h));
         let second = x.index((Ellipsis, h..d));
         let neg = mlx_rs::ops::negative(&second).context("rotate_half: negate")?;
-        mlx_rs::ops::concatenate_axis(&[&neg, &first], -1).context("rotate_half: concat")
+        mlx_rs::ops::concatenate(&[&neg, &first], -1).context("rotate_half: concat")
     }
 
     /// GeGLU with the tanh gelu approximation (`gelu_pytorch_tanh`).

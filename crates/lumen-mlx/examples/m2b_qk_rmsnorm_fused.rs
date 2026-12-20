@@ -72,7 +72,7 @@ fn main() -> Result<()> {
     w.eval()?;
 
     // Reference: mlx::fast::rms_norm over the last axis with the folded weight.
-    let y_ref = mlx_rs::fast::rms_norm(&x, &w, eps)?.as_dtype(Dtype::Float32)?;
+    let y_ref = mlx_rs::fast::rms_norm(&x, Some(&w), eps)?.as_dtype(Dtype::Float32)?;
     y_ref.eval()?;
 
     let y_custom = qk_rmsnorm_fused(&x, &w, n_heads, dn, eps)?.as_dtype(Dtype::Float32)?;
@@ -83,8 +83,8 @@ fn main() -> Result<()> {
     let ref_abs = y_ref.abs()?.max(None)?;
     max_abs.eval()?;
     ref_abs.eval()?;
-    let m = max_abs.item::<f32>();
-    let r = ref_abs.item::<f32>();
+    let m = max_abs.item_cast::<f32>();
+    let r = ref_abs.item_cast::<f32>();
     let rel = if r > 0.0 { m / r } else { m };
     println!("=== M2b q/k RMSNorm fused-kernel parity ===");
     println!("n_heads={n_heads} dn={dn} eps={eps:e}");

@@ -17,7 +17,7 @@
 mod imp {
     use anyhow::{Context, Result};
     use mlx_rs::Array;
-    use mlx_rs::ops::{concatenate_axis, cos, sin};
+    use mlx_rs::ops::{concatenate, cos, sin};
 
     /// Sinusoidal timestep embedding with `flip_sin_to_cos=True`.
     ///
@@ -44,7 +44,7 @@ mod imp {
         let s = sin(&args).context("timestep_embedding: sin failed")?;
         let c = cos(&args).context("timestep_embedding: cos failed")?;
         // emb = concat([sin, cos]) then flip halves -> [cos, sin]
-        let emb = concatenate_axis(&[&c, &s], -1)
+        let emb = concatenate(&[&c, &s], -1)
             .context("timestep_embedding: flip_sin_to_cos concat failed")?;
         Ok(emb)
     }

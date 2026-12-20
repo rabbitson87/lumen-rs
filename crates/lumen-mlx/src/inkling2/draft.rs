@@ -253,7 +253,7 @@ impl TapRing {
     pub fn push(&mut self, rows: &Array, keep: usize) -> Result<()> {
         let n = rows.shape()[1] as usize;
         let joined = match &self.rows {
-            Some(old) => mlx_rs::ops::concatenate_axis(&[old, rows], 1)?,
+            Some(old) => mlx_rs::ops::concatenate(&[old, rows], 1)?,
             None => rows.clone(),
         };
         let kept = newest(&joined, keep)?;
@@ -360,7 +360,7 @@ fn mix_rmsnorm(rows: &Array, alpha: &Array, norm: &Array, taps: i32, eps: f32) -
     let a = mlx_rs::ops::reshape(alpha.as_dtype(Dtype::Float32)?, &[taps, 1])?;
     let mixed = mlx_rs::ops::sum_axis(mlx_rs::ops::multiply(&x, &a)?, 2, false)?;
     Ok(
-        mlx_rs::fast::rms_norm(&mixed, norm.as_dtype(Dtype::Float32)?, eps)?
+        mlx_rs::fast::rms_norm(&mixed, Some(&norm.as_dtype(Dtype::Float32)?), eps)?
             .as_dtype(rows.dtype())?,
     )
 }
@@ -370,7 +370,7 @@ fn split_heads(x: &Array, heads: i32, head_dim: i32, norm: Option<(&Array, f32)>
     let n = x.shape()[1];
     let mut y = mlx_rs::ops::reshape(x, &[1, n, heads, head_dim])?;
     if let Some((weight, eps)) = norm {
-        y = mlx_rs::fast::rms_norm(&y, weight, eps)?;
+        y = mlx_rs::fast::rms_norm(&y, Some(weight), eps)?;
     }
     Ok(mlx_rs::ops::transpose_axes(&y, &[0, 2, 1, 3])?)
 }
@@ -510,8 +510,8 @@ impl DraftModel {
             biases.push(b);
             start = end;
         }
-        let fold_weight = mlx_rs::ops::concatenate_axis(&rows.iter().collect::<Vec<_>>(), 0)?;
-        let fold_bias = mlx_rs::ops::concatenate_axis(&biases.iter().collect::<Vec<_>>(), 0)?;
+        let fold_weight = mlx_rs::ops::concatenate(&rows.iter().collect::<Vec<_>>(), 0)?;
+        let fold_bias = mlx_rs::ops::concatenate(&biases.iter().collect::<Vec<_>>(), 0)?;
         let vocab_bias = if args.unpadded_vocab_size < args.vocab_size {
             let mut bias = vec![0.0f32; args.unpadded_vocab_size];
             bias.resize(args.vocab_size, f32::NEG_INFINITY);
@@ -618,8 +618,8 @@ impl DraftModel {
             let v = super::ops::owned(&split_heads(&layer.v_ctx.apply(&mixed)?, kvh, hd, None)?)?;
             let (k, v) = match ctx.rings[l].take() {
                 Some((ok, ov)) => (
-                    mlx_rs::ops::concatenate_axis(&[&ok, &k], 2)?,
-                    mlx_rs::ops::concatenate_axis(&[&ov, &v], 2)?,
+                    mlx_rs::ops::concatenate(&[&ok, &k], 2)?,
+                    mlx_rs::ops::concatenate(&[&ov, &v], 2)?,
                 ),
                 None => (k, v),
             };
@@ -725,14 +725,14 @@ impl DraftModel {
             )?,
             &[1, drafts, a.hidden_size as i32],
         )?;
-        let mut h = mlx_rs::ops::concatenate_axis(&[&anchor_embed, &fill], 1)?;
+        let mut h = mlx_rs::ops::concatenate(&[&anchor_embed, &fill], 1)?;
 
         let scale = (hd as f32).powf(-0.5);
         for (l, layer) in self.layers.iter().enumerate() {
             let (ring_k, ring_v) = ctx.rings[l]
                 .as_ref()
                 .context("a layer has no context rows")?;
-            let x = mlx_rs::fast::rms_norm(&h, &layer.input_norm, a.rms_norm_eps)?;
+            let x = mlx_rs::fast::rms_norm(&h, Some(&layer.input_norm), a.rms_norm_eps)?;
             let q = split_heads(
                 &layer.q.apply(&x)?,
                 heads,
@@ -748,8 +748,8 @@ impl DraftModel {
             )?;
             let bk = self.rope(&bk, total)?;
             let bv = split_heads(&layer.v.apply(&x)?, kvh, hd, None)?;
-            let keys = mlx_rs::ops::concatenate_axis(&[ring_k, &bk], 2)?;
-            let values = mlx_rs::ops::concatenate_axis(&[ring_v, &bv], 2)?;
+            let keys = mlx_rs::ops::concatenate(&[ring_k, &bk], 2)?;
+            let values = mlx_rs::ops::concatenate(&[ring_v, &bv], 2)?;
             let attended =
                 mlx_rs::fast::scaled_dot_product_attention(q, &keys, &values, scale, None, None)?;
             let merged = mlx_rs::ops::reshape(
@@ -757,12 +757,12 @@ impl DraftModel {
                 &[1, block, heads * hd],
             )?;
             h = mlx_rs::ops::add(&h, layer.o.apply(&merged)?)?;
-            let x = mlx_rs::fast::rms_norm(&h, &layer.post_attention_norm, a.rms_norm_eps)?;
+            let x = mlx_rs::fast::rms_norm(&h, Some(&layer.post_attention_norm), a.rms_norm_eps)?;
             let gated = mlx_rs::ops::multiply(silu(&layer.gate.apply(&x)?)?, layer.up.apply(&x)?)?;
             h = mlx_rs::ops::add(&h, layer.down.apply(&gated)?)?;
         }
         // Only the rows of the tokens asked for go through the target's head.
-        let hidden = mlx_rs::fast::rms_norm(&h, &self.norm, a.rms_norm_eps)?.try_index((
+        let hidden = mlx_rs::fast::rms_norm(&h, Some(&self.norm), a.rms_norm_eps)?.try_index((
             ..,
             1..1 + wanted,
             ..,
@@ -787,7 +787,7 @@ impl DraftModel {
         let mut prev = Array::from_slice(&[anchor as i32], &[1]);
         let (mut tokens, mut steps) = (Vec::new(), Vec::new());
         for s in 0..wanted {
-            let inputs = mlx_rs::ops::concatenate_axis(
+            let inputs = mlx_rs::ops::concatenate(
                 &[
                     &state,
                     &take_axis(&m.w1, &prev, 0)?.as_dtype(hidden.dtype())?,
@@ -833,7 +833,7 @@ impl DraftModel {
             tokens.push(prev.clone());
             steps.push(logits);
         }
-        let ids = mlx_rs::ops::concatenate_axis(&tokens.iter().collect::<Vec<_>>(), 0)?;
+        let ids = mlx_rs::ops::concatenate(&tokens.iter().collect::<Vec<_>>(), 0)?;
         ids.eval()?;
         let tokens: Vec<u32> = ids.as_dtype(Dtype::Uint32)?.as_slice::<u32>().to_vec();
         if tokens.len() != wanted as usize {
@@ -843,7 +843,7 @@ impl DraftModel {
             );
         }
         let step_logits = mlx_rs::ops::expand_dims(
-            mlx_rs::ops::concatenate_axis(&steps.iter().collect::<Vec<_>>(), 0)?,
+            mlx_rs::ops::concatenate(&steps.iter().collect::<Vec<_>>(), 0)?,
             0,
         )?;
         Ok(DraftOut {

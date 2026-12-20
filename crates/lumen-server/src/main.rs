@@ -521,9 +521,11 @@ async fn main() -> Result<(), SendableError> {
             match EmbeddingService::load(&model_id) {
                 Ok(service) => {
                     let (etx, erx) = tokio::sync::mpsc::channel(64);
+                    // The service owns the loaded embedding model and runs on this one thread.
+                    let service = lumen_mlx::Handoff::new(service);
                     std::thread::Builder::new()
                         .name("embedding-service".into())
-                        .spawn(move || service.run(erx))
+                        .spawn(move || service.into_inner().run(erx))
                         .map_err(|e| {
                             SendableError::from(format!("failed to spawn embedding thread: {e}"))
                         })?;

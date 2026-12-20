@@ -568,7 +568,7 @@ pub mod imp {
         let half = d / 2;
         let x1 = x.index((Ellipsis, 0..half));
         let x2 = x.index((Ellipsis, half..d));
-        let rotated = mlx_rs::ops::concatenate_axis(
+        let rotated = mlx_rs::ops::concatenate(
             &[
                 &mlx_rs::ops::negative(&x2).context("rotate_half: negate")?,
                 &x1,
@@ -1510,7 +1510,7 @@ mod patch_embed_layout_tests {
         let want = Array::from_slice(&[0.0f32, 2.0, 4.0, 1.0, 3.0, 5.0], &[1, 1, 1, 2, 3]);
         let same = mlx_rs::ops::all_close(&out, &want, 0.0, 0.0, None).expect("compare");
         assert!(
-            same.item::<bool>(),
+            same,
             "axis order wrong: the permutation must reorder (i, w) into (w, i)"
         );
     }

@@ -171,8 +171,7 @@ fn build_in_chunks(
         start = end;
     }
     let join = |parts: &[Array], what: &str| {
-        mlx_rs::ops::concatenate_axis(parts, 0)
-            .with_context(|| format!("lm head copy: join {what}"))
+        mlx_rs::ops::concatenate(parts, 0).with_context(|| format!("lm head copy: join {what}"))
     };
     let weight = join(&weights, "weights")?;
     let scales = join(&scales, "scales")?;

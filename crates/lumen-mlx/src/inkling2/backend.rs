@@ -901,7 +901,7 @@ impl Inkling2Backend {
         let all = if refs.len() == 1 {
             features[0].clone()
         } else {
-            mlx_rs::ops::concatenate_axis(&refs, 0)?
+            mlx_rs::ops::concatenate(&refs, 0)?
         };
         Ok(Some(ImageRows::new(slots, all)?))
     }
@@ -1306,7 +1306,7 @@ fn pick(
             let flat = mlx_rs::ops::reshape(logits, &[-1])?;
             let best = mlx_rs::ops::indexing::argmax_axis(&flat, 0, false)?;
             best.eval()?;
-            Ok(best.item::<u32>())
+            Ok(best.item_cast::<u32>())
         }
         Some(cfg) => {
             let mut host = crate::gemma4_sampling::imp::last_logits_to_cpu_f32(logits)?;
@@ -2638,7 +2638,17 @@ mod real_checkpoint_tests {
         let first = [ChatTurn::User(
             "What is the capital of France? One short sentence.",
         )];
-        let reply = greedy(&mut b, &first, 64);
+        // The model reasons for about fifty tokens before it answers, so a cap near that cuts the
+        // reply off: the retained caches then stop before the turn's end marker and the follow-up
+        // re-feeds more than the new user turn (and a cut-off `visible` makes the last comparison
+        // below empty). Leave room, and say so if the reply still did not end.
+        const ROOM: usize = 256;
+        let reply = greedy(&mut b, &first, ROOM);
+        assert!(
+            b.last_run().generated_tokens < ROOM,
+            "the first reply ended only at the cap: {:?}",
+            b.last_run()
+        );
         let said = if reply.reasoning.is_empty() {
             reply.visible.clone()
         } else {
@@ -2652,7 +2662,7 @@ mod real_checkpoint_tests {
             },
             ChatTurn::User("And Japan? One short sentence."),
         ];
-        let warm = greedy(&mut b, &second, 64);
+        let warm = greedy(&mut b, &second, ROOM);
         let warm_stats = b.last_run();
         assert!(warm_stats.reused_tokens > 0, "{warm_stats:?}");
         assert!(
@@ -2660,7 +2670,7 @@ mod real_checkpoint_tests {
             "the reply read back must start from where the model stopped: {warm_stats:?}"
         );
         b.clear_retained();
-        let cold = greedy(&mut b, &second, 64);
+        let cold = greedy(&mut b, &second, ROOM);
         assert_eq!(b.last_run().reused_tokens, 0);
         // The two runs feed the same tokens in different chunkings, so MLX may pick other kernels
         // for them: the text has to agree, which it does unless a near-tie flips.

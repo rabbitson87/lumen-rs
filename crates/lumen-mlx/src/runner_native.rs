@@ -632,6 +632,11 @@ mod imp {
             })?
             .to_path_buf();
 
+        // Check Qwen4's layout before downloading the full BF16 checkpoint.
+        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
+        if config["model_type"] == "qwen4_moe" {
+            crate::qwen4_exp::Qwen4ExpConfig::from_json(&config)?;
+        }
         for fname in &safetensors {
             crate::hf_download(&repo, fname, sha.as_deref()).with_context(|| {
                 format!("native mlx-rs runner: download `{fname}` from `{model_id}`")
@@ -1513,7 +1518,7 @@ mod imp {
                 return Ok(out.clone());
             };
             let allowed = Array::from_slice(&allowed, &[vocab]);
-            let masked = mlx_rs::ops::r#where(&allowed, logits, Array::from_f32(f32::NEG_INFINITY))
+            let masked = mlx_rs::ops::select(&allowed, logits, Array::from_f32(f32::NEG_INFINITY))
                 .context("native mlx-rs runner: mask the logits")?;
             let token = model.argmax_last_token_lazy(&masked)?;
             // Submitted on its own: evaluated together with the step built from it, the token
@@ -3017,7 +3022,7 @@ mod imp {
             let value = Array::from_int(7);
             log_mlx_smoke_phase(MLX_SMOKE_SCALAR_ITEM_MODE, "after Array::from_int")?;
             log_mlx_smoke_phase(MLX_SMOKE_SCALAR_ITEM_MODE, "before try_item")?;
-            let observed = value.try_item::<i32>().map_err(|err| {
+            let observed = value.try_item_cast::<i32>().map_err(|err| {
                 anyhow!("native mlx-rs tensor smoke failed during scalar read: {err}")
             })?;
             log_mlx_smoke_phase(MLX_SMOKE_SCALAR_ITEM_MODE, "after try_item")?;
@@ -3048,7 +3053,7 @@ mod imp {
             log_mlx_smoke_phase(MLX_SMOKE_ARGMAX_EVAL_MODE, "after eval")?;
 
             log_mlx_smoke_phase(MLX_SMOKE_ARGMAX_EVAL_MODE, "before try_item")?;
-            let observed = index.try_item::<u32>().map_err(|err| {
+            let observed = index.try_item_cast::<u32>().map_err(|err| {
                 anyhow!("native mlx-rs argmax smoke failed during scalar read: {err}")
             })?;
             log_mlx_smoke_phase(MLX_SMOKE_ARGMAX_EVAL_MODE, "after try_item")?;
@@ -3108,7 +3113,7 @@ mod imp {
             log_mlx_smoke_phase(MLX_SMOKE_SAFETENSORS_MODE, "after eval")?;
 
             log_mlx_smoke_phase(MLX_SMOKE_SAFETENSORS_MODE, "before try_item")?;
-            let observed = index.try_item::<u32>().map_err(|err| {
+            let observed = index.try_item_cast::<u32>().map_err(|err| {
                 anyhow!("native mlx-rs safetensors smoke failed during scalar read: {err}")
             })?;
             log_mlx_smoke_phase(MLX_SMOKE_SAFETENSORS_MODE, "after try_item")?;

@@ -112,8 +112,8 @@ fn main() -> Result<()> {
     let ref_abs = y_ref.abs()?.max(None)?;
     max_abs.eval()?;
     ref_abs.eval()?;
-    let m = max_abs.item::<f32>();
-    let r = ref_abs.item::<f32>();
+    let m = max_abs.item_cast::<f32>();
+    let r = ref_abs.item_cast::<f32>();
     let rel = if r > 0.0 { m / r } else { m };
     println!("=== M2a conv+silu fused-kernel parity ===");
     println!("conv_dim={conv_dim} K={kernel}");

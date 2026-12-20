@@ -222,6 +222,10 @@ curl -s localhost:41110/v1/chat/completions \
   Thinking on with no level named gets `xhigh`, matching the template's
   `default('xhigh')`. `LUMEN_QWEN35_REASONING_EFFORT=0` suppresses the block on
   a checkpoint that declares it (an A/B hatch); there is no force-on.
+- **Qwen4 35B-A3B** (a local conversion, see the README's
+  [Qwen4 35B-A3B](../README.md#qwen4-35b-a3b)) takes `low`, `high` or `xhigh`.
+  A request that names no level and no `enable_thinking` runs with reasoning
+  off, unless the server was started with `LUMEN_BACKEND_THINKING_DEFAULT=on`.
 
 ## 6. Common A/B switches
 
@@ -231,6 +235,7 @@ curl -s localhost:41110/v1/chat/completions \
 | `LUMEN_INKLING2_DRAFT=0` | on | Inkling 2 without its draft head |
 | `LUMEN_KV_QUANT_MODE=on` | off | Inkling 2 stores its global layers' KV in 4 bits (`LUMEN_KV_QUANT_BITS=8` for 8): about 1.2 GB less at a 64K-token prompt |
 | `LUMEN_QWEN35_MTP=0` | auto | Qwen without a checkpoint's MTP head |
+| `LUMEN_QWEN4_RESIDENT_EXPERTS=0` | on | Qwen4 35B-A3B serves its experts from a pool sized to the free memory instead of holding all 18 GB: about half the speed, other apps left alone |
 | `LUMEN_GEMMA4_CUSTOM_FLASH_ATTN=0` | on | Gemma 4 without the custom flash-attention kernel |
 
 The registered flags and their defaults are in

@@ -95,7 +95,7 @@ mod imp {
         let ordered = if idx == buf {
             old.clone()
         } else if idx < offset {
-            mlx_rs::ops::concatenate_axis(
+            mlx_rs::ops::concatenate(
                 &[
                     &slice_axis2(old, 0, keep as i32)?,
                     &slice_axis2(old, idx as i32, buf as i32)?,
@@ -110,10 +110,9 @@ mod imp {
         let held = ordered.shape()[2] as usize;
         let trim = (held + 1).saturating_sub(max_size);
         if trim == 0 {
-            return mlx_rs::ops::concatenate_axis(&[&ordered, new], 2)
-                .context("rotating cache: append");
+            return mlx_rs::ops::concatenate(&[&ordered, new], 2).context("rotating cache: append");
         }
-        mlx_rs::ops::concatenate_axis(
+        mlx_rs::ops::concatenate(
             &[
                 &slice_axis2(&ordered, 0, keep as i32)?,
                 &slice_axis2(&ordered, (trim + keep) as i32, held as i32)?,
@@ -167,7 +166,7 @@ mod imp {
                     .context("rotating cache: zeros for grow")?;
                 **buf = Some(match buf.take() {
                     None => block,
-                    Some(old) => mlx_rs::ops::concatenate_axis(&[&old, &block], 2)
+                    Some(old) => mlx_rs::ops::concatenate(&[&old, &block], 2)
                         .context("rotating cache: concat grow block")?,
                 });
             }
@@ -185,7 +184,7 @@ mod imp {
             let trim_size = buf_size - max_size;
             for buf in bufs.iter_mut() {
                 let b = buf.as_ref().expect("ring buffer present after grow");
-                let trimmed = mlx_rs::ops::concatenate_axis(
+                let trimmed = mlx_rs::ops::concatenate(
                     &[
                         &slice_axis2(b, 0, keep as i32)?,
                         &slice_axis2(b, (trim_size + keep) as i32, buf_size as i32)?,
@@ -479,8 +478,8 @@ mod imp {
                 let new_max = pages.max_axis(3, false)?;
                 let (key_min, key_max) = match self.digest.take() {
                     Some(old) => (
-                        mlx_rs::ops::concatenate_axis(&[&old.key_min, &new_min], 2)?,
-                        mlx_rs::ops::concatenate_axis(&[&old.key_max, &new_max], 2)?,
+                        mlx_rs::ops::concatenate(&[&old.key_min, &new_min], 2)?,
+                        mlx_rs::ops::concatenate(&[&old.key_max, &new_max], 2)?,
                     ),
                     None => (new_min, new_max),
                 };
@@ -687,9 +686,9 @@ mod imp {
                 let (new_keys, new_values) = match (&self.keys, &self.values) {
                     (None, None) => (keys.clone(), values.clone()),
                     (Some(k), Some(v)) => {
-                        let combined_keys = mlx_rs::ops::concatenate_axis(&[k, keys], 2)
+                        let combined_keys = mlx_rs::ops::concatenate(&[k, keys], 2)
                             .context("NativeKvCache: concatenate keys along axis=2")?;
-                        let combined_values = mlx_rs::ops::concatenate_axis(&[v, values], 2)
+                        let combined_values = mlx_rs::ops::concatenate(&[v, values], 2)
                             .context("NativeKvCache: concatenate values along axis=2")?;
                         (combined_keys, combined_values)
                     }
@@ -741,7 +740,7 @@ mod imp {
                         } else {
                             old
                         };
-                        mlx_rs::ops::concatenate_axis(&[trimmed, new_k], 2)
+                        mlx_rs::ops::concatenate(&[trimmed, new_k], 2)
                             .context("NativeKvCache: concat k grow block")?
                     }
                 });
@@ -753,7 +752,7 @@ mod imp {
                         } else {
                             old
                         };
-                        mlx_rs::ops::concatenate_axis(&[trimmed, new_v], 2)
+                        mlx_rs::ops::concatenate(&[trimmed, new_v], 2)
                             .context("NativeKvCache: concat v grow block")?
                     }
                 });
@@ -1091,27 +1090,29 @@ mod imp {
             let new_total = prev + s;
 
             // Quantize incoming K, V along the last axis.
-            let (k_p, k_s, k_b) = mlx_rs::ops::quantize(keys, self.group_size, self.bits)
-                .context("NativeKvCacheQuantized: quantize keys")?;
-            let (v_p, v_s, v_b) = mlx_rs::ops::quantize(values, self.group_size, self.bits)
-                .context("NativeKvCacheQuantized: quantize values")?;
+            let (k_p, k_s, k_b) =
+                crate::native_quant::quantize_affine(keys, self.group_size, self.bits)
+                    .context("NativeKvCacheQuantized: quantize keys")?;
+            let (v_p, v_s, v_b) =
+                crate::native_quant::quantize_affine(values, self.group_size, self.bits)
+                    .context("NativeKvCacheQuantized: quantize values")?;
 
             // Legacy concat-per-step path.
             if !use_step_prealloc() {
                 let (new_k, new_v) = match (self.keys.take(), self.values.take()) {
                     (None, None) => ((k_p, k_s, k_b), (v_p, v_s, v_b)),
                     (Some((kp, ks, kb)), Some((vp, vs, vb))) => {
-                        let np = mlx_rs::ops::concatenate_axis(&[&kp, &k_p], 2)
+                        let np = mlx_rs::ops::concatenate(&[&kp, &k_p], 2)
                             .context("NativeKvCacheQuantized: concat k_packed")?;
-                        let nks = mlx_rs::ops::concatenate_axis(&[&ks, &k_s], 2)
+                        let nks = mlx_rs::ops::concatenate(&[&ks, &k_s], 2)
                             .context("NativeKvCacheQuantized: concat k_scales")?;
-                        let nkb = mlx_rs::ops::concatenate_axis(&[&kb, &k_b], 2)
+                        let nkb = mlx_rs::ops::concatenate(&[&kb, &k_b], 2)
                             .context("NativeKvCacheQuantized: concat k_biases")?;
-                        let nvp = mlx_rs::ops::concatenate_axis(&[&vp, &v_p], 2)
+                        let nvp = mlx_rs::ops::concatenate(&[&vp, &v_p], 2)
                             .context("NativeKvCacheQuantized: concat v_packed")?;
-                        let nvs = mlx_rs::ops::concatenate_axis(&[&vs, &v_s], 2)
+                        let nvs = mlx_rs::ops::concatenate(&[&vs, &v_s], 2)
                             .context("NativeKvCacheQuantized: concat v_scales")?;
-                        let nvb = mlx_rs::ops::concatenate_axis(&[&vb, &v_b], 2)
+                        let nvb = mlx_rs::ops::concatenate(&[&vb, &v_b], 2)
                             .context("NativeKvCacheQuantized: concat v_biases")?;
                         ((np, nks, nkb), (nvp, nvs, nvb))
                     }
@@ -1174,11 +1175,11 @@ mod imp {
                         } else {
                             (kp, ks, kb)
                         };
-                        let np = mlx_rs::ops::concatenate_axis(&[&kp_t, &new_kp], 2)
+                        let np = mlx_rs::ops::concatenate(&[&kp_t, &new_kp], 2)
                             .context("NativeKvCacheQuantized: concat k_packed grow")?;
-                        let nks = mlx_rs::ops::concatenate_axis(&[&ks_t, &new_ks], 2)
+                        let nks = mlx_rs::ops::concatenate(&[&ks_t, &new_ks], 2)
                             .context("NativeKvCacheQuantized: concat k_scales grow")?;
-                        let nkb = mlx_rs::ops::concatenate_axis(&[&kb_t, &new_kb], 2)
+                        let nkb = mlx_rs::ops::concatenate(&[&kb_t, &new_kb], 2)
                             .context("NativeKvCacheQuantized: concat k_biases grow")?;
                         (np, nks, nkb)
                     }
@@ -1195,11 +1196,11 @@ mod imp {
                         } else {
                             (vp, vs, vb)
                         };
-                        let np = mlx_rs::ops::concatenate_axis(&[&vp_t, &new_vp], 2)
+                        let np = mlx_rs::ops::concatenate(&[&vp_t, &new_vp], 2)
                             .context("NativeKvCacheQuantized: concat v_packed grow")?;
-                        let nvs = mlx_rs::ops::concatenate_axis(&[&vs_t, &new_vs], 2)
+                        let nvs = mlx_rs::ops::concatenate(&[&vs_t, &new_vs], 2)
                             .context("NativeKvCacheQuantized: concat v_scales grow")?;
-                        let nvb = mlx_rs::ops::concatenate_axis(&[&vb_t, &new_vb], 2)
+                        let nvb = mlx_rs::ops::concatenate(&[&vb_t, &new_vb], 2)
                             .context("NativeKvCacheQuantized: concat v_biases grow")?;
                         (np, nvs, nvb)
                     }
@@ -1568,10 +1569,12 @@ mod imp {
             }
 
             // Quantize incoming K, V along the last axis.
-            let (k_p, k_s, k_b) = mlx_rs::ops::quantize(keys, self.group_size, self.bits)
-                .context("NativeRotatingKvCacheQuantized: quantize keys")?;
-            let (v_p, v_s, v_b) = mlx_rs::ops::quantize(values, self.group_size, self.bits)
-                .context("NativeRotatingKvCacheQuantized: quantize values")?;
+            let (k_p, k_s, k_b) =
+                crate::native_quant::quantize_affine(keys, self.group_size, self.bits)
+                    .context("NativeRotatingKvCacheQuantized: quantize keys")?;
+            let (v_p, v_s, v_b) =
+                crate::native_quant::quantize_affine(values, self.group_size, self.bits)
+                    .context("NativeRotatingKvCacheQuantized: quantize values")?;
 
             // The six buffers through the shared ring update, the K triple
             // first.
@@ -2532,6 +2535,8 @@ mod lifecycle_tests {
                 );
                 assert_eq!(vf.shape()[2], 4, "prealloc={prealloc}");
                 // Head 0 of a `[1, 2, rows, 8]` array: row j starts at j * 8, in either layout.
+                // A fetched view of a preallocated buffer is strided, and `as_slice` reads row-major only.
+                let (kf, vf) = (kf.contiguous().unwrap(), vf.contiguous().unwrap());
                 kf.eval().unwrap();
                 vf.eval().unwrap();
                 let (kg, vg) = (kf.as_slice::<f32>(), vf.as_slice::<f32>());
@@ -2692,6 +2697,8 @@ mod lifecycle_tests {
                     // landing in the wrong slot, or padding leaking in from an
                     // untrimmed buffer — which is the whole risk of having two
                     // append strategies.
+                    // The fetched view is strided on the preallocated path; `as_slice` reads row-major only.
+                    let kf = kf.contiguous().expect("row-major fetched K");
                     kf.eval().expect("eval fetched K");
                     let got = kf.as_slice::<f32>();
                     for j in 0..=step {
@@ -2783,6 +2790,8 @@ mod lifecycle_tests {
                         let (got, _) = cache.update_and_fetch(&keys, &keys).unwrap();
                         ring.update(at..at + s);
                         at += s;
+                        // The fetched view can be strided; `as_slice` reads row-major only.
+                        let got = got.contiguous().unwrap();
                         got.eval().unwrap();
                         let mut got: Vec<usize> =
                             got.as_slice::<f32>().iter().map(|&p| p as usize).collect();
@@ -3051,7 +3060,7 @@ mod digest_tests {
             .max(None)
             .unwrap();
         d.eval().unwrap();
-        d.item::<f32>()
+        d.item_cast::<f32>()
     }
 
     /// Check `cache`'s digest against min/max over its first full pages.
@@ -3093,8 +3102,7 @@ mod digest_tests {
         cache.truncate_to(200).unwrap();
         let replaced = normal(&[1, 2, 200, 8], 2);
         let mut expect =
-            mlx_rs::ops::concatenate_axis(&[&keys.index((Ellipsis, 0..200, ..)), &replaced], 2)
-                .unwrap();
+            mlx_rs::ops::concatenate(&[&keys.index((Ellipsis, 0..200, ..)), &replaced], 2).unwrap();
         let k = replaced.index((Ellipsis, 0..200, ..));
         cache.update_and_fetch(&k, &k).unwrap();
         check(&mut cache, &expect);
@@ -3156,7 +3164,7 @@ mod window_tests {
             .unwrap()
             .max(None)
             .unwrap();
-        assert_eq!(diff.item::<f32>(), 0.0, "the rows {from}..{to}");
+        assert_eq!(diff.item_cast::<f32>(), 0.0, "the rows {from}..{to}");
     }
 
     #[test]

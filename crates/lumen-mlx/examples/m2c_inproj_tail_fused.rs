@@ -148,12 +148,12 @@ fn main() -> Result<()> {
         });
     }
     let conv_out = mlx_rs::nn::silu(acc.unwrap())?;
-    let parts = mlx_rs::ops::split_sections(&conv_out, &[key_dim, 2 * key_dim], -1)?;
+    let parts = mlx_rs::ops::split_at_indices(&conv_out, &[key_dim, 2 * key_dim], -1)?;
     let q_post = parts[0].reshape(&[nk, dn])?;
     let k_post = parts[1].reshape(&[nk, dn])?;
     let v_post = parts[2].reshape(&[nv, dv])?;
-    let q_ref = mlx_rs::fast::rms_norm(&q_post, &wq, eps)?.as_dtype(Dtype::Float32)?;
-    let k_ref = mlx_rs::fast::rms_norm(&k_post, &wk, eps)?.as_dtype(Dtype::Float32)?;
+    let q_ref = mlx_rs::fast::rms_norm(&q_post, Some(&wq), eps)?.as_dtype(Dtype::Float32)?;
+    let k_ref = mlx_rs::fast::rms_norm(&k_post, Some(&wk), eps)?.as_dtype(Dtype::Float32)?;
     let v_ref = v_post.as_dtype(Dtype::Float32)?;
     q_ref.eval()?;
     k_ref.eval()?;
@@ -174,8 +174,8 @@ fn main() -> Result<()> {
         let r = a.abs()?.max(None)?;
         m.eval()?;
         r.eval()?;
-        let mv = m.item::<f32>();
-        let rv = r.item::<f32>();
+        let mv = m.item_cast::<f32>();
+        let rv = r.item_cast::<f32>();
         Ok(if rv > 0.0 { mv / rv } else { mv })
     };
     let rq = rel(&q_ref, &q_c)?;

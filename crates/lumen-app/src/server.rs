@@ -11,7 +11,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-use crate::config::{BackendMode, CorsMode, KvQuantNames, PersistentConfig, SpecKind};
+use crate::config::{
+    BackendMode, CorsMode, ExpertMemory, KvQuantNames, PersistentConfig, SpecKind,
+};
 use crate::flash_next;
 use crate::sysinfo;
 
@@ -960,6 +962,22 @@ mod startup_tests {
     }
 }
 
+/// Whether a converted Qwen4's plan holds every expert although the allowance cannot. The plan
+/// lets the GPU's share decide that, not the allowance ("beyond the allowance" in the app), but
+/// the runner plans within `LUMEN_MEMORY_LIMIT_GB` as a hard cap: sending the allowance would turn
+/// the plan into a pool, at half the speed it promised and without a word. The server's own cap
+/// applies instead.
+fn resident_beyond_allowance(
+    cfg: &PersistentConfig,
+    qwen4: bool,
+    device: flash_next::DeviceMemory,
+) -> bool {
+    qwen4
+        && cfg.context.auto_memory
+        && crate::memory_plan::preview_with_ram(cfg, None, device)
+            .is_some_and(|plan| plan.resident_experts == Some(true) && plan.exceeds_budget)
+}
+
 /// Map `PersistentConfig` → subprocess env. Typed fields are emitted first;
 /// `env_overrides` is applied last so it wins on collision (the UI surfaces a
 /// "shadowed by override" warning when this happens).
@@ -973,6 +991,10 @@ fn apply_env(
     device: flash_next::DeviceMemory,
 ) {
     // ── Core ────────────────────────────────────────────────────────
+    // An empty id (an image-only launch) would resolve `config.json` against the working directory.
+    let qwen4 = !model_id.is_empty()
+        && crate::models::qwen4_layout(Path::new(model_id))
+            == Some(crate::models::Qwen4Layout::Converted);
     // MODEL_ID selects the LLM; omit it for image-only launches (empty id), which
     // load no LLM. In chat mode the server has no default and asks for one.
     if !model_id.is_empty() {
@@ -1029,19 +1051,20 @@ fn apply_env(
         //   3. Server-side default (28 GB)
         if let Some(g) = cfg.server.wired_limit_gb {
             cmd.env("LUMEN_WIRED_LIMIT_GB", g.to_string());
-        } else if let Some(b) =
-            active_model_bytes.filter(|_| !flash_next::is_flash_next_id(model_id))
+        } else if let Some(b) = active_model_bytes
+            && !flash_next::is_flash_next_id(model_id)
+            && !qwen4
         {
-            // Not for Flash-Next: it streams its experts from the SSD, so its 100 GB of
-            // weight files is not what gets wired (the server would only log that the OS
-            // refused a limit larger than the machine).
+            // Flash-Next and Qwen4 stream experts and embeddings from SSD.
             cmd.env("LUMEN_WIRED_LIMIT_BYTES", b.to_string());
         }
         cmd.env(lumen_core::gpu::CAP_ENV, cfg.gpu_cap_percent().to_string());
         if let Some(g) = cfg.server.cache_limit_gb {
             cmd.env("LUMEN_CACHE_LIMIT_GB", g.to_string());
         }
-        if let Some(g) = cfg.server.memory_limit_gb {
+        if let Some(g) = cfg.server.memory_limit_gb
+            && !resident_beyond_allowance(cfg, qwen4, device)
+        {
             cmd.env("LUMEN_MEMORY_LIMIT_GB", g.to_string());
         }
     }
@@ -1127,7 +1150,31 @@ fn apply_env(
     // 16-36 GB Mac can spare). So unless the settings name a longest prompt, send it the
     // machine's default (16,384 tokens, 8,192 on a tight Mac; the system probe's own fallback is a
     // 16 GB Mac). An env override of the same name is applied below and wins.
-    if flash_next::is_flash_next_id(model_id) {
+    if qwen4 {
+        // Resident is the server's own default, so only the pool is sent. Where the experts live
+        // is chosen here whatever the memory plan below does with the allowance.
+        if cfg.context.expert_memory == ExpertMemory::Pool {
+            cmd.env("LUMEN_QWEN4_RESIDENT_EXPERTS", "0");
+        }
+        // The shared runner plans its expert pool around the longest prompt.
+        // Keep manual limits and don't import another model's expert settings.
+        if cfg.context.auto_memory && !cfg.env_overrides.contains_key("LUMEN_PREFILL_CHUNK") {
+            if let Some(plan) = crate::memory_plan::preview_with_ram(cfg, None, device)
+                && let Some(pool) = plan.expert_pool_bytes
+            {
+                cmd.env("LUMEN_MAX_PROMPT_TOKENS", plan.context_tokens.to_string());
+                cmd.env(
+                    "LUMEN_MOE_EXPERT_CACHE_GB",
+                    format!("{:.9}", pool as f64 / 1e9),
+                );
+            } else {
+                cmd.env(
+                    "LUMEN_MAX_PROMPT_TOKENS",
+                    flash_next::default_prompt_tokens(cfg, device).to_string(),
+                );
+            }
+        }
+    } else if flash_next::is_flash_next_id(model_id) {
         let typed = cfg.flash_next.env();
         if !typed.iter().any(|(k, _)| *k == "LUMEN_MAX_PROMPT_TOKENS") {
             cmd.env(
@@ -2004,6 +2051,8 @@ pub const TYPED_ENV_KEYS: &[&str] = &[
     "LUMEN_MOE_IO_LANES",
     // Sent only when the 3-bit copy is built and `expert_copy` allows it.
     "LUMEN_QWEN4_EXPERT_COPY",
+    // The Qwen4 text model's Expert memory choice (`context.expert_memory`): sent as `0` for Pool.
+    "LUMEN_QWEN4_RESIDENT_EXPERTS",
 ];
 
 /// Public wrapper for `resolve_binary` — used by the doctor module so the

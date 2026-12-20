@@ -365,13 +365,19 @@ mod tests {
                 // A view into a longer buffer, as the cache hands it out.
                 let quantize = |s: u64| {
                     let buf = bf16_normal_std(&[1, h_kv, n + 256, d], 1.0, s);
-                    let (w, sc, bi) = mlx_rs::ops::quantize(&buf, GROUP_SIZE, bits).unwrap();
+                    let (w, sc, bi) =
+                        crate::native_quant::quantize_affine(&buf, GROUP_SIZE, bits).unwrap();
                     let cut = |a: Array| a.index((Ellipsis, 0..n, ..));
                     (cut(w), cut(sc), cut(bi))
                 };
                 let (k, v) = (quantize(seed + 1), quantize(seed + 2));
                 let dequantize = |t: &(Array, Array, Array)| {
-                    mlx_rs::ops::dequantize(&t.0, &t.1, &t.2, GROUP_SIZE, bits).unwrap()
+                    let options = mlx_rs::ops::DequantizeOptions {
+                        group_size: Some(GROUP_SIZE),
+                        bits: Some(bits),
+                        ..Default::default()
+                    };
+                    mlx_rs::ops::dequantize(&t.0, &t.1, &t.2, options).unwrap()
                 };
                 let want = mlx_rs::fast::scaled_dot_product_attention(
                     &q,
@@ -401,12 +407,12 @@ mod tests {
     fn fused_quantized_decode_rejects_layouts_it_cannot_read() {
         let q = bf16_normal_std(&[1, 16, 1, 128], 1.0, 1);
         let buf = bf16_normal_std(&[1, 2, 64, 128], 1.0, 2);
-        let t = mlx_rs::ops::quantize(&buf, 64, 4).unwrap();
+        let t = crate::native_quant::quantize_affine(&buf, 64, 4).unwrap();
         // 4 elements per lane at 4 bits is half a packed word.
         assert!(quantized_sdpa_decode(&q, &t, &t, 64, 4).is_err());
         let q2 = bf16_normal_std(&[1, 16, 2, 256], 1.0, 3);
         let buf2 = bf16_normal_std(&[1, 2, 64, 256], 1.0, 4);
-        let t2 = mlx_rs::ops::quantize(&buf2, 64, 8).unwrap();
+        let t2 = crate::native_quant::quantize_affine(&buf2, 64, 8).unwrap();
         assert!(
             quantized_sdpa_decode(&q2, &t2, &t2, 64, 8).is_err(),
             "two query rows"

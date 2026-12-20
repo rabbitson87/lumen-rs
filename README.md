@@ -9,7 +9,8 @@ a personal research project. Apple Silicon only. What it serves:
 
 - **Chat** (`/v1/chat/completions`, `/v1/completions`, Anthropic-style
   `/v1/messages`): Qwen 3.5 / 3.6 / 3.8 (dense and MoE), Qwen 3.8 Flash-Next
-  (125B, run from the SSD), Gemma 4 26B-A4B and Inkling 2 Mini.
+  (125B, run from the SSD), Qwen4 35B-A3B (text only, converted by you from the
+  official checkpoint), Gemma 4 26B-A4B and Inkling 2 Mini.
 - **Image input**: all of those families, on checkpoints that carry vision
   weights (see [Image input](#image-input)).
 - **Embeddings** (`/v1/embeddings`): Qwen3-Embedding.
@@ -233,6 +234,11 @@ keeps them in step.
   directory: with a repo id its reasoning-effort levels are off.
 - **Gemma 4** and **Inkling 2** need a local directory. Gemma 4 is recognised
   by the directory name containing `gemma-4` (`LUMEN_MLX_FAMILY` overrides).
+- **Qwen4 35B-A3B** is not in the tables: there is no converted build to
+  download, so you make one from the official `Qwen/Qwen4-35B-A3B` BF16
+  snapshot (the revision and the download command are in the header of
+  `scripts/convert_qwen4.py`) and give the result as a local directory. See
+  [Qwen4 35B-A3B](#qwen4-35b-a3b) below.
 - **Embeddings**: `EMBEDDING_MODEL_ID`, a directory or a repo id.
 
 ```bash
@@ -353,6 +359,36 @@ speed; a 3-bit copy of the experts can be built to make it faster, with replies
 that differ slightly. Image input
 with `LUMEN_VISION=1`. Setup, memory and speed:
 [docs/flash-next.md](docs/flash-next.md).
+
+#### Qwen4 35B-A3B
+
+A mixture-of-experts model (35B parameters, about 3B active) that runs on the
+same runner as Flash-Next (`qwen4_exp`) but is not in the tables, because there
+is no public converted build. `uv run scripts/convert_qwen4.py SOURCE OUTPUT`
+turns the official BF16 snapshot into text-only 4-bit affine weights (group size
+64; the config lists any tensor that differs) and refuses a checkpoint that is
+already quantized. The app recognises the result by its `config.json`
+(`lumen_layout: qwen4_moe_affine_v1`), not by the folder's name; give it to the
+server as a local directory.
+
+- Chat with reasoning and tool definitions, written the way the checkpoint's own
+  template writes them. Reasoning is off unless the request asks for it
+  (`chat_template_kwargs.enable_thinking`, `thinking: true` or a
+  `reasoning_effort`, which takes `low`, `high` or `xhigh` here);
+  `LUMEN_BACKEND_THINKING_DEFAULT=on` asks for it on every request.
+- Text only: the converter keeps no vision weights, so there is no image input.
+- **Expert memory is your choice**, in the app's memory card (Resident or Pool)
+  or with `LUMEN_QWEN4_RESIDENT_EXPERTS=0` for the pool. Resident holds all
+  18.1 GB of routed experts in memory and needs about 22.5 GB of the GPU's share
+  at the default prompt reserve (a 36 GB Mac has 26.6); if other apps hold the
+  memory, the system compresses or swaps them once, at load. The pool is sized to
+  the memory free at launch and reads the rest from the SSD: about half the speed,
+  other apps left alone, more room for a long prompt. A Mac whose share is
+  smaller than the plan's need serves from the pool on its own.
+- No draft head ships with it. An `mtp.safetensors` next to the weights is read,
+  and the greedy text with it is the plain text; but with every expert resident it
+  does not pay, so a load with a head is served from the pool. Numbers and the
+  checks behind them: [docs/flash-next.md](docs/flash-next.md).
 
 #### Gemma 4
 
@@ -666,6 +702,7 @@ detail.
 | Gemma 4 26B-A4B (NVFP4) | about 60 tok/s decode (Quality-Max), about 78 (Size-Min) | catalog |
 | Qwen 3.6 27B dense, MTP | about 17.5 tok/s decode | catalog |
 | Qwen 3.8 Flash-Next 4-bit | about 8 tok/s with 15 GB of expert cache (36 GB Mac); less with less memory, see [docs/flash-next.md](docs/flash-next.md) | catalog |
+| Qwen4 35B-A3B (local conversion, 4-bit) | 71–73 tok/s decode with every expert in memory, 33–35 from a 12 GB expert pool (greedy, 600 tokens, December 2026) | [docs/flash-next.md](docs/flash-next.md) |
 | Qwen3-Embedding 0.6B | 2.2 ms/item batched | [bundled example](#run-the-bundled-examples) |
 
 ---

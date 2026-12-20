@@ -458,8 +458,18 @@ pub(crate) mod imp {
         b: &Array,
     ) -> std::result::Result<Array, Exception> {
         mlx_rs::ops::quantized_matmul(
-            x, w, s, b, /* transpose */ true, /* group_size */ 64, /* bits */ 8,
+            x,
+            w,
+            s,
+            b,
+            mlx_rs::ops::QuantizedMatmulOptions {
+                transpose: true,
+                group_size: Some(64),
+                bits: Some(8),
+                ..Default::default()
+            },
         )
+        .map_err(Exception::from)
     }
 
     /// The expert GLU on the no-sort branch: `gather_qmm` (affine by default,
@@ -475,13 +485,17 @@ pub(crate) mod imp {
                 w,
                 s,
                 b,
-                /* lhs_indices */ None,
-                /* rhs_indices */ Some(indices),
-                /* transpose */ true,
-                /* group_size */ 64,
-                /* bits */ 4,
-                /* sorted_indices */ false,
+                mlx_rs::ops::GatherQmmOptions {
+                    lhs_indices: None,
+                    rhs_indices: Some(indices),
+                    transpose: true,
+                    group_size: Some(64),
+                    bits: Some(4),
+                    sorted_indices: false,
+                    ..Default::default()
+                },
             )
+            .map_err(Exception::from)
         })
     }
 
@@ -640,9 +654,9 @@ pub(crate) mod imp {
         args: &[Array],
     ) -> std::result::Result<Vec<Array>, Exception> {
         let (x, pre_norm_w, post_norm_w) = (&args[0], &args[1], &args[2]);
-        let normed = mlx_rs::fast::rms_norm(x, pre_norm_w, 1e-6_f32)?;
+        let normed = mlx_rs::fast::rms_norm(x, Some(pre_norm_w), 1e-6_f32)?;
         let down = glu_body(&normed, &args[3..12], dense_qmm)?;
-        let result = mlx_rs::fast::rms_norm(&down, post_norm_w, 1e-6_f32)?;
+        let result = mlx_rs::fast::rms_norm(&down, Some(post_norm_w), 1e-6_f32)?;
         Ok(vec![result])
     }
 
@@ -844,12 +858,12 @@ pub(crate) mod imp {
     ) -> std::result::Result<Vec<Array>, Exception> {
         let (scores, indices, per_expert_scale) = (&args[0], &args[1], &args[2]);
         let (h_raw, pre_norm_w, post_norm_w) = (&args[3], &args[4], &args[5]);
-        let h = mlx_rs::fast::rms_norm(h_raw, pre_norm_w, 1e-6_f32)?;
+        let h = mlx_rs::fast::rms_norm(h_raw, Some(pre_norm_w), 1e-6_f32)?;
         let weights = routing_weights(scores, indices, per_expert_scale)?;
         let x_5d = mlx_rs::ops::expand_dims_axes(&h, &[-2, -3])?;
         let down = experts_body(&x_5d, indices, &args[6..15])?;
         let summed = recombine(&down, &weights)?;
-        let out = mlx_rs::fast::rms_norm(&summed, post_norm_w, 1e-6_f32)?;
+        let out = mlx_rs::fast::rms_norm(&summed, Some(post_norm_w), 1e-6_f32)?;
         Ok(vec![out])
     }
 
@@ -1016,7 +1030,7 @@ pub(crate) mod imp {
         let layer_scalar = &args[4];
 
         let sum = mlx_rs::ops::add(h1, h2)?;
-        let normed = mlx_rs::fast::rms_norm(&sum, post_ff_w, 1e-6_f32)?;
+        let normed = mlx_rs::fast::rms_norm(&sum, Some(post_ff_w), 1e-6_f32)?;
         let with_residual = mlx_rs::ops::add(residual, &normed)?;
         let scaled = mlx_rs::ops::multiply(&with_residual, layer_scalar)?;
         Ok(vec![scaled])
@@ -2336,11 +2350,14 @@ pub(crate) mod imp {
     /// Whether a sliding-layer query of `query_len` rows can be handed to
     /// `lumen_sdpa_windowed` at all. Only MLX's steel kernel reads the window,
     /// and it serves only these head dims. MLX routes a query of at most 8 rows
-    /// to `sdpa_vector` instead, which applies the causal mask but drops
-    /// `window_size`, while the rotating cache returns `window - 1 + L` keys:
-    /// query `i` would see `i` keys from before its window. Those queries (a
-    /// final prefill chunk of 2-8 tokens, MTP verify, a short extend) take
-    /// the explicit-mask path, which `sdpa_vector` does honour.
+    /// to `sdpa_vector` instead. Up to MLX v0.32.4 that kernel applied the
+    /// causal mask but dropped `window_size`, while the rotating cache returns
+    /// `window - 1 + L` keys: query `i` would see `i` keys from before its
+    /// window. Those queries (a final prefill chunk of 2-8 tokens, MTP verify,
+    /// a short extend) took the explicit-mask path, and still do. MLX v0.32.5
+    /// gave `sdpa_vector` the window (#4734), so the floor is no longer needed
+    /// for correctness; lowering it changes which kernel those queries run,
+    /// so it waits for a timed A/B.
     pub(crate) fn windowed_kernel_fits(query_len: usize, head_dim: i32) -> bool {
         query_len > 8 && matches!(head_dim, 64 | 80 | 128 | 256)
     }
@@ -2461,8 +2478,17 @@ pub(crate) mod imp {
         mask: impl FnOnce() -> Result<Option<Array>>,
     ) -> Result<Array> {
         let dequantize = |t: &QuantizedTriple| {
-            mlx_rs::ops::dequantize(&t.0, &t.1, &t.2, group_size, bits)
-                .context("dequantized_prefill_attention: dequantize")
+            mlx_rs::ops::dequantize(
+                &t.0,
+                &t.1,
+                &t.2,
+                mlx_rs::ops::DequantizeOptions {
+                    group_size: Some(group_size),
+                    bits: Some(bits),
+                    ..Default::default()
+                },
+            )
+            .context("dequantized_prefill_attention: dequantize")
         };
         let (k, v) = (dequantize(keys)?, dequantize(values)?);
         let q_len = queries.shape()[2] as usize;
@@ -6235,7 +6261,7 @@ pub(crate) mod imp {
                     attn_parts.push(attn_i);
                 }
                 let refs: Vec<&Array> = attn_parts.iter().collect();
-                let attn_batch = mlx_rs::ops::concatenate_axis(&refs, 0)
+                let attn_batch = mlx_rs::ops::concatenate(&refs, 0)
                     .context("forward_decode_batch: stack attention outputs")?;
                 h = self.decoder_layer_post_attn(&h, &attn_batch, idx)?;
             }
@@ -6339,8 +6365,7 @@ pub(crate) mod imp {
             }
 
             let refs: Vec<&Array> = segments.iter().collect();
-            let out =
-                mlx_rs::ops::concatenate_axis(&refs, 1).context("splice: concatenate segments")?;
+            let out = mlx_rs::ops::concatenate(&refs, 1).context("splice: concatenate segments")?;
             debug_assert_eq!(out.shape(), [1, l, hidden]);
             Ok(out)
         }
@@ -8629,7 +8654,8 @@ pub(crate) mod imp {
                 let seed = 0xde9 + 10 * i as u64;
                 // Gemma 4's softmax scale is 1.0: the queries arrive scaled.
                 let q = normal(&[1, h, q_len, d], 1.0 / (d as f32).sqrt(), seed);
-                let quantize = |x: Array| mlx_rs::ops::quantize(&x, GROUP_SIZE, BITS).unwrap();
+                let quantize =
+                    |x: Array| crate::native_quant::quantize_affine(&x, GROUP_SIZE, BITS).unwrap();
                 let k = quantize(normal(&[1, h_kv, k_len, d], 1.0, seed + 1));
                 let v = quantize(normal(&[1, h_kv, k_len, d], 1.0, seed + 2));
                 let (ql, kl) = (q_len as usize, k_len as usize);
@@ -8656,15 +8682,18 @@ pub(crate) mod imp {
             }
         }
 
-        /// Why `windowed_kernel_fits` has an 8-row floor, on the rotating
-        /// cache's shape (`window - 1 + L` keys for `L` new tokens): the
-        /// explicit-mask path matches each query attending only to its own
-        /// window, and the windowed kernel does not. If the second assertion
-        /// starts failing, the fork honours the window for short queries and
-        /// the floor can go.
+        /// Both ways of serving a short sliding-layer query, on the rotating
+        /// cache's shape (`window - 1 + L` keys for `L` new tokens), against
+        /// the per-query reference: each query attends only to its own window.
+        /// Up to MLX v0.32.4 only the explicit mask did; the windowed kernel
+        /// dropped the window for 2-8 rows (`sdpa_vector` had none), which is
+        /// why `windowed_kernel_fits` has an 8-row floor. MLX v0.32.5 added the
+        /// window to `sdpa_vector` (#4734), so the kernel now agrees too and
+        /// the floor is no longer needed for correctness; it stays until the
+        /// two paths are timed against each other.
         #[test]
         #[ignore = "MLX FFI requires non-sandbox host with Metal device"]
-        fn short_sliding_queries_need_the_explicit_mask() {
+        fn short_sliding_queries_agree_on_the_explicit_mask_and_the_windowed_kernel() {
             use mlx_rs::ops::indexing::{Ellipsis, IndexOp};
             const WINDOW: usize = 1024;
             let stream = mlx_rs::Stream::gpu();
@@ -8683,7 +8712,7 @@ pub(crate) mod imp {
                     .max(None)
                     .unwrap();
                 d.eval().unwrap();
-                d.item::<f32>()
+                d.item_cast::<f32>()
             };
             for q_len in [2usize, 4, 8] {
                 let k_len = WINDOW - 1 + q_len;
@@ -8693,7 +8722,7 @@ pub(crate) mod imp {
                 // The first keys are the ones a later query must not see.
                 // Their values are large, so one leaked key out of ~1,024
                 // moves the output by ~0.05, well clear of bf16 kernel noise.
-                let v = mlx_rs::ops::concatenate_axis(
+                let v = mlx_rs::ops::concatenate(
                     &[
                         mlx_rs::ops::full::<f32>(&[1, 8, 8, 256], &Array::from_f32(50.0))
                             .unwrap()
@@ -8721,7 +8750,7 @@ pub(crate) mod imp {
                         .unwrap()
                     })
                     .collect();
-                let reference = mlx_rs::ops::concatenate_axis(&per_query, 2).unwrap();
+                let reference = mlx_rs::ops::concatenate(&per_query, 2).unwrap();
                 let mask = build_causal_mask_abs(WINDOW - 1, q_len, 0, k_len, Some(WINDOW))
                     .unwrap()
                     .expect("a multi-token query needs a mask");
@@ -8740,8 +8769,8 @@ pub(crate) mod imp {
                     "explicit mask at {q_len} queries: {masked_diff}"
                 );
                 assert!(
-                    kernel_diff > 0.03,
-                    "windowed kernel at {q_len} queries now honours the window ({kernel_diff})"
+                    kernel_diff < 0.02,
+                    "windowed kernel at {q_len} queries: {kernel_diff}"
                 );
             }
         }
@@ -9042,7 +9071,8 @@ pub(crate) mod imp {
                     ),
                 ] {
                     let (wq, scales, biases) =
-                        mlx_rs::ops::quantize(bf16(values(&w_shape)), 64, 4).expect("quantize");
+                        crate::native_quant::quantize_affine(&bf16(values(&w_shape)), 64, 4)
+                            .expect("quantize");
                     let qmm = |lhs: Option<&Array>| {
                         gather_qmm_with_mode(
                             &x,

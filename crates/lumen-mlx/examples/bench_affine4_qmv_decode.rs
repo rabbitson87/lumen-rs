@@ -23,13 +23,31 @@ fn arr_bytes(a: &Array) -> usize {
     a.shape().iter().product::<i32>() as usize * dtype_bytes(a.dtype())
 }
 
+/// Affine quantization as the `(packed, scales, biases)` triple; affine always returns biases.
+fn quantize_affine(w: &Array, gs: i32, bits: i32) -> Result<(Array, Array, Array)> {
+    let options = mlx_rs::ops::QuantizeOptions {
+        group_size: Some(gs),
+        bits: Some(bits),
+        ..Default::default()
+    };
+    let (packed, scales, biases) = mlx_rs::ops::quantize(w, options)?;
+    let biases = biases.ok_or_else(|| anyhow::anyhow!("affine quantization returned no biases"))?;
+    Ok((packed, scales, biases))
+}
+
 fn bench_shape(name: &str, out: i32, inn: i32, iters: usize, peak_gbs: f64) -> Result<()> {
     let gs = 64;
     let bits = 4;
     // Random weight [out, in] → affine4 quantize (packed u32, scales, biases).
     let w =
         mlx_rs::random::normal::<f32>(&[out, inn], None, None, None)?.as_dtype(Dtype::Bfloat16)?;
-    let (wq, scales, biases) = mlx_rs::ops::quantize(&w, gs, bits)?;
+    let (wq, scales, biases) = quantize_affine(&w, gs, bits)?;
+    let qmm = mlx_rs::ops::QuantizedMatmulOptions {
+        transpose: true,
+        group_size: Some(gs),
+        bits: Some(bits),
+        ..Default::default()
+    };
     wq.eval()?;
     scales.eval()?;
     biases.eval()?;
@@ -42,13 +60,13 @@ fn bench_shape(name: &str, out: i32, inn: i32, iters: usize, peak_gbs: f64) -> R
 
     // Warmup.
     for _ in 0..8 {
-        let y = mlx_rs::ops::quantized_matmul(&x, &wq, &scales, Some(&biases), true, gs, bits)?;
+        let y = mlx_rs::ops::quantized_matmul(&x, &wq, &scales, Some(&biases), qmm)?;
         y.eval()?;
     }
     // Timed: eval each iter (steady per-dispatch decode pattern).
     let t0 = Instant::now();
     for _ in 0..iters {
-        let y = mlx_rs::ops::quantized_matmul(&x, &wq, &scales, Some(&biases), true, gs, bits)?;
+        let y = mlx_rs::ops::quantized_matmul(&x, &wq, &scales, Some(&biases), qmm)?;
         y.eval()?;
     }
     let el = t0.elapsed().as_secs_f64();
@@ -71,11 +89,17 @@ fn bench_mlp_chain(hidden: i32, interm: i32, pairs: usize, peak: f64) -> Result<
     let mk = |out: i32, inn: i32| -> Result<(Array, Array, Array)> {
         let w = mlx_rs::random::normal::<f32>(&[out, inn], None, None, None)?
             .as_dtype(Dtype::Bfloat16)?;
-        let q = mlx_rs::ops::quantize(&w, gs, bits)?;
+        let q = quantize_affine(&w, gs, bits)?;
         q.0.eval()?;
         q.1.eval()?;
         q.2.eval()?;
         Ok(q)
+    };
+    let qmm = mlx_rs::ops::QuantizedMatmulOptions {
+        transpose: true,
+        group_size: Some(gs),
+        bits: Some(bits),
+        ..Default::default()
     };
     let (gw, gs_, gb) = mk(interm, hidden)?; // gate: hidden -> interm
     let (dw, ds_, db) = mk(hidden, interm)?; // down: interm -> hidden
@@ -90,15 +114,15 @@ fn bench_mlp_chain(hidden: i32, interm: i32, pairs: usize, peak: f64) -> Result<
     x.eval()?;
     // warmup
     for _ in 0..3 {
-        let g = mlx_rs::ops::quantized_matmul(&x, &gw, &gs_, Some(&gb), true, gs, bits)?;
-        let d = mlx_rs::ops::quantized_matmul(&g, &dw, &ds_, Some(&db), true, gs, bits)?;
+        let g = mlx_rs::ops::quantized_matmul(&x, &gw, &gs_, Some(&gb), qmm)?;
+        let d = mlx_rs::ops::quantized_matmul(&g, &dw, &ds_, Some(&db), qmm)?;
         d.eval()?;
     }
     let t0 = Instant::now();
     let mut cur = x.clone();
     for _ in 0..pairs {
-        let g = mlx_rs::ops::quantized_matmul(&cur, &gw, &gs_, Some(&gb), true, gs, bits)?;
-        cur = mlx_rs::ops::quantized_matmul(&g, &dw, &ds_, Some(&db), true, gs, bits)?;
+        let g = mlx_rs::ops::quantized_matmul(&cur, &gw, &gs_, Some(&gb), qmm)?;
+        cur = mlx_rs::ops::quantized_matmul(&g, &dw, &ds_, Some(&db), qmm)?;
     }
     cur.eval()?; // single eval for the whole chain → pipelined
     let _ = &mut x;

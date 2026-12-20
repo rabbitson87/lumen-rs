@@ -155,8 +155,7 @@ pub(crate) mod tower {
             segments.push(take_span(h, cursor, l).context("splice: trailing text span")?);
         }
         let refs: Vec<&Array> = segments.iter().collect();
-        let out =
-            mlx_rs::ops::concatenate_axis(&refs, 1).context("splice: concatenate segments")?;
+        let out = mlx_rs::ops::concatenate(&refs, 1).context("splice: concatenate segments")?;
         debug_assert_eq!(out.shape(), [1, l, hidden]);
         Ok(out)
     }

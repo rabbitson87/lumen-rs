@@ -1,7 +1,7 @@
 //! MLX `compile` with the constants of a call in the cache key.
 //!
-//! The mlx-rs fork's compile wrappers hand `mlx_detail_compile` an empty list of constants and
-//! name the function by the `TypeId` of what they are given. MLX keeps one traced graph per
+//! mlx-rs's compile wrappers give every compiled function an id of its own, but hand
+//! `mlx_detail_compile` an empty list of constants. MLX keeps one traced graph per
 //! function id and per input shapes and dtypes, so a closure that bakes a constant in at trace time
 //! (a head count, a clip threshold, a scale) is replayed for every later call with the same shapes,
 //! whatever that call's constant is. Callers had to make sure no two calls differed, with a
@@ -23,6 +23,7 @@
 mod imp {
     use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use anyhow::{Result, anyhow, bail};
@@ -32,7 +33,7 @@ mod imp {
     /// The function MLX traces: the arrays and the constants of the call in, arrays out.
     pub type TracedFn = fn(&[Array], &[u64]) -> std::result::Result<Vec<Array>, Exception>;
 
-    /// Function ids start far from the small numbers and from the type-id hashes the fork uses.
+    /// Function ids start far from the small numbers mlx-rs counts its own compiled functions from.
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0x4c55_4d45_4e00_0000);
 
     thread_local! {
@@ -52,11 +53,45 @@ mod imp {
         }
     }
 
+    /// A handle on the compile cache of the thread that traced the function.
+    ///
+    /// MLX keeps compiled graphs in a per-thread cache and hands it out as a weak reference, so a
+    /// function can be erased from any thread; after the owning thread has gone that is a no-op.
+    struct CacheHandle(mlx_sys::mlx_compile_cache);
+
+    // SAFETY: the handle wraps a `weak_ptr` to MLX's compile cache, whose entries sit behind a
+    // shared mutex so that they may be erased from any thread.
+    unsafe impl Send for CacheHandle {}
+    unsafe impl Sync for CacheHandle {}
+
+    impl CacheHandle {
+        fn current() -> Self {
+            // SAFETY: `handle` is a fresh handle that `mlx_detail_compile_cache` fills in; on
+            // failure it stays an empty weak reference, which erases nothing. It is freed on drop.
+            unsafe {
+                let mut handle = mlx_sys::mlx_compile_cache_new();
+                mlx_sys::mlx_detail_compile_cache(&mut handle);
+                Self(handle)
+            }
+        }
+    }
+
+    impl Drop for CacheHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle was made by `mlx_compile_cache_new` and is freed once, here.
+            unsafe {
+                mlx_sys::mlx_compile_cache_free(self.0);
+            }
+        }
+    }
+
     /// A compiled function whose cache key includes the constants of each call.
     pub struct KeyedCompiled {
         f: TracedFn,
         shapeless: bool,
         id: usize,
+        /// The cache of the thread that first traced this function; `Drop` erases from it.
+        cache: OnceLock<CacheHandle>,
     }
 
     impl KeyedCompiled {
@@ -65,6 +100,7 @@ mod imp {
                 f,
                 shapeless,
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                cache: OnceLock::new(),
             }
         }
 
@@ -80,6 +116,7 @@ mod imp {
         }
 
         fn apply(&self, args: &[&Array], constants: &[u64]) -> Result<Vec<Array>> {
+            self.cache.get_or_init(CacheHandle::current);
             // SAFETY: every handle made below is freed on every path; the payload is this
             // function's own pointer, which `trampoline` turns back into a `TracedFn`.
             unsafe {
@@ -127,9 +164,13 @@ mod imp {
 
     impl Drop for KeyedCompiled {
         fn drop(&mut self) {
-            // SAFETY: erases this function's graphs from MLX's cache; the id is unique to `self`.
-            unsafe {
-                mlx_sys::mlx_detail_compile_erase(self.id);
+            // A function that was never traced has nothing to erase.
+            if let Some(cache) = self.cache.get() {
+                // SAFETY: erases this function's graphs from the cache it was traced in; the id
+                // is unique to `self`.
+                unsafe {
+                    mlx_sys::mlx_detail_compile_erase(cache.0, self.id);
+                }
             }
         }
     }

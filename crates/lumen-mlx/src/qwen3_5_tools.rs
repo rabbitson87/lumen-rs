@@ -204,7 +204,7 @@ fn push_system_block(
 /// Convert a `ToolDef` to the JSON shape Qwen expects inside `<tools>` —
 /// matches OpenAI's function-tool wire format (object with `name`,
 /// `description`, `parameters`).
-fn tool_def_to_json(tool: &ToolDef<'_>) -> JsonValue {
+pub(crate) fn tool_def_to_json(tool: &ToolDef<'_>) -> JsonValue {
     let mut obj = Map::new();
     obj.insert("type".into(), JsonValue::String("function".into()));
     let mut func = Map::new();
@@ -477,6 +477,14 @@ fn push_tool_call(
     } else {
         s.push('\n');
     }
+    push_tool_xml(s, call, value_to_param_str);
+}
+
+pub(crate) fn push_tool_xml(
+    s: &mut PromptText,
+    call: &AssistantToolCall<'_>,
+    render_value: impl Fn(&JsonValue) -> String,
+) {
     s.push_str("<tool_call>\n<function=");
     s.push_content(call.name);
     s.push_str(">\n");
@@ -485,7 +493,7 @@ fn push_tool_call(
             s.push_str("<parameter=");
             s.push_content(key);
             s.push_str(">\n");
-            s.push_content(&value_to_param_str(val));
+            s.push_content(&render_value(val));
             s.push_str("\n</parameter>\n");
         }
     }

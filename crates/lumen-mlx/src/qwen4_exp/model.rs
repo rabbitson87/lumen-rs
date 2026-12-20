@@ -22,9 +22,10 @@ use crate::native_cache::NativeKvCache;
 use crate::native_embedding::quantized_embedding_lookup_with_mode;
 use crate::native_moe::{
     AffineGateWeights, GateProj, GateUpWeights, MoeBlockWeights, OffloadLayer, SharedMlpWeights,
-    SwitchExpertWeights, SwitchGluWeights, moe_after_routing, moe_block_forward, moe_ranked,
-    moe_router,
+    SwitchExpertWeights, SwitchGluWeights, moe_after_routing, moe_after_routing_with_shared,
+    moe_block_forward, moe_ranked, moe_router, shared_graph,
 };
+use crate::native_qmv::decode_qmv_rows;
 use crate::native_quant::MODE_AFFINE;
 use crate::native_rope::rope;
 use crate::native_ssm::{compute_g, gated_delta_step_kernel};
@@ -33,6 +34,9 @@ use crate::offload::trace::PREDICT_TOP;
 use crate::offload::{IoMode, IoTuning, MoeOffload, Prediction};
 use crate::qwen3_5_moe::{NativeWeights, ResolvedLinear};
 
+mod gdn;
+mod hyper;
+mod kernel;
 mod mtp;
 pub use mtp::MtpMode;
 use mtp::{MtpHead, MtpState};
@@ -86,9 +90,129 @@ fn group_rms_norm(
     let mut grouped = shape[..shape.len() - 1].to_vec();
     grouped.push(groups);
     grouped.push(width);
-    let normed = mlx_rs::fast::rms_norm(&mlx_rs::ops::reshape(x, &grouped)?, ones, eps)?;
+    let normed = mlx_rs::fast::rms_norm(&mlx_rs::ops::reshape(x, &grouped)?, Some(ones), eps)?;
     let flat = mlx_rs::ops::reshape(&normed, &shape)?;
     Ok(mlx_rs::ops::multiply(&flat, weight)?)
+}
+
+/// `GatedDeltaNet.__call__` as MLX ops: the default path, and what [`gdn`]'s kernels reproduce
+/// bit for bit.
+///
+/// `first_row` asks for the state as it stood after the first of two rows (a verify pass
+/// may keep only that row): the convolution window is a slice of the same input and the
+/// recurrence runs one step per kernel call, which is the fused kernel's own arithmetic.
+fn gdn_ops(
+    d: &GdnDims,
+    w: &Gdn,
+    x: &Array,
+    st: &mut GdnState,
+    first_row: Option<&mut Option<GdnState>>,
+) -> Result<Array> {
+    let (b, s) = (x.shape()[0], x.shape()[1]);
+    let (nk, nv, dk, dv, kernel) = (d.nk, d.nv, d.dk, d.dv, d.taps);
+    let (key_dim, value_dim, conv_dim) = (d.key_dim(), d.value_dim(), d.conv_dim());
+
+    let mixed_qkv = w.in_proj_qkv.apply(x)?;
+    let z = mlx_rs::ops::reshape(&w.in_proj_z.apply(x)?, &[b, s, nv, dv])?;
+    let b_pre = w.in_proj_b.apply(x)?;
+    let a_pre = w.in_proj_a.apply(x)?;
+
+    let conv_state = match &st.conv {
+        Some(c) => c.clone(),
+        None => mlx_rs::ops::zeros_dtype(&[b, kernel - 1, conv_dim], Dtype::Float32)?,
+    };
+    let conv_input = mlx_rs::ops::concatenate(&[&conv_state, &mixed_qkv], 1)?;
+    let new_conv = owned(&conv_input.try_index((.., s..(s + kernel - 1), ..))?)?;
+    let conv_out = mlx_rs::nn::silu(&mlx_rs::ops::conv1d(
+        &conv_input,
+        &w.conv1d_weight,
+        1,
+        0,
+        1,
+        conv_dim,
+    )?)?;
+    let parts = mlx_rs::ops::split_at_indices(&conv_out, &[key_dim, 2 * key_dim], -1)?;
+    let q = mlx_rs::ops::reshape(&parts[0], &[b, s, nk, dk])?;
+    let k = mlx_rs::ops::reshape(&parts[1], &[b, s, nk, dk])?;
+    let v = mlx_rs::ops::reshape(&parts[2], &[b, s, nv, dv])?;
+    let q = mlx_rs::ops::multiply(&l2norm(&q)?, scalar((dk as f32).powf(-0.5)))?;
+    let k = l2norm(&k)?;
+
+    let beta = mlx_rs::ops::sigmoid(&b_pre)?;
+    let g = compute_g(&w.a_log, &a_pre, &w.dt_bias)?;
+    let state_in = match &st.state {
+        Some(s0) => s0.clone(),
+        None => mlx_rs::ops::zeros_dtype(&[b, nv, dv, dk], Dtype::Float32)?,
+    };
+    let (out, new_state) = match first_row {
+        Some(first) if s == 2 => {
+            let row4 = |a: &Array, r: i32| a.try_index((.., r..(r + 1), .., ..));
+            let row3 = |a: &Array, r: i32| a.try_index((.., r..(r + 1), ..));
+            let (out0, state0) = gated_delta_step_kernel(
+                &row4(&q, 0)?,
+                &row4(&k, 0)?,
+                &row4(&v, 0)?,
+                &row3(&g, 0)?,
+                &row3(&beta, 0)?,
+                &state_in,
+            )?;
+            let (out1, state1) = gated_delta_step_kernel(
+                &row4(&q, 1)?,
+                &row4(&k, 1)?,
+                &row4(&v, 1)?,
+                &row3(&g, 1)?,
+                &row3(&beta, 1)?,
+                &state0,
+            )?;
+            *first = Some(GdnState {
+                conv: Some(owned(&conv_input.try_index((.., 1..kernel, ..))?)?),
+                state: Some(state0),
+            });
+            (mlx_rs::ops::concatenate(&[&out0, &out1], 1)?, state1)
+        }
+        _ => gated_delta_step_kernel(&q, &k, &v, &g, &beta, &state_in)?,
+    };
+    st.conv = Some(new_conv);
+    st.state = Some(new_state);
+
+    // RMSNormGated with a sigmoid gate: rms_norm(out) * sigmoid(z).
+    let normed = mlx_rs::fast::rms_norm(&out, Some(&w.norm_weight), d.eps)?;
+    let gated = mlx_rs::ops::multiply(&normed, &mlx_rs::ops::sigmoid(&z)?)?;
+    let flat = mlx_rs::ops::reshape(&gated, &[b, s, value_dim])?;
+    w.out_proj.apply(&flat)
+}
+
+/// The hyper-connection mix as MLX ops: the group norm, the low-rank mix of the streams and, when
+/// the connection has an inject projection, its write-back scale. The default path, and what
+/// [`hyper`]'s kernels reproduce bit for bit.
+fn hyper_mix_ops(
+    hc: &HyperConnection,
+    h: &Array,
+    ones: &Array,
+    hcn: i32,
+    d: i32,
+    eps: f32,
+) -> Result<(Array, Option<Array>)> {
+    let shape = h.shape().to_vec();
+    let (b, s) = (shape[0], shape[1]);
+    let normed = group_rms_norm(h, &hc.norm_weight, ones, hcn, d, eps)?;
+    let hcn_f = scalar(hcn as f32);
+    let low = mlx_rs::nn::silu(&mlx_rs::ops::divide(&hc.down.apply(&normed)?, &hcn_f)?)?;
+    let w = mlx_rs::ops::sigmoid(&hc.up.apply(&low)?)?;
+    let w = mlx_rs::ops::reshape(&w, &[b, s, hcn, d])?;
+    let streams = mlx_rs::ops::reshape(&normed, &[b, s, hcn, d])?;
+    let mixed = mlx_rs::ops::mean_axis(&mlx_rs::ops::multiply(&w, &streams)?, -2, false)?;
+    let inject = match &hc.inject {
+        None => None,
+        Some(inj) => {
+            let g = mlx_rs::ops::divide(&inj.apply(&normed)?, &hcn_f)?;
+            Some(mlx_rs::ops::multiply(
+                scalar(2.0),
+                &mlx_rs::ops::sigmoid(&g)?,
+            )?)
+        }
+    };
+    Ok((mixed, inject))
 }
 
 /// Read every weight the forward pass holds on to into memory, here and now.
@@ -204,7 +328,7 @@ fn detect_centered_norms(weights: &NativeWeights, cfg: &Qwen4ExpConfig) -> Resul
     let name = format!("language_model.model.layers.{layer}.self_attn.q_norm.weight");
     let mean = mlx_rs::ops::mean(&to_f32(require(weights, &name)?)?, None)?;
     mean.eval().context("evaluate the q_norm mean")?;
-    Ok(norms_are_centered(mean.item::<f32>()))
+    Ok(norms_are_centered(mean.item_cast::<f32>()))
 }
 
 /// A quantized projection: its bit width comes from the config, its group size
@@ -259,17 +383,129 @@ lumen_flags::flag! {
 }
 
 lumen_flags::flag! {
+    /// Route a one-row decode step, or a verify block of two to four rows while
+    /// `LUMEN_NATIVE_DECODE_QMV_ROWS` is on, through two Metal kernels, the gate's logits and then
+    /// the softmax, the top eight in MLX's sort order and their renormalisation, in place of the
+    /// gate matvec and the five dispatches after it. The experts, their order and their scores
+    /// equal the composed graph's in every bit, and each row of a block equals that row's own
+    /// decode step (the select is the one the 35B-A3B decode kernels fold into their gate/up
+    /// kernel, here a launch of its own; the composed graph projects a block through the gate one
+    /// row at a time, as a decode step does); a prefill chunk keeps the graph. Needs
+    /// `LUMEN_NATIVE_FUSED_MOE_ROUTER` on too. `0` restores the graph.
+    pub(crate) router_kernels {
+        env: "LUMEN_QWEN4_ROUTER_KERNELS",
+        default: true,
+        kind: Optimization,
+    }
+}
+
+lumen_flags::flag! {
+    /// Hold the draft head's 256 experts in memory beside an expert pool instead of serving them
+    /// from it. The head's layer then runs as the resident decode does, one graph with no routing
+    /// readback, where from the pool it waits on a host round trip and, as its experts are
+    /// different tokens' every round, on reads from the SSD: a draft of 2.3 ms against 2.8 with
+    /// the pool's page cache warm and 4.7 with it cold, of a round of about 39 ms. The pool gives
+    /// up the bytes the head holds, so the total is the same, and the bytes and kernels are the
+    /// same, so the output is identical. Only while the head's experts are at most a sixteenth of
+    /// the pool (a 0.45 GB head beside a 12 GB pool; a 1.4 GB one needs 22 GB), so that the
+    /// trunk's share of a small pool stays; a low-bit expert copy keeps serving the head from the
+    /// pool too. `0` serves the head from the pool.
+    pub(crate) mtp_head_resident {
+        env: "LUMEN_QWEN4_MTP_HEAD_RESIDENT",
+        default: true,
+        kind: Optimization,
+    }
+}
+
+lumen_flags::flag! {
     /// Decode with the offloaded layers pipelined one segment ahead: submit the GPU work that
     /// ends in a layer's routing, then build the rest of that layer and the whole next layer's
     /// graph while the GPU runs it, and only then read the routing back. The graph is the same
     /// one the plain path builds (the gather reads its slot numbers from a persistent array the
     /// CPU fills in after the readback), so the output is bit-identical; what changes is that the
-    /// host's graph building no longer sits between two GPU segments. Measured on the real
-    /// checkpoint (M3 Max): identical text, but no end-to-end gain (15 GB pool 9.79 -> 9.81 tok/s,
-    /// N=10; 6.7 GB +2%, noise); only ~5.5 ms of host build per token is hideable. Kept opt-in.
+    /// host's graph building no longer sits between two GPU segments. Only a one-row step with
+    /// the experts offloaded takes it. Measured on the real checkpoint (M3 Max 36 GB), text
+    /// identical every time. Before the decode kernels, at ~10 tok/s, it gained nothing (15 GB
+    /// pool 9.79 -> 9.81 tok/s, N=10; 6.7 GB +2%, noise): ~5.5 ms of host build per token was
+    /// hideable in a step of ~100 ms. With the kernels the GPU side of a layer is shorter and
+    /// the same host build is a larger share of the step: 6 GB pool 31.1 -> 32.2 tok/s (+3.4%),
+    /// 12 GB 33.1 -> 34.2 (+3.3%), 16 GB 35.9 -> 37.7 (+5.0%), 600 greedy tokens, pool warmed
+    /// with the prompt, two fresh servers a side in ABBA order. The GPU wait of a layer call
+    /// falls from ~410 to ~360 us and the host build rises by ~25 us. On by default; `0` takes
+    /// the plain order.
     pub(crate) build_ahead {
         env: "LUMEN_QWEN4_BUILD_AHEAD",
-        default: false,
+        default: true,
+        kind: Optimization,
+    }
+}
+
+lumen_flags::flag! {
+    /// Hand a resident decode step (every expert in memory, one lazy graph for the whole step) to
+    /// the GPU in slices while the rest of it is still being built: `async_eval` of the streams
+    /// after the second layer and every fourth after it, instead of building the whole step
+    /// first and only then letting `eval` walk and encode it. The GPU then starts before the host
+    /// has finished building the step. The same graph, kernels and order, so the bits do not
+    /// move (the same pattern as Inkling 2's `LUMEN_INKLING2_EARLY_EVAL`). One-row steps with no
+    /// expert pool only; a pool step already submits per layer. Measured on real-weights cuts of
+    /// the 35B-A3B checkpoint, every expert resident, greedy text identical (same md5) in every
+    /// run: 12 layers 141.1 -> 152.1 tok/s (+7.8%, N=6 a side), 24 layers 88.3 -> 98.6 (+11.7%,
+    /// N=6/3); where the first slice goes (after 1 or 2 layers) and how often the next follow (every
+    /// 2 to 8) moved the 24-layer step by under 0.6%. `0` builds the whole step first.
+    pub(crate) early_eval {
+        env: "LUMEN_QWEN4_EARLY_EVAL",
+        default: true,
+        kind: Optimization,
+    }
+}
+
+/// Layers built before the first slice of a resident step goes to the GPU, and layers between one
+/// slice and the next (Inkling 2's sweet spot too; the 24-layer cut was flat from 1/2 to 2/8).
+const EARLY_FIRST: usize = 2;
+const EARLY_EVERY: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// How often each early hand-over ran on this thread: slices of a resident step, shared
+    /// experts submitted ahead. A test's proof that a flag it turns on reached its code.
+    static REACHED: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// `[slices, shared experts]` handed over early on this thread so far.
+#[cfg(test)]
+pub(super) fn reached() -> [usize; 2] {
+    REACHED.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn reach(which: usize) {
+    REACHED.with(|c| {
+        let mut v = c.get();
+        v[which] += 1;
+        c.set(v);
+    });
+}
+
+/// Whether a resident step that has built `built` layers hands what it has to the GPU now.
+pub(super) fn early_due(built: usize) -> bool {
+    built >= EARLY_FIRST && (built - EARLY_FIRST).is_multiple_of(EARLY_EVERY)
+}
+
+lumen_flags::flag! {
+    /// In the pipelined decode ([`build_ahead`]), submit each layer's shared expert right after
+    /// the segment that ends in its routing, as a command buffer of its own, so the GPU runs it
+    /// while the host reads the routing back, plans the experts and reads the missing ones. The
+    /// shared expert reads only the layer's input, never the routing, so it is the same kernels
+    /// on the same bytes: the output is bit-identical. What moves is where its GPU time falls:
+    /// out of the segment that waits for the experts' slot numbers, into the host's wait.
+    /// Measured on the real checkpoint (M3 Max 36 GB, 12 GB pool warmed with the prompt, 600
+    /// greedy tokens, fresh servers in ABBA and BAAB order, text identical): 33.20 -> 34.04
+    /// tok/s (+2.5%, t 5.8, twelve runs a side; the two orders +1.7% and +3.3%). The GPU wait of
+    /// a layer call falls from ~370 to ~320 us and the host build rises by ~25 us. On by default;
+    /// `0` evaluates it with the rest of the MoE block.
+    pub(crate) shared_ahead {
+        env: "LUMEN_QWEN4_SHARED_AHEAD",
+        default: true,
         kind: Optimization,
     }
 }
@@ -378,6 +614,43 @@ impl HyperConnection {
                 None
             },
         })
+    }
+}
+
+/// What a gated-delta layer reads of the config: the heads, their widths, the convolution's taps
+/// and the norm's epsilon.
+#[derive(Clone, Copy)]
+struct GdnDims {
+    nk: i32,
+    nv: i32,
+    dk: i32,
+    dv: i32,
+    taps: i32,
+    eps: f32,
+}
+
+impl GdnDims {
+    fn of(cfg: &Qwen4ExpConfig) -> Self {
+        Self {
+            nk: cfg.linear_num_key_heads as i32,
+            nv: cfg.linear_num_value_heads as i32,
+            dk: cfg.linear_key_head_dim as i32,
+            dv: cfg.linear_value_head_dim as i32,
+            taps: cfg.linear_conv_kernel_dim as i32,
+            eps: cfg.rms_norm_eps,
+        }
+    }
+
+    fn key_dim(&self) -> i32 {
+        self.nk * self.dk
+    }
+
+    fn value_dim(&self) -> i32 {
+        self.nv * self.dv
+    }
+
+    fn conv_dim(&self) -> i32 {
+        2 * self.key_dim() + self.value_dim()
     }
 }
 
@@ -597,6 +870,8 @@ impl MoeLayer {
             norm_topk_prob: true,
             experts_in_scale_dtype: true,
             fused_decode: false,
+            route_kernels: router_kernels::get(),
+            gate_rows_exact: true,
             offload: offload.map(|offload| OffloadLayer {
                 offload,
                 layer: self.layer,
@@ -726,6 +1001,45 @@ pub struct Qwen4ExpCache {
     /// The 3-D rotary positions of a sequence that began with an image prompt; `None` for every
     /// text-only one, which keeps the 1-D rope.
     mrope: Option<MropeState>,
+}
+
+#[cfg(test)]
+impl Qwen4ExpCache {
+    /// Every array of this state with its valid contents on the host (a key-value buffer cut at
+    /// its offset, so two states of one text compare whatever room their buffers have), labelled
+    /// by layer and array: for tests that ask whether two ways to reach a position left the same
+    /// bits.
+    pub(crate) fn state_dump(&self) -> Result<Vec<(String, Vec<f32>)>> {
+        let host = |a: &Array| -> Result<Vec<f32>> {
+            let f = a.as_dtype(Dtype::Float32)?;
+            f.eval()?;
+            Ok(f.try_as_slice::<f32>()?.to_vec())
+        };
+        let mut out = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            match layer {
+                LayerState::Gdn(g) => {
+                    for (j, a) in g.conv.iter().chain(g.state.iter()).enumerate() {
+                        out.push((format!("layer {i} gdn array {j}"), host(a)?));
+                    }
+                }
+                LayerState::Qsa(q) => {
+                    let (k, v) = q.kv.prefix_views(q.kv.offset())?;
+                    if let (Some(k), Some(v)) = (&k, &v) {
+                        out.push((format!("layer {i} qsa keys"), host(k)?));
+                        out.push((format!("layer {i} qsa values"), host(v)?));
+                    }
+                    if let Some(keys) = &q.indexer_keys {
+                        out.push((format!("layer {i} qsa indexer keys"), host(keys)?));
+                    }
+                }
+            }
+        }
+        for (k, a) in self.ple_conv.iter().flatten().enumerate() {
+            out.push((format!("n-gram injection {k} conv"), host(a)?));
+        }
+        Ok(out)
+    }
 }
 
 /// How far one array of a layer's state is from the same array in another cache.
@@ -919,7 +1233,7 @@ impl Qwen4ExpCache {
             let n = mlx_rs::ops::sqrt(&n)?;
             let peak = mlx_rs::ops::max(&mlx_rs::ops::abs(x)?, None)?;
             mlx_rs::transforms::eval([&n, &peak])?;
-            Ok((n.item::<f32>(), peak.item::<f32>()))
+            Ok((n.item_cast::<f32>(), peak.item_cast::<f32>()))
         };
         let mut out = Vec::new();
         for (layer, (a, b)) in self.layers.iter().zip(&other.layers).enumerate() {
@@ -1041,6 +1355,20 @@ pub struct LoadOptions {
     /// Serve every pass from this low-bit copy instead of the checkpoint's experts: the
     /// checkpoint's are never read. Needs `expert_budget_bytes`, and is not an exact model.
     pub expert_copy: Option<LowbitSpec>,
+}
+
+/// The head's experts are held beside the pool only while they are at most this fraction of it
+/// ([`mtp_head_resident`]).
+const HEAD_RESIDENT_POOL_SHARE: u64 = 16;
+
+/// The bytes an expert pool of `budget` keeps for the trunk's experts when the draft head's
+/// (`head_bytes`) are held beside it ([`mtp_head_resident`]), `None` when the head's are served
+/// from the pool: there is no pool, `held` says the head is not to be held (flag off, no head, or
+/// an expert copy), or the head's experts are more than [`HEAD_RESIDENT_POOL_SHARE`]th of it.
+pub(super) fn pool_beside_head(budget: Option<u64>, head_bytes: u64, held: bool) -> Option<u64> {
+    let budget = budget?;
+    (held && head_bytes > 0 && budget / HEAD_RESIDENT_POOL_SHARE >= head_bytes)
+        .then(|| budget - head_bytes)
 }
 
 /// Fewest query rows attended together: a block this small is all kernel launches.
@@ -1218,14 +1546,28 @@ impl Qwen4ExpModel {
             Some(Proj::load(&weights, &cfg, "language_model.lm_head")?)
         };
         let want_head = options.mtp != MtpMode::Off && !head_tensors.is_empty();
+        // The head's experts, held beside the pool when the pool is there to serve the trunk's
+        // and nothing needs the head's to be copied: the pool gives up their bytes.
+        let head_expert_bytes: u64 = head_tensors
+            .iter()
+            .filter(|(name, _)| name.contains(".switch_mlp."))
+            .map(|(_, a)| a.nbytes() as u64)
+            .sum();
+        let pool_beside_head = pool_beside_head(
+            expert_budget_bytes,
+            head_expert_bytes,
+            want_head && mtp_head_resident::get() && options.expert_copy.is_none(),
+        );
+        let head_resident = pool_beside_head.is_some();
         let offload = match expert_budget_bytes {
             Some(bytes) => {
-                // The draft head's experts go through the same pool as the trunk's: their 1.4 GB
-                // would otherwise be resident, taken from it.
+                // Otherwise the draft head's experts go through the same pool as the trunk's:
+                // their bytes would be resident, taken from it.
                 let io = IoTuning {
-                    mtp_experts: want_head,
+                    mtp_experts: want_head && !head_resident,
                     ..IoTuning::from_env()?
                 };
+                let bytes = pool_beside_head.unwrap_or(bytes);
                 let top_k = cfg.num_experts_per_tok;
                 Some(
                     match options.expert_copy {
@@ -1255,7 +1597,7 @@ impl Qwen4ExpModel {
         let ones_hidden = mlx_rs::ops::ones::<f32>(&[cfg.hidden_size as i32])?;
         ones_hidden.eval()?;
         let mtp = if want_head {
-            let streamed = offload.is_some();
+            let streamed = offload.is_some() && !head_resident;
             let head = MtpHead::load(head_tensors, model_dir, &cfg, streamed, options.expert_copy)
                 .context("qwen4_exp: MTP head")?;
             eprintln!(
@@ -1297,6 +1639,7 @@ impl Qwen4ExpModel {
 
     /// Forget the per-call time split so far (see [`Self::offload_report`]).
     pub fn offload_reset_timing(&self) {
+        probe::reset();
         if let Some(o) = &self.offload {
             o.reset_timing();
         }
@@ -1506,6 +1849,75 @@ fn load_ple(
     })
 }
 
+/// Rows of a verify block.
+const VERIFY_ROWS_I32: i32 = 2;
+
+/// The new query rows `q` (`[1, heads, rows, dim]`) attending over the cache `k`, `v`: dense, or
+/// through the indexer's boolean `mask` (already causal) once the context outgrew its budget.
+/// `each_row_alone` asks for the two rows of a verify block to attend as the decode steps they
+/// stand in for (see [`attend_each_row_alone`]). `scores_budget` bounds the bytes of the scores a
+/// masked attention builds at once.
+fn attend(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    mask: Option<&Array>,
+    each_row_alone: bool,
+    scores_budget: i64,
+) -> Result<Array> {
+    let rows = q.shape()[2];
+    if each_row_alone && rows == VERIFY_ROWS_I32 {
+        return attend_each_row_alone(q, k, v, scale, mask);
+    }
+    match mask {
+        Some(mask) => {
+            let kv_len = i64::from(k.shape()[2]);
+            // Query rows attended together: the scores are `heads x rows x kv_len` f32.
+            let per_block = (scores_budget / (i64::from(q.shape()[1]) * kv_len * 4).max(1))
+                .max(MIN_ATTENTION_ROWS);
+            sdpa_with_mask_in_blocks(q, k, v, scale, mask, per_block)
+        }
+        None => sdpa(q, k, v, scale, rows > 1),
+    }
+}
+
+/// Attention of a verify block's two query rows, each as the decode step it stands in for runs
+/// it: one query over the keys up to itself (row 0 one key fewer than the block holds), with that
+/// row's slice of the mask where the indexer made one. MLX picks its attention kernel by the
+/// number of keys and of queries, and a block of two over `n + 2` keys is not one query over `n + 1`
+/// in the last bits at the lengths where the choice changes (1,024, 1,025 and 8,193 keys, in bf16
+/// and f32, dense and masked): the round that crosses one leaves a state the plain loop would
+/// not, and a near-tied token later goes the other way.
+fn attend_each_row_alone(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    mask: Option<&Array>,
+) -> Result<Array> {
+    let kv = k.shape()[2];
+    let mut rows = Vec::with_capacity(VERIFY_ROWS_I32 as usize);
+    for r in 0..VERIFY_ROWS_I32 {
+        let keys = kv - (VERIFY_ROWS_I32 - 1 - r);
+        let q_r = q.try_index((.., .., r..r + 1, ..))?;
+        let k_r = k.try_index((.., .., ..keys, ..))?;
+        let v_r = v.try_index((.., .., ..keys, ..))?;
+        rows.push(match mask {
+            Some(m) => sdpa_with_mask(
+                &q_r,
+                &k_r,
+                &v_r,
+                scale,
+                &m.try_index((.., .., r..r + 1, ..keys))?,
+            )?,
+            None => sdpa(&q_r, &k_r, &v_r, scale, false)?,
+        });
+    }
+    let refs: Vec<&Array> = rows.iter().collect();
+    Ok(mlx_rs::ops::concatenate(&refs, 2)?)
+}
+
 /// `sdpa_with_mask`, `rows` query rows at a time. A row's attention does not depend on the
 /// other rows, so blocks are the same attention in pieces; each block's scores are freed before
 /// the next block's are made, which bounds them by `heads x rows x kv_len x 4` bytes.
@@ -1536,7 +1948,7 @@ fn sdpa_with_mask_in_blocks(
         r0 = r1;
     }
     let refs: Vec<&Array> = blocks.iter().collect();
-    Ok(mlx_rs::ops::concatenate_axis(&refs, 2)?)
+    Ok(mlx_rs::ops::concatenate(&refs, 2)?)
 }
 
 // ---- forward -------------------------------------------------------------------------------
@@ -1736,6 +2148,10 @@ impl Qwen4ExpModel {
         if let Some(off) = ahead {
             h = self.layers_ahead(off, h, ids.len(), &history, cache)?;
         } else {
+            let slices = early_eval::get()
+                && ids.len() == 1
+                && self.expert_source().is_none()
+                && !probe::sync_on();
             for (i, layer) in self.layers.iter().enumerate() {
                 if let Some((k, ple)) = &layer.ple {
                     let injected = self
@@ -1754,6 +2170,12 @@ impl Qwen4ExpModel {
                         at,
                     )
                     .with_context(|| format!("layer {i}"))?;
+                if slices && i + 1 < self.layers.len() && early_due(i + 1) {
+                    mlx_rs::transforms::async_eval([&h])
+                        .with_context(|| format!("layer {i}: hand the step's first layers over"))?;
+                    #[cfg(test)]
+                    reach(0);
+                }
             }
         }
 
@@ -1808,7 +2230,9 @@ impl Qwen4ExpModel {
         let mut history = cache.ngram_tail.clone();
         history.extend_from_slice(ids);
 
+        probe::begin_step(ids.len());
         let mut h = self.embed_streams(ids)?;
+        probe::stage(Stage::Embed, &[&h])?;
         let mut gdn_first: Vec<Option<GdnState>> = vec![None; self.layers.len()];
         let mut ple_first: Vec<Option<Array>> = vec![None; cache.ple_conv.len()];
         for (i, layer) in self.layers.iter().enumerate() {
@@ -1824,6 +2248,7 @@ impl Qwen4ExpModel {
                     )
                     .with_context(|| format!("layer {i}: n-gram injection"))?;
                 h = mlx_rs::ops::add(&h, &injected)?;
+                probe::stage(Stage::Ple, &[&h])?;
             }
             h = self
                 .layer_forward(
@@ -1880,7 +2305,9 @@ impl Qwen4ExpModel {
         pending.extend(first.arrays());
         pending.push(&logits);
         pending.push(&multi);
+        probe::stage(Stage::Tail, &pending)?;
         mlx_rs::transforms::eval(pending).context("qwen4_exp: evaluate the verify pass")?;
+        probe::end_step();
         Ok(Verified {
             logits,
             multi,
@@ -2452,36 +2879,16 @@ impl Qwen4ExpModel {
 
     /// `GatedResidual.__call__`: the block input and, when the layer has
     /// `block_inject_weight`, the per-stream write-back scale `[1, L, hc]`.
+    ///
+    /// A one-row decode step of a shape `hyper` serves runs its three Metal kernels; every
+    /// other pass runs the ops ([`hyper_mix_ops`]), which the kernels equal bit for bit.
     fn hyper_mix(&self, hc: &HyperConnection, h: &Array) -> Result<(Array, Option<Array>)> {
         let cfg = &self.cfg;
         let (hcn, d) = (cfg.hc_count as i32, cfg.hidden_size as i32);
-        let shape = h.shape().to_vec();
-        let (b, s) = (shape[0], shape[1]);
-        let normed = group_rms_norm(
-            h,
-            &hc.norm_weight,
-            &self.ones_hidden,
-            hcn,
-            d,
-            cfg.rms_norm_eps,
-        )?;
-        let hcn_f = scalar(hcn as f32);
-        let low = mlx_rs::nn::silu(&mlx_rs::ops::divide(&hc.down.apply(&normed)?, &hcn_f)?)?;
-        let w = mlx_rs::ops::sigmoid(&hc.up.apply(&low)?)?;
-        let w = mlx_rs::ops::reshape(&w, &[b, s, hcn, d])?;
-        let streams = mlx_rs::ops::reshape(&normed, &[b, s, hcn, d])?;
-        let mixed = mlx_rs::ops::mean_axis(&mlx_rs::ops::multiply(&w, &streams)?, -2, false)?;
-        let inject = match &hc.inject {
-            None => None,
-            Some(inj) => {
-                let g = mlx_rs::ops::divide(&inj.apply(&normed)?, &hcn_f)?;
-                Some(mlx_rs::ops::multiply(
-                    scalar(2.0),
-                    &mlx_rs::ops::sigmoid(&g)?,
-                )?)
-            }
-        };
-        Ok((mixed, inject))
+        if let Some((mixed, inject)) = hyper::mix(hc, h, hcn, d, cfg.rms_norm_eps)? {
+            return Ok((mixed, Some(inject)));
+        }
+        hyper_mix_ops(hc, h, &self.ones_hidden, hcn, d, cfg.rms_norm_eps)
     }
 
     /// `hyper + block_output (x) inject`, flattened back to `[1, L, hc*d]`.
@@ -2580,7 +2987,9 @@ impl Qwen4ExpModel {
         probe::stage(Stage::HcAttn, &[&x, &inject])?;
         let x = match (&layer.mixer, &mut *state) {
             (Mixer::Gdn(w), LayerState::Gdn(st)) => self.gdn_forward(w, &x, st, first_row)?,
-            (Mixer::Qsa(w), LayerState::Qsa(st)) => self.qsa_forward(w, &x, st, at)?,
+            (Mixer::Qsa(w), LayerState::Qsa(st)) => {
+                self.qsa_forward(w, &x, st, at, first_row.is_some())?
+            }
             _ => bail!("cache layer kind does not match the layer"),
         };
         if probe::sync_on() {
@@ -2630,7 +3039,9 @@ impl Qwen4ExpModel {
     /// routed experts over its persistent slot array, the shared expert, the write-back) and the
     /// whole next layer's graph, then wait for the routing, make its experts resident and write
     /// their slots into the array. The plain path does these in the other order, so its host
-    /// builds a layer's graph with the GPU idle. Same graph, same kernels, same bits.
+    /// builds a layer's graph with the GPU idle. Same graph, same kernels, same bits. With
+    /// [`shared_ahead`] the shared expert is submitted on its own right after the routing
+    /// segment, so the GPU runs it while the host waits for the routing.
     fn layers_ahead(
         &self,
         off: &MoeOffload,
@@ -2640,6 +3051,7 @@ impl Qwen4ExpModel {
         cache: &mut Qwen4ExpCache,
     ) -> Result<Array> {
         let n = self.layers.len();
+        let shared_early = shared_ahead::get();
         let mut front = self.front_at(0, &h, rows, history, cache)?;
         for i in 0..n {
             let layer = &self.layers[i];
@@ -2653,9 +3065,25 @@ impl Qwen4ExpModel {
             let mut submit = vec![&flat];
             submit.extend(predicted.iter().map(|p| &p.ranked));
             mlx_rs::transforms::async_eval(submit).with_context(|| format!("layer {i}: submit"))?;
+            // Its own submission, after the routing's: the readback waits for the routing's
+            // command buffer, not for this.
+            let shared = if shared_early {
+                let s = shared_graph(&front.x, &view)
+                    .with_context(|| format!("layer {i}: shared expert"))?;
+                mlx_rs::transforms::async_eval([&s])
+                    .with_context(|| format!("layer {i}: submit the shared expert"))?;
+                #[cfg(test)]
+                reach(1);
+                Some(s)
+            } else {
+                None
+            };
             let (routed, slots) = off.routed_ahead(layer.moe.layer, inds.shape())?;
-            let moe_out = moe_after_routing(&front.x, &view, &routed, &scores)
-                .with_context(|| format!("layer {i}: moe block"))?;
+            let moe_out = match &shared {
+                Some(s) => moe_after_routing_with_shared(&front.x, &view, &routed, &scores, s),
+                None => moe_after_routing(&front.x, &view, &routed, &scores),
+            }
+            .with_context(|| format!("layer {i}: moe block"))?;
             h = self.layer_back(&front.h_mid, &moe_out, &front.inject)?;
             let next = if i + 1 < n {
                 Some(self.front_at(i + 1, &h, rows, history, cache)?)
@@ -2726,9 +3154,9 @@ impl Qwen4ExpModel {
     }
 
     /// `GatedDeltaNet.__call__`.
-    /// `first_row` asks for the state as it stood after the first of two rows (a verify pass
-    /// may keep only that row): the convolution window is a slice of the same input and the
-    /// recurrence runs one step per kernel call, which is the fused kernel's own arithmetic.
+    ///
+    /// A one-row decode step or a two-row verify pass of a shape `gdn` serves runs its Metal
+    /// kernels; every other pass runs the ops ([`gdn_ops`]), which the kernels equal bit for bit.
     fn gdn_forward(
         &self,
         w: &Gdn,
@@ -2736,95 +3164,25 @@ impl Qwen4ExpModel {
         st: &mut GdnState,
         first_row: Option<&mut Option<GdnState>>,
     ) -> Result<Array> {
-        let cfg = &self.cfg;
-        let (b, s) = (x.shape()[0], x.shape()[1]);
-        let (nk, nv) = (
-            cfg.linear_num_key_heads as i32,
-            cfg.linear_num_value_heads as i32,
-        );
-        let (dk, dv) = (
-            cfg.linear_key_head_dim as i32,
-            cfg.linear_value_head_dim as i32,
-        );
-        let kernel = cfg.linear_conv_kernel_dim as i32;
-        let (key_dim, value_dim, conv_dim) = (
-            cfg.key_dim() as i32,
-            cfg.value_dim() as i32,
-            cfg.conv_dim() as i32,
-        );
-
-        let mixed_qkv = w.in_proj_qkv.apply(x)?;
-        let z = mlx_rs::ops::reshape(&w.in_proj_z.apply(x)?, &[b, s, nv, dv])?;
-        let b_pre = w.in_proj_b.apply(x)?;
-        let a_pre = w.in_proj_a.apply(x)?;
-
-        let conv_state = match &st.conv {
-            Some(c) => c.clone(),
-            None => mlx_rs::ops::zeros_dtype(&[b, kernel - 1, conv_dim], Dtype::Float32)?,
-        };
-        let conv_input = mlx_rs::ops::concatenate_axis(&[&conv_state, &mixed_qkv], 1)?;
-        let new_conv = owned(&conv_input.try_index((.., s..(s + kernel - 1), ..))?)?;
-        let conv_out = mlx_rs::nn::silu(&mlx_rs::ops::conv1d(
-            &conv_input,
-            &w.conv1d_weight,
-            1,
-            0,
-            1,
-            conv_dim,
-        )?)?;
-        let parts = mlx_rs::ops::split_sections(&conv_out, &[key_dim, 2 * key_dim], -1)?;
-        let q = mlx_rs::ops::reshape(&parts[0], &[b, s, nk, dk])?;
-        let k = mlx_rs::ops::reshape(&parts[1], &[b, s, nk, dk])?;
-        let v = mlx_rs::ops::reshape(&parts[2], &[b, s, nv, dv])?;
-        let q = mlx_rs::ops::multiply(&l2norm(&q)?, scalar((dk as f32).powf(-0.5)))?;
-        let k = l2norm(&k)?;
-
-        let beta = mlx_rs::ops::sigmoid(&b_pre)?;
-        let g = compute_g(&w.a_log, &a_pre, &w.dt_bias)?;
-        let state_in = match &st.state {
-            Some(s0) => s0.clone(),
-            None => mlx_rs::ops::zeros_dtype(&[b, nv, dv, dk], Dtype::Float32)?,
-        };
-        let (out, new_state) = match first_row {
-            Some(first) if s == 2 => {
-                let row4 = |a: &Array, r: i32| a.try_index((.., r..(r + 1), .., ..));
-                let row3 = |a: &Array, r: i32| a.try_index((.., r..(r + 1), ..));
-                let (out0, state0) = gated_delta_step_kernel(
-                    &row4(&q, 0)?,
-                    &row4(&k, 0)?,
-                    &row4(&v, 0)?,
-                    &row3(&g, 0)?,
-                    &row3(&beta, 0)?,
-                    &state_in,
-                )?;
-                let (out1, state1) = gated_delta_step_kernel(
-                    &row4(&q, 1)?,
-                    &row4(&k, 1)?,
-                    &row4(&v, 1)?,
-                    &row3(&g, 1)?,
-                    &row3(&beta, 1)?,
-                    &state0,
-                )?;
-                *first = Some(GdnState {
-                    conv: Some(owned(&conv_input.try_index((.., 1..kernel, ..))?)?),
-                    state: Some(state0),
-                });
-                (mlx_rs::ops::concatenate_axis(&[&out0, &out1], 1)?, state1)
-            }
-            _ => gated_delta_step_kernel(&q, &k, &v, &g, &beta, &state_in)?,
-        };
-        st.conv = Some(new_conv);
-        st.state = Some(new_state);
-
-        // RMSNormGated with a sigmoid gate: rms_norm(out) * sigmoid(z).
-        let normed = mlx_rs::fast::rms_norm(&out, &w.norm_weight, cfg.rms_norm_eps)?;
-        let gated = mlx_rs::ops::multiply(&normed, &mlx_rs::ops::sigmoid(&z)?)?;
-        let flat = mlx_rs::ops::reshape(&gated, &[b, s, value_dim])?;
-        w.out_proj.apply(&flat)
+        let dims = GdnDims::of(&self.cfg);
+        let mut first_row = first_row;
+        if let Some(out) = gdn::decode(w, x, st, &dims, first_row.as_deref_mut())? {
+            return Ok(out);
+        }
+        gdn_ops(&dims, w, x, st, first_row)
     }
 
-    /// `Attention.__call__` with the QSA indexer.
-    fn qsa_forward(&self, w: &Qsa, x: &Array, st: &mut QsaState, at: RopeAt<'_>) -> Result<Array> {
+    /// `Attention.__call__` with the QSA indexer. `verify` says the two rows are an MTP verify
+    /// block, which attends as the two decode steps it stands in for (see
+    /// [`attend_each_row_alone`]).
+    fn qsa_forward(
+        &self,
+        w: &Qsa,
+        x: &Array,
+        st: &mut QsaState,
+        at: RopeAt<'_>,
+        verify: bool,
+    ) -> Result<Array> {
         let cfg = &self.cfg;
         let (b, s) = (x.shape()[0], x.shape()[1]);
         let (nh, nkv, hd) = (
@@ -2837,12 +3195,12 @@ impl Qwen4ExpModel {
         let sparse = self.indexer_mask(&w.indexer, x, offset, &mut st.indexer_keys, at)?;
 
         let q_full = mlx_rs::ops::reshape(&w.q_proj.apply(x)?, &[b, s, nh, hd * 2])?;
-        let halves = mlx_rs::ops::split(&q_full, 2, -1)?;
+        let halves = mlx_rs::ops::split_equal(&q_full, 2, -1)?;
         let gate = mlx_rs::ops::reshape(&halves[1], &[b, s, nh * hd])?;
-        let q = mlx_rs::fast::rms_norm(&halves[0], &w.q_norm, cfg.rms_norm_eps)?;
+        let q = mlx_rs::fast::rms_norm(&halves[0], Some(&w.q_norm), cfg.rms_norm_eps)?;
         let q = mlx_rs::ops::transpose_axes(&q, &[0, 2, 1, 3])?;
         let k = mlx_rs::ops::reshape(&w.k_proj.apply(x)?, &[b, s, nkv, hd])?;
-        let k = mlx_rs::fast::rms_norm(&k, &w.k_norm, cfg.rms_norm_eps)?;
+        let k = mlx_rs::fast::rms_norm(&k, Some(&w.k_norm), cfg.rms_norm_eps)?;
         let k = mlx_rs::ops::transpose_axes(&k, &[0, 2, 1, 3])?;
         let v = mlx_rs::ops::reshape(&w.v_proj.apply(x)?, &[b, s, nkv, hd])?;
         let v = mlx_rs::ops::transpose_axes(&v, &[0, 2, 1, 3])?;
@@ -2862,17 +3220,15 @@ impl Qwen4ExpModel {
         let (k_all, v_all) = st.kv.update_and_fetch(&k, &v)?;
 
         let scale = (hd as f32).powf(-0.5);
-        let attn = match &sparse {
-            // The mask is boolean and already causal.
-            Some(mask) => {
-                let kv_len = k_all.shape()[2] as i64;
-                // Query rows attended together: the scores are `heads x rows x kv_len` f32.
-                let rows = (self.scores_budget as i64 / (i64::from(nh) * kv_len * 4).max(1))
-                    .max(MIN_ATTENTION_ROWS);
-                sdpa_with_mask_in_blocks(&q, &k_all, &v_all, scale, mask, rows)?
-            }
-            None => sdpa(&q, &k_all, &v_all, scale, s > 1)?,
-        };
+        let attn = attend(
+            &q,
+            &k_all,
+            &v_all,
+            scale,
+            sparse.as_ref(),
+            verify && decode_qmv_rows::get(),
+            self.scores_budget as i64,
+        )?;
         let attn = mlx_rs::ops::transpose_axes(&attn, &[0, 2, 1, 3])?;
         let attn = mlx_rs::ops::reshape(&attn, &[b, s, nh * hd])?;
         let gated = mlx_rs::ops::multiply(&attn, &mlx_rs::ops::sigmoid(&gate)?)?;
@@ -2897,7 +3253,7 @@ impl Qwen4ExpModel {
         let eps = cfg.rms_norm_eps;
 
         let qk = w.index_qk_proj.apply(x)?;
-        let parts = mlx_rs::ops::split_sections(&qk, &[nh * hd], -1)?;
+        let parts = mlx_rs::ops::split_at_indices(&qk, &[nh * hd], -1)?;
         let q = mlx_rs::ops::reshape(&parts[0], &[b, s, nh, hd])?;
         let raw_k = mlx_rs::ops::reshape(&parts[1], &[b, s, hd])?;
         // `LUMEN_QWEN4_KV_BF16` stores the keys in bf16 too; they are pooled in f32 below.
@@ -2908,7 +3264,7 @@ impl Qwen4ExpModel {
             raw_k
         };
         let all_k = match keys.as_ref() {
-            Some(prev) => mlx_rs::ops::concatenate_axis(&[prev, &raw_k], 1)?,
+            Some(prev) => mlx_rs::ops::concatenate(&[prev, &raw_k], 1)?,
             None => owned(&raw_k)?,
         };
         *keys = Some(all_k.clone());
@@ -2927,7 +3283,7 @@ impl Qwen4ExpModel {
         };
         let blocks = mlx_rs::ops::reshape(&blocks, &[b, n_blocks, ratio, hd])?;
         let pooled = mlx_rs::ops::mean_axis(&blocks, 2, false)?;
-        let pooled = mlx_rs::fast::rms_norm(&pooled, &w.k_layernorm, eps)?;
+        let pooled = mlx_rs::fast::rms_norm(&pooled, Some(&w.k_layernorm), eps)?;
         // Each block sits where its first token does: `j * ratio` for a text sequence, that
         // token's 3-D position for an image one.
         let pooled = match at {
@@ -2941,7 +3297,7 @@ impl Qwen4ExpModel {
             }
         };
 
-        let q = mlx_rs::fast::rms_norm(&q, &w.q_layernorm, eps)?;
+        let q = mlx_rs::fast::rms_norm(&q, Some(&w.q_layernorm), eps)?;
         let q = mlx_rs::ops::transpose_axes(&q, &[0, 2, 1, 3])?; // [b, nh, s, hd]
         let q = self.rotate(&q, offset, at)?;
 
@@ -2966,7 +3322,7 @@ impl Qwen4ExpModel {
         )?;
         let visible = mlx_rs::ops::broadcast_to(&visible, &[b, s, n_blocks])?;
         let neg_inf = scalar(f32::NEG_INFINITY);
-        let scores = mlx_rs::ops::r#where(&visible, &scores, &neg_inf)?;
+        let scores = mlx_rs::ops::select(&visible, &scores, &neg_inf)?;
 
         let top_k = (cfg.indexer_budget as i32 / ratio).min(n_blocks);
         let order =
@@ -2974,7 +3330,7 @@ impl Qwen4ExpModel {
         let top = order.try_index((.., .., ..top_k))?.as_dtype(Dtype::Int32)?;
         let top_visible = take_along_axis(&visible, &top, -1)?;
         // A pick that is not visible (fewer past blocks than `top_k`) goes to a sentinel column.
-        let top = mlx_rs::ops::r#where(&top_visible, &top, Array::from_int(n_blocks))?;
+        let top = mlx_rs::ops::select(&top_visible, &top, Array::from_int(n_blocks))?;
         let keep_block = mlx_rs::ops::zeros_dtype(&[b, s, n_blocks + 1], Dtype::Bool)?;
         let keep_block = put_along_axis(&keep_block, &top, Array::from_bool(true), -1)?;
         let keep_block = keep_block.try_index((.., .., ..n_blocks))?;
@@ -2983,7 +3339,7 @@ impl Qwen4ExpModel {
         let tail = kv_len - n_blocks * ratio;
         if tail > 0 {
             let pad = mlx_rs::ops::zeros_dtype(&[b, s, tail], Dtype::Bool)?;
-            keep = mlx_rs::ops::concatenate_axis(&[&keep, &pad], -1)?;
+            keep = mlx_rs::ops::concatenate(&[&keep, &pad], -1)?;
         }
         // The query's own trailing partial block is always visible, nothing after the query ever is.
         let key_pos: Vec<i32> = (0..kv_len).collect();
@@ -3061,7 +3417,7 @@ impl Qwen4ExpModel {
             Some(c) => c.clone(),
             None => mlx_rs::ops::zeros_dtype(&[1, n, stream], Dtype::Float32)?,
         };
-        let full = mlx_rs::ops::concatenate_axis(&[&history_rows, &normed], 1)?;
+        let full = mlx_rs::ops::concatenate(&[&history_rows, &normed], 1)?;
         if let (Some(first), 2) = (first_row, s) {
             *first = Some(owned(&full.try_index((.., 1..(1 + n), ..))?)?);
         }
@@ -3183,6 +3539,107 @@ mod staging_choice_tests {
 mod attention_block_tests {
     use super::*;
 
+    fn bits(a: &Array) -> Vec<u32> {
+        let f = a.as_dtype(Dtype::Float32).unwrap();
+        f.eval().unwrap();
+        f.as_slice::<f32>().iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The key lengths at which `attend` over a block of two query rows differs in its bits from
+    /// the two single-row attentions a plain loop makes (row 0 sees one key fewer than row 1), with
+    /// a dense attention or through a mask that keeps most keys of each row.
+    fn key_lengths_where_two_rows_differ(
+        (h, kvh, d): (i32, i32, i32),
+        dtype: Dtype,
+        masked: bool,
+        each_row_alone: bool,
+        lengths: impl IntoIterator<Item = i32>,
+    ) -> Vec<i32> {
+        let normal = |shape: &[i32]| {
+            mlx_rs::random::normal::<f32>(shape, None, None, &crate::test_support::key())
+                .unwrap()
+                .as_dtype(dtype)
+                .unwrap()
+        };
+        let mut differ = Vec::new();
+        for kv in lengths {
+            let q = normal(&[1, h, 2, d]);
+            let k = normal(&[1, kvh, kv, d]);
+            let v = normal(&[1, kvh, kv, d]);
+            // Row r keeps every key up to itself but each seventh.
+            let pos = Array::from_slice(&(0..kv).collect::<Vec<i32>>(), &[1, 1, kv]);
+            let own = Array::from_slice(&[kv - 2, kv - 1], &[1, 2, 1]);
+            let seventh = mlx_rs::ops::ne(
+                mlx_rs::ops::remainder(&pos, Array::from_int(7)).unwrap(),
+                Array::from_int(3),
+            )
+            .unwrap();
+            let keep =
+                mlx_rs::ops::logical_and(mlx_rs::ops::le(&pos, &own).unwrap(), &seventh).unwrap();
+            let mask = mlx_rs::ops::expand_dims(&keep, 1).unwrap();
+            let mask = masked.then_some(&mask);
+            let both = attend(&q, &k, &v, 0.0625, mask, each_row_alone, 1 << 30).unwrap();
+            let row = |r: i32, keys: i32| {
+                let q_r = q.try_index((.., .., r..r + 1, ..)).unwrap();
+                let (k_r, v_r) = (
+                    k.try_index((.., .., ..keys, ..)).unwrap(),
+                    v.try_index((.., .., ..keys, ..)).unwrap(),
+                );
+                match mask {
+                    Some(m) => sdpa_with_mask(
+                        &q_r,
+                        &k_r,
+                        &v_r,
+                        0.0625,
+                        &m.try_index((.., .., r..r + 1, ..keys)).unwrap(),
+                    ),
+                    None => sdpa(&q_r, &k_r, &v_r, 0.0625, false),
+                }
+                .unwrap()
+            };
+            let alone = mlx_rs::ops::concatenate(&[&row(0, kv - 1), &row(1, kv)], 2).unwrap();
+            if bits(&both) != bits(&alone) {
+                differ.push(kv);
+            }
+        }
+        differ
+    }
+
+    /// Qwen4's attention shape (16 query heads, 2 key heads, head dim 256). A verify block's two
+    /// rows attend as each row alone does in a decode step at every key length, dense and masked.
+    /// Without `each_row_alone` they do not at 1,024, 1,025 and 8,193 keys: MLX's attention
+    /// kernel changes there, and the round that crosses one leaves a state a plain loop would not.
+    #[test]
+    fn two_query_rows_attend_as_each_row_alone_at_every_key_length() {
+        for dtype in [Dtype::Bfloat16, Dtype::Float32] {
+            for masked in [false, true] {
+                crate::test_support::seed(7);
+                let lengths = (2..40)
+                    .chain(250..262)
+                    .chain(500..520)
+                    .chain(1000..1100)
+                    .chain(2040..2060)
+                    .chain(4090..4106)
+                    .chain(8186..8198)
+                    .chain(16378..16392)
+                    .collect::<Vec<_>>();
+                let without = key_lengths_where_two_rows_differ(
+                    (16, 2, 256),
+                    dtype,
+                    masked,
+                    false,
+                    lengths.clone(),
+                );
+                eprintln!(
+                    "{dtype:?} masked {masked}: a block that is not split differs at {without:?}"
+                );
+                let split =
+                    key_lengths_where_two_rows_differ((16, 2, 256), dtype, masked, true, lengths);
+                assert!(split.is_empty(), "{dtype:?} masked {masked}: {split:?}");
+            }
+        }
+    }
+
     /// Attending 200 query rows in blocks gives the attention of all of them at once (to the
     /// rounding of a differently shaped matmul), for a causal-ish boolean mask.
     #[test]
@@ -3220,9 +3677,9 @@ mod attention_block_tests {
                 .unwrap();
             diff.eval().unwrap();
             assert!(
-                diff.item::<f32>() < 1e-5,
+                diff.item_cast::<f32>() < 1e-5,
                 "rows {rows}: {}",
-                diff.item::<f32>()
+                diff.item_cast::<f32>()
             );
         }
     }

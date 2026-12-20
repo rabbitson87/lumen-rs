@@ -414,7 +414,7 @@ impl VisionTower {
         h = mlx_rs::ops::add(&h, position.as_dtype(h.dtype())?)?;
 
         let class_token = self.class_token.as_dtype(h.dtype())?;
-        h = mlx_rs::ops::concatenate_axis(&[&mlx_rs::ops::expand_dims(&class_token, 0)?, &h], 0)?;
+        h = mlx_rs::ops::concatenate(&[&mlx_rs::ops::expand_dims(&class_token, 0)?, &h], 0)?;
         if let Some(c) = capture.as_deref_mut() {
             c.push(h.clone());
         }
@@ -583,7 +583,7 @@ fn rotate_pairs(x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
         pairs.try_index((.., .., .., 1))?,
     );
     let rotated = mlx_rs::ops::reshape(
-        mlx_rs::ops::stack_axis(&[mlx_rs::ops::negative(&x2)?, x1], 3)?,
+        mlx_rs::ops::stack(&[mlx_rs::ops::negative(&x2)?, x1], 3)?,
         &shape,
     )?;
     let out = mlx_rs::ops::add(

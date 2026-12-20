@@ -59,7 +59,16 @@ export interface MemoryPlan {
   sessions: number;
   context_tokens: number;
   prompt_tokens: number;
+  /** Whether the server holds every routed expert in memory (`true`) or serves them from a
+   *  pool (`false`); `null` for a model with no expert pool. */
+  resident_experts: boolean | null;
+  /** The draft head's weights, counted because it is on; `null` when it is off or not installed. */
+  draft_head_bytes: number | null;
 }
+
+/** Where the Qwen4 text model keeps its routed experts: every one in memory, even when other
+ *  apps hold it, or a pool sized to the memory free at launch. */
+export type ExpertMemory = "resident" | "pool";
 
 export interface ContextConfig {
   auto_memory: boolean;
@@ -71,6 +80,8 @@ export interface ContextConfig {
    *  `LUMEN_DEFAULT_MAX_TOKENS` env var; explicit `max_tokens` in the request
    *  body always wins. */
   default_max_tokens: number;
+  /** → LUMEN_QWEN4_RESIDENT_EXPERTS (`pool` sends 0). Read only for the Qwen4 text model. */
+  expert_memory: ExpertMemory;
 }
 
 export type BackendMode = "auto" | "mlx-native";

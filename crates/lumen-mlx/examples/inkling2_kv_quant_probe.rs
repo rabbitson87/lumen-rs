@@ -57,6 +57,19 @@ const WIDTHS: [i32; 2] = [8, 4];
 
 type Quantized = (Array, Array, Array);
 
+/// Affine quantization as the `(packed, scales, biases)` triple the probe passes around; affine is
+/// the one mode that always returns biases.
+fn quantize_affine(x: &Array, group: i32, bits: i32) -> Result<Quantized> {
+    let options = ops::QuantizeOptions {
+        group_size: Some(group),
+        bits: Some(bits),
+        ..Default::default()
+    };
+    let (packed, scales, biases) = ops::quantize(x, options)?;
+    let biases = biases.ok_or_else(|| anyhow::anyhow!("affine quantization returned no biases"))?;
+    Ok((packed, scales, biases))
+}
+
 fn bf16_normal(shape: &[i32], seed: u64) -> Result<Array> {
     let key = random::key(seed)?;
     Ok(random::normal::<f32>(shape, None, None, &key)?.as_dtype(Dtype::Bfloat16)?)
@@ -128,17 +141,23 @@ fn quantized(
     let expand = |a: &Array| -> Result<Array> { Ok(ops::expand_dims(a, -3)?) };
     let (kp, ks, kb) = (expand(&k.0)?, expand(&k.1)?, expand(&k.2)?);
     let (vp, vs, vb) = (expand(&v.0)?, expand(&v.1)?, expand(&v.2)?);
-    let scores = ops::quantized_matmul(&qf, &kp, &ks, Some(&kb), true, group, k_bits)?;
+    let options = |transpose, bits| ops::QuantizedMatmulOptions {
+        transpose,
+        group_size: Some(group),
+        bits: Some(bits),
+        ..Default::default()
+    };
+    let scores = ops::quantized_matmul(&qf, &kp, &ks, Some(&kb), options(true, k_bits))?;
     // [1, HKV, n_rep, len, S] + mask [1, HKV, n_rep, len, S]
     let scores = ops::add(&scores, mask)?;
     // The sink logit per query head as one more column, in front of the keys.
-    let with_sink = ops::concatenate_axis(&[sink, &scores], -1)?;
+    let with_sink = ops::concatenate(&[sink, &scores], -1)?;
     let probs = ops::softmax_axis(&with_sink, -1, Some(true))?;
     let s = scores.shape()[4];
     let probs = probs
         .try_index((.., .., .., .., 1..=s))?
         .as_dtype(Dtype::Bfloat16)?;
-    let out = ops::quantized_matmul(&probs, &vp, &vs, Some(&vb), false, group, v_bits)?;
+    let out = ops::quantized_matmul(&probs, &vp, &vs, Some(&vb), options(false, v_bits))?;
     Ok(ops::reshape(&out, &[1, HQ, len, D])?)
 }
 
@@ -174,7 +193,7 @@ fn quantized_in_passes(
         at = end;
     }
     let refs: Vec<&Array> = parts.iter().collect();
-    Ok(ops::concatenate_axis(&refs, 2)?)
+    Ok(ops::concatenate(&refs, 2)?)
 }
 
 fn cosine(a: &Array, b: &Array) -> Result<f64> {
@@ -185,7 +204,7 @@ fn cosine(a: &Array, b: &Array) -> Result<f64> {
     let nb = ops::sum(&ops::multiply(&b, &b)?, None)?;
     let c = ops::divide(&dot, &ops::sqrt(&ops::multiply(&na, &nb)?)?)?;
     c.eval()?;
-    Ok(c.item::<f32>() as f64)
+    Ok(c.item_cast::<f32>() as f64)
 }
 
 fn probe(keys: i32, steps: usize, len: i32, group: i32, chunk: i32) -> Result<()> {
@@ -197,7 +216,7 @@ fn probe(keys: i32, steps: usize, len: i32, group: i32, chunk: i32) -> Result<()
         let quantize_at = |x: &Array| -> Result<Vec<(i32, Quantized)>> {
             WIDTHS
                 .iter()
-                .map(|&bits| Ok((bits, ops::quantize(x, group, bits)?)))
+                .map(|&bits| Ok((bits, quantize_affine(x, group, bits)?)))
                 .collect()
         };
         let (k_quant, v_quant) = (quantize_at(&k)?, quantize_at(&v)?);
@@ -227,7 +246,7 @@ fn probe(keys: i32, steps: usize, len: i32, group: i32, chunk: i32) -> Result<()
     let q_scaled = ops::multiply(&q, Array::from_f32(scale).as_dtype(Dtype::Bfloat16)?)?;
     let band = bf16_normal(&[HQ, BAND], 8)?;
     let pad = ops::zeros_dtype(&[HQ, keys - BAND], Dtype::Bfloat16)?;
-    let by_key = ops::concatenate_axis(&[&pad, &band], -1)?; // [HQ, S]
+    let by_key = ops::concatenate(&[&pad, &band], -1)?; // [HQ, S]
     let neg_inf = Array::from_f32(f32::NEG_INFINITY).as_dtype(Dtype::Bfloat16)?;
     let j = ops::arange::<_, i32>(0, keys, None)?;
     let row = ops::arange::<_, i32>(0, len, None)?;
@@ -236,7 +255,7 @@ fn probe(keys: i32, steps: usize, len: i32, group: i32, chunk: i32) -> Result<()
         &ops::reshape(&j, &[1, keys])?,
         &ops::reshape(&edge, &[len, 1])?,
     )?; // [len, S]
-    let mask = ops::r#where(
+    let mask = ops::select(
         &ops::reshape(&visible, &[1, 1, len, keys])?,
         &ops::reshape(&by_key, &[1, HQ, 1, keys])?,
         &neg_inf,

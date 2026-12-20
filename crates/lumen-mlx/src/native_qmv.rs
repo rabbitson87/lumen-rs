@@ -77,7 +77,13 @@ lumen_flags::flag! {
     /// stands in for would, and a sequence decoded beside others exactly what it would alone.
     /// A projection the kernels do not read (a checkpoint's 8-bit layers, other group sizes, or
     /// every projection under `LUMEN_NATIVE_DECODE_QMV=0`) runs such matvecs on MLX one row at a
-    /// time, which is what its decode step runs.
+    /// time, which is what its decode step runs. Qwen4's router gate and its shared expert's gate
+    /// are two of those: a block is projected a row at a time there, in the composed graph and by
+    /// the router kernels alike. The shared expert's other projections take the kernels, its gate
+    /// and up in one launch. A verify block's two query rows also attend one at a time over their
+    /// own keys (MLX runs a block of two queries with another attention kernel than one query at
+    /// 1,024, 1,025 and 8,193 keys, so the round that crosses one would leave a state the decode
+    /// steps would not).
     ///
     /// M3 Max, 17408x5120, bench wall time: one vector 183 us; two, three, four 186 / 244 / 320 us
     /// here, 258 / 387 / 543 us as `qmv_wide` on the f32 activation. A Qwen3.6-27B forward of two,
@@ -99,7 +105,7 @@ const SIMDGROUPS: i32 = 2;
 const ROWS_SIMDGROUPS: i32 = 4;
 /// Vectors one pass over the weights takes: a `qmv_fast` matvec of up to this many runs them
 /// together (`decode_qmv_rows`, or MLX's choice below GPU generation 15), more one each.
-const MAX_ROW_VECTORS: i32 = 4;
+pub(crate) const MAX_ROW_VECTORS: i32 = 4;
 
 /// Vectors the row kernels dot with each decoded weight at a time: at 4 bits all of them up to
 /// three, four in two passes of two, as a lane holding four vectors' 16 values spills (M3 Max,
@@ -649,6 +655,9 @@ enum Kind {
 struct Gpu {
     generation: i32,
     size: u8,
+    /// `metal::is_nax_available()`: NAX GPUs run `qmv_nax` for 16-bit activations only, so an f32
+    /// matvec never reaches an `mma` kernel there.
+    nax: bool,
 }
 
 impl Gpu {
@@ -669,6 +678,7 @@ impl Gpu {
         Some(Self {
             generation: digit(tens) * 10 + digit(ones),
             size,
+            nax: false,
         })
     }
 
@@ -694,10 +704,33 @@ impl Gpu {
         }
     }
 
+    /// MLX's `use_qmv_mma` for an f32 matvec of a 4-, 6- or 8-bit affine projection: from three
+    /// rows (four on the Ultras and from generation 15) of a large enough layer, MLX runs the
+    /// matrix-fragment `qmv_mma` kernel, whose sums are not any matvec's. It also needs aligned
+    /// buffer offsets, which this cannot see: a projection MLX would run as `qmv_wide` for want of
+    /// alignment is declined too, and MLX's own op runs it, which is always right.
+    fn runs_qmv_mma(self, vectors: i32, inputs: i32, outputs: i32) -> bool {
+        let ultra = self.size == b'd';
+        let min_rows = if ultra || self.generation >= 15 { 4 } else { 3 };
+        if self.nax || vectors < min_rows || vectors > 16 || inputs % 128 != 0 {
+            return false;
+        }
+        if ultra && self.generation >= 15 {
+            return outputs >= 4096 && inputs >= 4096 && outputs % 16 == 0;
+        }
+        let nk_log2 = if self.generation >= 15 { 20 } else { 21 };
+        outputs >= 512
+            && inputs >= 512
+            && i64::from(outputs) * i64::from(inputs) >= 1 << nk_log2
+            && outputs % 16 == 0
+    }
+
     /// The matvec MLX runs for `vectors` rows of a `[outputs, inputs]` affine projection whose
-    /// lengths are `qmv_fast`'s, or `None` when it runs a matrix kernel.
+    /// lengths are `qmv_fast`'s, or `None` when it runs a matrix kernel (`qmm`, or `qmv_mma`).
     fn kind(self, vectors: i32, inputs: i32, outputs: i32) -> Option<Kind> {
-        if vectors >= self.batch_limit(inputs, outputs) {
+        if vectors >= self.batch_limit(inputs, outputs)
+            || self.runs_qmv_mma(vectors, inputs, outputs)
+        {
             return None;
         }
         // `use_qmv_wide`: affine `qmv_wide` only from generation 15. Tiles of at most five vectors,
@@ -731,7 +764,14 @@ fn gpu() -> Option<Gpu> {
             let architecture = ok.then(|| CStr::from_ptr(name).to_string_lossy().into_owned());
             mlx_sys::mlx_device_info_free(info);
             mlx_sys::mlx_device_free(device);
-            architecture.and_then(|a| Gpu::parse(&a))
+            let mut nax = false;
+            let nax_known = mlx_sys::mlx_metal_is_nax_available(&mut nax) == 0;
+            // A GPU whose NAX state cannot be read is treated as one without: more projections
+            // stay on MLX's own op.
+            architecture.and_then(|a| Gpu::parse(&a)).map(|gpu| Gpu {
+                nax: nax_known && nax,
+                ..gpu
+            })
         }
     })
 }
@@ -860,11 +900,11 @@ pub(crate) fn row_by_row(
 ) -> Result<Array> {
     let inputs = *x.shape().last().context("row_by_row: scalar activation")?;
     let flat = mlx_rs::ops::reshape(x, &[rows, 1, inputs])?;
-    let outs = mlx_rs::ops::split(&flat, rows, 0)?
+    let outs = mlx_rs::ops::split_equal(&flat, rows, 0)?
         .iter()
         .map(&matmul)
         .collect::<Result<Vec<Array>>>()?;
-    let y = mlx_rs::ops::concatenate_axis(&outs, 0)?;
+    let y = mlx_rs::ops::concatenate(&outs, 0)?;
     let outputs = *y.shape().last().context("row_by_row: scalar output")?;
     reshape_out(&y, x, outputs)
 }
@@ -1312,8 +1352,9 @@ inline float qdot4(const device uint16_t* ws, const thread float* x_thread, floa
 "#;
 
 /// `load_vector` over bf16 activations. The composed path casts the activation to bf16 before the
-/// gather, so `x` (f32 here) is rounded first; the quad sum then rounds to bf16 after every add, as
-/// `sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3]` does on bf16 operands. `RB` rounds through bf16.
+/// gather, so `x` (f32 here) is rounded first; the quad is then summed in f32 as MLX's
+/// `sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3])` does (before MLX v0.32.5 it added the
+/// bf16 operands and rounded to bf16 after every add). `RB` rounds through bf16.
 pub(crate) const QMV_BF16: &str = r#"
 #define RB(v) static_cast<float>(static_cast<bfloat16_t>(v))
 inline float load_vector_bf16(const device float* x, thread float* x_thread) {
@@ -1323,7 +1364,7 @@ inline float load_vector_bf16(const device float* x, thread float* x_thread) {
         const float b = RB(x[i + 1]);
         const float c = RB(x[i + 2]);
         const float d = RB(x[i + 3]);
-        sum += RB(RB(RB(a + b) + c) + d);
+        sum += a + b + c + d;
         x_thread[i] = a;
         x_thread[i + 1] = b / 16.0f;
         x_thread[i + 2] = c / 256.0f;
@@ -1572,9 +1613,13 @@ mod tests {
                         for vectors in [1, 2, 3, 4, 5, 6, 7, 11, 12, 14] {
                             let x = activation(&[1, vectors, inputs], 1000 + vectors as u64);
                             let Some(plan) = plan(&x, &p.weights()) else {
+                                // MLX runs a matrix kernel: `qmm` from its batch limit, `qmv_mma`
+                                // for the few rows of a large layer.
                                 let limit = gpu().map(|g| g.batch_limit(inputs, rows));
+                                let mma =
+                                    gpu().is_some_and(|g| g.runs_qmv_mma(vectors, inputs, rows));
                                 assert!(
-                                    Some(vectors) >= limit,
+                                    Some(vectors) >= limit || mma,
                                     "{rows}x{inputs}: the kernels must take {vectors} vectors (limit {limit:?})"
                                 );
                                 continue;
@@ -1799,12 +1844,12 @@ mod tests {
             kind: Kind::Fast,
         };
         let got = matvec(&plan, &x, &p.weights()).expect("kernel");
-        let rows_of_x = mlx_rs::ops::split(&x, vectors, 1).expect("split");
+        let rows_of_x = mlx_rs::ops::split_equal(&x, vectors, 1).expect("split");
         let one_by_one: Vec<Array> = rows_of_x
             .iter()
             .map(|xi| mlx_on_widened_scales(xi, &p))
             .collect();
-        let want = mlx_rs::ops::concatenate_axis(&one_by_one, 1).expect("concatenate");
+        let want = mlx_rs::ops::concatenate(&one_by_one, 1).expect("concatenate");
         assert_eq!(differing(&want, &got), 0);
     }
 
@@ -1815,7 +1860,8 @@ mod tests {
             g("applegpu_g15s"),
             Gpu {
                 generation: 15,
-                size: b's'
+                size: b's',
+                nax: false
             }
         );
         assert_eq!(g("applegpu_g13p").generation, 13);
@@ -1838,11 +1884,12 @@ mod tests {
         assert_eq!(limits("applegpu_g12p"), [18, 12, 10]);
         // qmv_wide from generation 15, in tiles of at most five, as even as they can be.
         let m3 = g("applegpu_g15s");
+        let wide = |vecs| Some(Kind::Wide { vecs });
+        // Below qmv_mma's size (512 x 512 is 2^18 products, MLX's bar is 2^20 on generation 15).
         let kinds: Vec<Option<Kind>> = [1, 2, 5, 6, 7, 11, 12, 13]
             .iter()
-            .map(|&m| m3.kind(m, 2048, 2048))
+            .map(|&m| m3.kind(m, 512, 512))
             .collect();
-        let wide = |vecs| Some(Kind::Wide { vecs });
         assert_eq!(
             kinds,
             [
@@ -1856,7 +1903,25 @@ mod tests {
                 None
             ]
         );
-        assert_eq!(g("applegpu_g14s").kind(3, 2048, 2048), Some(Kind::Fast));
+        assert_eq!(g("applegpu_g14s").kind(3, 512, 512), Some(Kind::Fast));
+        // qmv_mma from four rows on generation 15 (three on 13 and 14) once N * K reaches the bar
+        // (2^20 on generation 15, 2^21 below), N % 16 == 0 and K % 128 == 0: not a matvec any more.
+        let mma = |a: &str, m: i32, k: i32, n: i32| g(a).runs_qmv_mma(m, k, n);
+        assert!(!mma("applegpu_g15s", 3, 2048, 2048) && mma("applegpu_g15s", 4, 2048, 2048));
+        assert!(mma("applegpu_g15s", 16, 2048, 2048) && !mma("applegpu_g15s", 17, 2048, 2048));
+        assert!(mma("applegpu_g14s", 3, 2048, 2048) && !mma("applegpu_g14s", 2, 2048, 2048));
+        assert!(mma("applegpu_g15s", 4, 1024, 1024) && !mma("applegpu_g14s", 4, 1024, 1024));
+        assert!(!mma("applegpu_g15s", 4, 2048, 2040) && !mma("applegpu_g15s", 4, 2000, 2048));
+        assert!(!mma("applegpu_g15d", 4, 2048, 2048) && mma("applegpu_g15d", 4, 4096, 4096));
+        assert!(
+            !Gpu {
+                nax: true,
+                ..g("applegpu_g17s")
+            }
+            .runs_qmv_mma(8, 4096, 4096)
+        );
+        assert_eq!(m3.kind(5, 2048, 2048), None);
+        assert_eq!(m3.kind(3, 2048, 2048), wide(3));
     }
 
     #[test]

@@ -232,6 +232,41 @@ fn scan_hf_hub_cache(catalog: &Catalog) -> Result<Vec<ModelEntry>> {
     Ok(out)
 }
 
+/// The official BF16 source and locally converted model share a model type.
+/// Only the latter has Lumen's split experts and row-addressable embeddings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Qwen4Layout {
+    Converted,
+    Unsupported,
+}
+
+/// Identify Qwen4 MoE by its checkpoint metadata, independent of the folder name.
+pub fn qwen4_layout(dir: &Path) -> Option<Qwen4Layout> {
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
+    qwen4_config_layout(&config)
+}
+
+pub(crate) fn qwen4_config_layout(config: &serde_json::Value) -> Option<Qwen4Layout> {
+    if config["model_type"] != "qwen4_moe" {
+        return None;
+    }
+    let text = &config["text_config"];
+    Some(
+        if config["lumen_layout"] == "qwen4_moe_affine_v1"
+            && config["language_model_only"] == true
+            && config["quantization"]["mode"] == "affine"
+            && text["model_type"] == "qwen4_moe_text"
+            && text["output_gate_type"] == "sigmoid"
+            && text["eos_token_id"].is_u64()
+        {
+            Qwen4Layout::Converted
+        } else {
+            Qwen4Layout::Unsupported
+        },
+    )
+}
+
 /// `catalog` is consulted to set the `supported` / `label` flags.
 ///
 /// Also scans the hf-hub cache directory (`HF_HOME/hub` or platform default)
@@ -318,14 +353,40 @@ pub fn scan_local(models_dir: &Path, catalog: &Catalog) -> Result<Vec<ModelEntry
         let size_bytes = weights_size_bytes(&path);
         let rec = catalog.find_recommended(&id);
         let local_sha = read_sha_marker(&scan_dir);
+        let layout = qwen4_layout(&scan_dir);
+        let converted = layout == Some(Qwen4Layout::Converted) && scan_dir == path;
+        let supported = if layout.is_some() {
+            converted
+        } else {
+            rec.is_some()
+        };
+        let assets_ready = layout.is_none()
+            || (converted
+                && [
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "generation_config.json",
+                    "chat_template.jinja",
+                    "model.safetensors.index.json",
+                ]
+                .iter()
+                .all(|name| scan_dir.join(name).is_file()));
         out.push(ModelEntry {
-            supports_batch: crate::memory_plan::supports_batch(&scan_dir, rec.map(|r| r.family)),
+            supports_batch: if converted {
+                Some(true)
+            } else {
+                crate::memory_plan::supports_batch(&scan_dir, rec.map(|r| r.family))
+            },
             id,
             path,
             size_bytes,
-            ready: config_present && weight_present && shards_complete,
-            supported: rec.is_some(),
-            label: rec.map(|r| r.label.clone()),
+            ready: config_present && weight_present && shards_complete && assets_ready,
+            supported,
+            label: if converted {
+                Some("Qwen4 MoE · Lumen 4-bit (text)".into())
+            } else {
+                rec.map(|r| r.label.clone())
+            },
             local_sha,
         });
     }
@@ -364,6 +425,21 @@ pub fn scan_local(models_dir: &Path, catalog: &Catalog) -> Result<Vec<ModelEntry
 /// Returns `None` on any I/O / parse error so the caller can fall back to
 /// presence-only checks.
 fn expected_safetensors_size(path: &Path) -> Option<u64> {
+    let (header_len, json) = safetensors_header(path)?;
+    let mut max_end = 0;
+    for (key, v) in json.as_object()? {
+        if key != "__metadata__" {
+            let offsets = v.get("data_offsets")?.as_array()?;
+            if offsets.len() != 2 {
+                return None;
+            }
+            max_end = max_end.max(offsets[1].as_u64()?);
+        }
+    }
+    (8 + header_len).checked_add(max_end)
+}
+
+pub(crate) fn safetensors_header(path: &Path) -> Option<(u64, serde_json::Value)> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
     let mut header_len_buf = [0u8; 8];
@@ -377,24 +453,7 @@ fn expected_safetensors_size(path: &Path) -> Option<u64> {
     }
     let mut header_buf = vec![0u8; header_len as usize];
     f.read_exact(&mut header_buf).ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&header_buf).ok()?;
-    let obj = json.as_object()?;
-    let mut max_end: u64 = 0;
-    for (key, v) in obj {
-        // `__metadata__` is an opaque string-keyed dict, not a tensor.
-        if key == "__metadata__" {
-            continue;
-        }
-        let offsets = v.get("data_offsets")?.as_array()?;
-        if offsets.len() != 2 {
-            return None;
-        }
-        let end = offsets[1].as_u64()?;
-        if end > max_end {
-            max_end = end;
-        }
-    }
-    Some(8 + header_len + max_end)
+    Some((header_len, serde_json::from_slice(&header_buf).ok()?))
 }
 
 /// Verify every shard referenced by `model.safetensors.index.json` is
@@ -2530,6 +2589,74 @@ mod tests {
         std::fs::write(dir.join("mtp-extra.safetensors"), vec![0u8; 50]).unwrap();
         assert_eq!(weights_size_bytes(&dir), 2 + 4000 + 6000 + 100 + 50);
         std::fs::remove_dir_all(&models).ok();
+    }
+
+    #[test]
+    fn only_complete_converted_qwen4_text_models_are_launchable() {
+        use crate::config::PersistentConfig;
+        use crate::server::{ServeKind, launch_env};
+        let models = tmpdir("converted_qwen4");
+        let dir = models.join("Local-Test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let scan = || {
+            scan_local(&models, &Catalog::default())
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.id == "Local-Test")
+                .unwrap()
+        };
+        let mut config = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "text_config": {"model_type":"qwen4_moe_text","eos_token_id":7,"output_gate_type":"sigmoid"}
+        });
+        let save = |value: &serde_json::Value| {
+            std::fs::write(dir.join("config.json"), value.to_string()).unwrap()
+        };
+        save(&config);
+        write_index(&dir, &["model.safetensors"]);
+        write_safetensors(&dir.join("model.safetensors"), 4096);
+        let raw = scan();
+        assert!(!raw.supported && !raw.ready);
+        config["lumen_layout"] = "qwen4_moe_affine_v1".into();
+        config["language_model_only"] = true.into();
+        config["quantization"] = serde_json::json!({"mode":"affine","bits":4,"group_size":64});
+        save(&config);
+        assert!(!scan().ready);
+        for name in [
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "chat_template.jinja",
+            "generation_config.json",
+        ] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        let entry = scan();
+        assert!(entry.supported && entry.ready);
+        assert_eq!(entry.supports_batch, Some(true));
+        let env = launch_env(
+            &PersistentConfig::default(),
+            &dir.to_string_lossy(),
+            Some(entry.size_bytes),
+            None,
+            ServeKind::Chat,
+        );
+        assert!(!env.contains_key("LUMEN_WIRED_LIMIT_BYTES"));
+        assert!(env.contains_key("LUMEN_MAX_PROMPT_TOKENS"));
+        let mut manual = PersistentConfig::default();
+        manual.context.auto_memory = false;
+        manual.context.prefill = 2048;
+        let env = launch_env(
+            &manual,
+            &dir.to_string_lossy(),
+            Some(entry.size_bytes),
+            None,
+            ServeKind::Chat,
+        );
+        assert!(!env.contains_key("LUMEN_MAX_PROMPT_TOKENS"));
+        assert_eq!(env["LUMEN_PREFILL_CHUNK"], "2048");
+        std::fs::remove_file(dir.join("model.safetensors")).unwrap();
+        assert!(!scan().ready);
+        std::fs::remove_dir_all(models).unwrap();
     }
 
     /// The path the SERVER card's "(exact)" wired limit takes: scan -> `start_server` -> env. A

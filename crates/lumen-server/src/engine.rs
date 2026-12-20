@@ -538,15 +538,18 @@ impl InferenceEngine {
         let load_stats = self.load_stats();
         let output = Arc::clone(&load_stats.output);
         let (tx, rx) = mpsc::channel(32);
+        // The engine owns the loaded model's arrays and runs on this one thread from here on.
+        let engine = lumen_mlx::Handoff::new(self);
         std::thread::Builder::new()
             .name("lumen-engine".into())
             .spawn(move || {
+                let engine = engine.into_inner();
                 lumen_mlx::with_output_counter(output, || {
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .expect("engine runtime")
-                        .block_on(self.run(rx))
+                        .block_on(engine.run(rx))
                 })
             })?;
         Ok(EngineHandle::new(tx, load_stats))

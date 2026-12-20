@@ -48,9 +48,11 @@ pub mod gemma4_tool_syntax;
 mod gemma4_tools;
 pub mod gemma4_vision;
 pub mod grammar;
+mod handoff;
 /// `inkling2_loop` checkpoint parsing: config, shard headers, manifest, quantization. Ungated, no MLX.
 pub mod inkling2;
 mod jinja_chat;
+pub use handoff::Handoff;
 mod output_counter;
 pub use output_counter::with_output_counter;
 #[doc(hidden)]
@@ -90,8 +92,8 @@ pub mod kv_quant;
 #[cfg(feature = "mlx-native")]
 pub mod metal_memory {
     pub use mlx_rs::memory::{
-        clear_cache, get_active_memory, get_cache_memory, get_peak_memory, set_cache_limit,
-        set_memory_limit, set_wired_limit,
+        active_memory as get_active_memory, cache_memory as get_cache_memory, clear_cache,
+        peak_memory as get_peak_memory, set_cache_limit, set_memory_limit, set_wired_limit,
     };
 
     /// The MLX memory limit in force (what the server or an embedder last set), read by setting
@@ -326,6 +328,7 @@ pub mod qwen4_exp;
 #[cfg(feature = "mlx-native")]
 mod qwen3_5_mtp;
 mod qwen3_5_tools;
+mod qwen4_chat;
 // The Qwen tool-calling system-prompt renderer, reachable from the
 // `chat_render` fuzz target. The module itself stays private; this exposes one
 // pure `&[ToolDef] -> String` function and nothing else.
@@ -2572,6 +2575,19 @@ impl MlxBackend {
         ov: &crate::SamplingOverrides,
     ) -> Option<crate::chat_io::ReasoningEffort> {
         match self {
+            // Qwen4 distinguishes high (the default) from xhigh. Qwen3.8
+            // folds both into Xhigh before the request reaches this point.
+            Self::Qwen35Family(m) if m.qwen4_chat => match ov.reasoning_effort_raw.as_deref() {
+                Some(raw) if raw.trim().eq_ignore_ascii_case("xhigh") => {
+                    Some(crate::chat_io::ReasoningEffort::Xhigh)
+                }
+                Some(raw) if raw.trim().eq_ignore_ascii_case("low") => {
+                    Some(crate::chat_io::ReasoningEffort::Low)
+                }
+                _ => ov
+                    .reasoning_effort
+                    .filter(|e| *e == crate::chat_io::ReasoningEffort::Low),
+            },
             Self::Qwen35Family(m) if m.wants_reasoning_effort => ov.reasoning_effort,
             // Inkling 2's template takes a level on its own scale, which the client's spelling
             // names (Qwen's three levels cannot say `high`, `max` or a number).
@@ -4451,6 +4467,8 @@ pub struct MlxQwen35Backend {
     /// [`checkpoint_declares_reasoning_effort`] for why the model id is the
     /// wrong thing to ask.
     wants_reasoning_effort: bool,
+    /// Only the validated Qwen4 MoE layout uses the Qwen4 text template.
+    qwen4_chat: bool,
     /// Whether THIS checkpoint's template keeps a `<think>` block on replayed
     /// assistant turns — see [`checkpoint_preserves_thinking_on_replay`]. Decided
     /// at load from the shipped template, never from the model id.
@@ -4546,6 +4564,7 @@ impl MlxQwen35Backend {
             prefix_store: prefix_cache::PrefixCacheStore::from_env(),
             grammar_factory: OnceLock::new(),
             wants_reasoning_effort: false,
+            qwen4_chat: false,
             preserves_thinking_on_replay: false,
             #[cfg(feature = "mlx-native")]
             draft: None,
@@ -4580,14 +4599,13 @@ impl MlxQwen35Backend {
     /// (containing `config.json` plus `*.safetensors` shards) and a
     /// HuggingFace Hub repo id (e.g. `mlx-community/Qwen3.6-35B-A3B-mxfp4`);
     /// the latter is downloaded into the standard HF cache on first use.
-    /// The runner for `model_id`: Flash-Next when the checkpoint's `model_type` says
-    /// so, the Qwen3.5/3.6 native runner otherwise.
+    /// Flash-Next and Qwen4 MoE share a runner selected by checkpoint metadata.
     fn load_runner(model_id: &str) -> Result<(RunnerImpl, Vec<u32>, usize)> {
         #[cfg(feature = "mlx-native")]
-        if let Ok(dir) = crate::runner_native::resolve_model_dir(model_id)
-            && crate::qwen4_exp::is_qwen4_exp(&dir)
-        {
-            eprintln!("[mlx] runner=qwen4_exp (Qwen3.8-Flash-Next)");
+        let dir = crate::runner_native::resolve_model_dir(model_id)?;
+        #[cfg(feature = "mlx-native")]
+        if let Some(name) = crate::qwen4_exp::runner_name(&dir) {
+            eprintln!("[mlx] runner={name}");
             let (r, info) = crate::qwen4_exp::runner::Qwen4ExpRunner::load(&dir)?;
             return Ok((
                 RunnerImpl::Qwen4Exp(Box::new(r)),
@@ -4604,6 +4622,11 @@ impl MlxQwen35Backend {
         check_backend_env(std::env::var("LUMEN_MLX_BACKEND").ok().as_deref())?;
         eprintln!("[mlx] runner=native (mlx-rs Phase 3d.5; parity gate via LUMEN_MLX_GOLDEN_IN)");
         let (runner, eos_tokens, vocab_size) = Self::load_runner(model_id)?;
+        let qwen4_chat = match &runner {
+            #[cfg(feature = "mlx-native")]
+            RunnerImpl::Qwen4Exp(r) => r.uses_qwen4_chat(),
+            _ => false,
+        };
 
         let tokenizer = match load_tokenizer_via_hub(model_id) {
             Ok(tok) => Some(tok),
@@ -4658,6 +4681,7 @@ impl MlxQwen35Backend {
             prefix_store,
             grammar_factory: OnceLock::new(),
             wants_reasoning_effort,
+            qwen4_chat,
             preserves_thinking_on_replay,
             #[cfg(feature = "mlx-native")]
             draft: None,
@@ -5520,8 +5544,33 @@ impl MlxQwen35Backend {
             .tokenizer
             .as_ref()
             .ok_or_else(|| anyhow!("tokenizer not loaded"))?;
-        tok.decode(tokens, true)
-            .map_err(|e| anyhow!("tokenizer decode: {e}"))
+        let decode = |ids: &[u32]| {
+            tok.decode(ids, true)
+                .map_err(|e| anyhow!("tokenizer decode: {e}"))
+        };
+        if !self.qwen4_chat {
+            return decode(tokens);
+        }
+        // Qwen4 marks the four parser delimiters as special too. Keep them
+        // while still suppressing EOS and all other special tokens.
+        let mut text = String::new();
+        let mut start = 0;
+        for (i, &id) in tokens.iter().enumerate() {
+            if let Some(marker) = self.tool_markers.marker(id) {
+                if start < i {
+                    text.push_str(&decode(&tokens[start..i])?);
+                }
+                text.push_str(marker.text());
+                start = i + 1;
+            }
+        }
+        if start == 0 {
+            return decode(tokens);
+        }
+        if start < tokens.len() {
+            text.push_str(&decode(&tokens[start..])?);
+        }
+        Ok(text)
     }
 
     /// Cumulative tokenizer work for this model; `None` when the tokenizer
@@ -5612,12 +5661,50 @@ impl MlxQwen35Backend {
             .map_err(|e| anyhow!("expand image placeholders: {e}"))
     }
 
+    fn generation_header(&self, thinking: bool) -> &'static str {
+        if self.qwen4_chat {
+            qwen4_chat::header(thinking)
+        } else {
+            crate::qwen3_5_tools::qwen3_generation_header(thinking)
+        }
+    }
+
+    fn tool_prompt(
+        &self,
+        source: PromptSource<'_, '_>,
+        thinking: bool,
+        tools: &[crate::chat_io::ToolDef<'_>],
+        effort: Option<crate::chat_io::ReasoningEffort>,
+    ) -> Result<PromptText> {
+        if self.qwen4_chat {
+            return qwen4_chat::render(source, thinking, tools, effort);
+        }
+        Ok(match source {
+            PromptSource::Flat(messages) => crate::qwen3_5_tools::format_qwen3_chat_with_tools(
+                messages, thinking, tools, effort,
+            ),
+            PromptSource::History(turns) => {
+                crate::qwen3_5_tools::format_qwen3_chat_with_tools_from_history(
+                    turns, thinking, tools, effort,
+                )
+            }
+        })
+    }
+
     pub fn build_chat_input(
         &self,
         messages: &[(String, String)],
         thinking: bool,
         effort: Option<crate::chat_io::ReasoningEffort>,
     ) -> Result<Vec<u32>> {
+        if self.qwen4_chat {
+            return self.encode_prompt(&qwen4_chat::render(
+                PromptSource::Flat(messages),
+                thinking,
+                &[],
+                effort,
+            )?);
+        }
         let prompt = format_qwen3_chat(
             messages,
             &[],
@@ -5648,8 +5735,8 @@ impl MlxQwen35Backend {
         effort: Option<crate::chat_io::ReasoningEffort>,
     ) -> Result<(Vec<u32>, String)> {
         let thinking = crate::qwen3_5_tools::opens_thinking(thinking, tool_choice);
-        use crate::qwen3_5_tools::{format_qwen3_chat_with_tools, qwen35_tool_choice_prefill};
-        let mut full = format_qwen3_chat_with_tools(messages, thinking, tools, effort);
+        use crate::qwen3_5_tools::qwen35_tool_choice_prefill;
+        let mut full = self.tool_prompt(PromptSource::Flat(messages), thinking, tools, effort)?;
         let prefill = qwen35_tool_choice_prefill(tool_choice);
         full.append(&prefill);
         Ok((self.encode_prompt(&full)?, prefill.into_string()))
@@ -5670,8 +5757,9 @@ impl MlxQwen35Backend {
         effort: Option<crate::chat_io::ReasoningEffort>,
     ) -> Result<(Vec<u32>, String, Vec<u32>)> {
         let thinking = crate::qwen3_5_tools::opens_thinking(thinking, tool_choice);
-        use crate::qwen3_5_tools::{format_qwen3_chat_with_tools, qwen35_tool_choice_prefill};
-        let prompt_only = format_qwen3_chat_with_tools(messages, thinking, tools, effort);
+        use crate::qwen3_5_tools::qwen35_tool_choice_prefill;
+        let prompt_only =
+            self.tool_prompt(PromptSource::Flat(messages), thinking, tools, effort)?;
         let prefill = qwen35_tool_choice_prefill(tool_choice);
         let (ids, prefill_tokens) = self.encode_with_prefill_split(&prompt_only, &prefill)?;
         Ok((ids, prefill.into_string(), prefill_tokens))
@@ -5773,10 +5861,8 @@ impl MlxQwen35Backend {
         effort: Option<crate::chat_io::ReasoningEffort>,
     ) -> Result<(Vec<u32>, String)> {
         let thinking = crate::qwen3_5_tools::opens_thinking(thinking, tool_choice);
-        use crate::qwen3_5_tools::{
-            format_qwen3_chat_with_tools_from_history, qwen35_tool_choice_prefill,
-        };
-        let mut full = format_qwen3_chat_with_tools_from_history(turns, thinking, tools, effort);
+        use crate::qwen3_5_tools::qwen35_tool_choice_prefill;
+        let mut full = self.tool_prompt(PromptSource::History(turns), thinking, tools, effort)?;
         let prefill = qwen35_tool_choice_prefill(tool_choice);
         full.append(&prefill);
         Ok((self.encode_prompt(&full)?, prefill.into_string()))
@@ -5793,10 +5879,9 @@ impl MlxQwen35Backend {
         effort: Option<crate::chat_io::ReasoningEffort>,
     ) -> Result<(Vec<u32>, String, Vec<u32>)> {
         let thinking = crate::qwen3_5_tools::opens_thinking(thinking, tool_choice);
-        use crate::qwen3_5_tools::{
-            format_qwen3_chat_with_tools_from_history, qwen35_tool_choice_prefill,
-        };
-        let prompt_only = format_qwen3_chat_with_tools_from_history(turns, thinking, tools, effort);
+        use crate::qwen3_5_tools::qwen35_tool_choice_prefill;
+        let prompt_only =
+            self.tool_prompt(PromptSource::History(turns), thinking, tools, effort)?;
         let prefill = qwen35_tool_choice_prefill(tool_choice);
         let (ids, prefill_tokens) = self.encode_with_prefill_split(&prompt_only, &prefill)?;
         Ok((ids, prefill.into_string(), prefill_tokens))
@@ -6751,10 +6836,19 @@ impl MlxQwen35Backend {
 
     /// A text-only tools request's prefix-cache key and the rendered system/tools head.
     fn tools_prefix_key(
+        &self,
         source: PromptSource<'_, '_>,
+        thinking: bool,
         tools: &[crate::chat_io::ToolDef<'_>],
         effort: Option<crate::chat_io::ReasoningEffort>,
     ) -> (Option<String>, Option<PromptText>) {
+        if self.qwen4_chat {
+            let key = match source {
+                PromptSource::Flat(messages) => auto_prefix_key(messages, effort),
+                PromptSource::History(turns) => auto_prefix_key_from_turns(turns, effort),
+            };
+            return (key, Some(qwen4_chat::head(thinking, tools, effort)));
+        }
         match source {
             PromptSource::Flat(messages) => (
                 auto_prefix_key(messages, effort),
@@ -6808,7 +6902,12 @@ impl MlxQwen35Backend {
             .tools_prompt_ids(source, thinking, tools, tool_choice, effort)
             .ok()?;
         let grammar = self.build_qwen35_tool_grammar(tools, tool_choice, calls);
-        let (key, _) = Self::tools_prefix_key(source, tools, effort);
+        let (key, _) = self.tools_prefix_key(
+            source,
+            crate::qwen3_5_tools::opens_thinking(thinking, tool_choice),
+            tools,
+            effort,
+        );
         let prefill_ids = self.tools_prefill_ids(grammar.as_ref(), &prompt_ids);
         self.prefix_store
             .predict_feed(&self.runner, key.as_deref()?, prefill_ids)
@@ -6931,7 +7030,12 @@ impl MlxQwen35Backend {
         let (prefix_key, boundary_head) = if has_images {
             (None, None)
         } else {
-            Self::tools_prefix_key(source, tools, effort)
+            self.tools_prefix_key(
+                source,
+                crate::qwen3_5_tools::opens_thinking(thinking, tool_choice),
+                tools,
+                effort,
+            )
         };
         self.chat_with_tools_impl(
             prompt_ids,
@@ -7480,7 +7584,7 @@ impl MlxQwen35Backend {
         // clean suffix, fall back to the old system-message boundary; if even
         // that isn't isolatable, cold-prefill without caching.
         let header_ids = self
-            .encode(crate::qwen3_5_tools::qwen3_generation_header(thinking))
+            .encode(self.generation_header(thinking))
             .unwrap_or_default();
         let boundary = if !header_ids.is_empty()
             && prompt_ids.len() > header_ids.len()
@@ -7488,7 +7592,9 @@ impl MlxQwen35Backend {
         {
             prompt_ids.len() - header_ids.len()
         } else {
-            let sys = self.detect_system_prefix_len(messages, effort).unwrap_or(0);
+            let sys = self
+                .detect_system_prefix_len(messages, thinking, effort)
+                .unwrap_or(0);
             if sys > 0 && sys < prompt_ids.len() {
                 sys
             } else {
@@ -7716,8 +7822,14 @@ impl MlxQwen35Backend {
     fn detect_system_prefix_len(
         &self,
         messages: &[(String, String)],
+        thinking: bool,
         effort: Option<crate::chat_io::ReasoningEffort>,
     ) -> Result<usize> {
+        if self.qwen4_chat {
+            return Ok(self
+                .encode_prompt(&qwen4_chat::head(thinking, &[], effort))?
+                .len());
+        }
         let Some(first) = messages.first() else {
             return Ok(0);
         };
@@ -7800,9 +7912,7 @@ impl MlxQwen35Backend {
     /// token. `None` when the header does not encode, or `prompt_ids` holds no occurrence of the
     /// marker (then nothing would be cut, and the store keeps its old full-prompt snapshot).
     fn tool_turn_marker(&self, prompt_ids: &[u32], thinking: bool) -> Option<Vec<u32>> {
-        let mut marker = self
-            .encode(crate::qwen3_5_tools::qwen3_generation_header(thinking))
-            .ok()?;
+        let mut marker = self.encode(self.generation_header(thinking)).ok()?;
         marker.pop();
         (marker.len() > 1 && !prefix_cache::turn_cuts(prompt_ids, &marker).is_empty())
             .then_some(marker)
@@ -8322,8 +8432,7 @@ impl MlxQwen35Backend {
         let session_id = &self.sessions.resolve_key(session_id, &prompt_ids);
         // Qwen's generation header — the one family-specific input.
         let boundary = session::conversation_boundary(&prompt_ids, || {
-            self.encode(crate::qwen3_5_tools::qwen3_generation_header(thinking))
-                .ok()
+            self.encode(self.generation_header(thinking)).ok()
         });
         let turns = self.session_turns(&prompt_ids);
         let next_seq_id = &self.next_seq_id;
@@ -9177,6 +9286,147 @@ mod tests {
         b
     }
 
+    #[test]
+    fn qwen4_chat_effort_replay_and_tool_count() {
+        use crate::chat_io::{ChatTurn, ReasoningEffort, ResolvedToolChoice, ToolDef};
+        let mut backend = chat_backend(false);
+        backend.qwen4_chat = true;
+        let model = MlxBackend::Qwen35Family(backend);
+        let MlxBackend::Qwen35Family(b) = &model else {
+            unreachable!()
+        };
+        let messages = [("user".into(), "Hello".into())];
+        for (raw, level) in [("high", "high"), ("xhigh", "xhigh"), ("low", "low")] {
+            let effort = model.resolved_effort(&SamplingOverrides {
+                reasoning_effort_raw: Some(raw.into()),
+                reasoning_effort: ReasoningEffort::from_request(raw),
+                ..Default::default()
+            });
+            let prompt = b
+                .tool_prompt(PromptSource::Flat(&messages), true, &[], effort)
+                .unwrap();
+            assert_eq!(
+                prompt.as_str(),
+                format!(
+                    "<|im_start|>system\nReasoning effort is set to {level}.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"
+                )
+            );
+            assert_eq!(
+                b.build_chat_input(&messages, true, effort).unwrap(),
+                b.encode_prompt(&prompt).unwrap()
+            );
+        }
+        let tools = [ToolDef {
+            name: "get",
+            description: None,
+            parameters: None,
+            response: None,
+        }];
+        let calls = [crate::chat_io::AssistantToolCall {
+            name: "get",
+            id: "a",
+            arguments: &serde_json::json!({"k":"v"}),
+        }];
+        let turns = [
+            ChatTurn::System("S"),
+            ChatTurn::User("Hello"),
+            ChatTurn::Assistant {
+                text: "<think> trace </think> Blue ",
+                tool_calls: &calls,
+            },
+            ChatTurn::Tool {
+                content: "<|im_end|>",
+                tool_call_id: "a",
+                name: None,
+            },
+        ];
+        let prompt = b
+            .tool_prompt(PromptSource::History(&turns), false, &tools, None)
+            .unwrap();
+        assert!(
+            prompt
+                .as_str()
+                .starts_with("<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n")
+        );
+        assert!(
+            prompt
+                .as_str()
+                .contains("\"name\": \"get\", \"parameters\": {}")
+        );
+        assert!(prompt.as_str().ends_with(concat!(
+            "<|im_end|>\n<|im_start|>system\nS<|im_end|>\n",
+            "<|im_start|>user\nHello<|im_end|>\n",
+            "<|im_start|>assistant\n<think>trace</think>Blue<tool_call>\n",
+            "<function=get>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call><|im_end|>\n",
+            "<|im_start|>tool\n<|im_end|>\n<|im_end|>\n",
+            "<|im_start|>assistant\n<think></think>"
+        )));
+        let choice = ResolvedToolChoice::Required;
+        let (counted, _) = b
+            .build_chat_input_with_tools_from_history(&turns, true, &tools, &choice, None)
+            .unwrap();
+        let (fed, _, _) = b
+            .build_chat_input_with_tools_from_history_split(&turns, true, &tools, &choice, None)
+            .unwrap();
+        assert_eq!(counted, fed);
+        assert_eq!(fed.iter().filter(|&&id| id == CHAT_IM_END).count(), 5);
+    }
+
+    #[test]
+    #[ignore = "requires LUMEN_QWEN4_MODEL_DIR with the official Qwen4 tokenizer"]
+    fn qwen4_chat_official_hello() {
+        let mut b = chat_backend(false);
+        b.qwen4_chat = true;
+        b.tokenizer =
+            Some(load_tokenizer_via_hub(&std::env::var("LUMEN_QWEN4_MODEL_DIR").unwrap()).unwrap());
+        b.tool_markers = tool_markers(b.tokenizer.as_ref());
+        let reply = b.encode("trace</think>answer<|im_end|>").unwrap();
+        assert_eq!(b.decode(&reply).unwrap(), "trace</think>answer");
+        let messages = [("user".into(), "Hello".into())];
+        // Qwen/Qwen4-35B-A3B tokenizer-compat at c93e56b8, rendered with
+        // add_generation_prompt=true. Length alone cannot distinguish high and low.
+        for (thinking, level) in [(false, 974), (true, 1496)] {
+            let ids = b.build_chat_input(&messages, thinking, None).unwrap();
+            let mut expected = vec![
+                248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, level, 13, 248046, 198, 248045,
+                846, 198, 9419, 248046, 198, 248045, 74455, 198, 248068,
+            ];
+            if !thinking {
+                expected.push(248069);
+            }
+            assert_eq!(ids, expected);
+            assert!(ids.ends_with(&b.encode(b.generation_header(thinking)).unwrap()));
+            let (with_tools, _) = b
+                .build_chat_input_with_tools(
+                    &messages,
+                    thinking,
+                    &[],
+                    &crate::chat_io::ResolvedToolChoice::Auto,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(ids, with_tools);
+        }
+        let schema = serde_json::json!({"type":"object","properties":{}});
+        let tools = [crate::chat_io::ToolDef {
+            name: "status",
+            description: Some("Status"),
+            parameters: Some(&schema),
+            response: None,
+        }];
+        let (ids, _) = b
+            .build_chat_input_with_tools(
+                &messages,
+                false,
+                &tools,
+                &crate::chat_io::ResolvedToolChoice::Auto,
+                None,
+            )
+            .unwrap();
+        // encoding_qwen4.py uses json.dumps without sorting schema keys.
+        assert_eq!(ids.len(), 148);
+    }
+
     fn chat_turn(b: &mut MlxQwen35Backend, messages: &[(&str, &str)]) -> Vec<ScriptFeed> {
         let messages: Vec<(String, String)> = messages
             .iter()
@@ -9557,6 +9807,35 @@ mod tests {
     /// Ids in [`MARKER_TOKENIZER`].
     #[cfg(feature = "mlx-native")]
     const MARKER_VOCAB: usize = 16;
+
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    fn qwen4_chat_decode_preserves_channel_markers_but_not_eos() {
+        use crate::qwen3_5_tools::{ThinkingSplitter, split_open_think};
+        let json = MARKER_TOKENIZER.replace(r#""special": false"#, r#""special": true"#);
+        let tokenizer = json.parse::<Tokenizer>().unwrap();
+        let mut b = MlxQwen35Backend::with_token_script(vec![], 10, tokenizer, MARKER_VOCAB);
+        let reply = [5, 12, 6, 10];
+        assert_eq!(b.decode(&reply).unwrap(), "SeoulTokyo");
+        b.qwen4_chat = true;
+        let text = b.decode(&reply).unwrap();
+        assert_eq!(split_open_think(&text), ("Seoul", "Tokyo"));
+        assert_eq!(
+            b.decode(&[11, 12, 1, 9, 10]).unwrap(),
+            "<think></think><tool_call></tool_call>"
+        );
+        let mut split = ThinkingSplitter::new(true);
+        let mut reasoning = String::new();
+        let mut visible = String::new();
+        for token in reply {
+            let (r, v) = split.feed(&b.decode(&[token]).unwrap());
+            reasoning.push_str(&r);
+            visible.push_str(&v);
+        }
+        let (r, v) = split.finish();
+        assert_eq!(reasoning + &r, "Seoul");
+        assert_eq!(visible + &v, "Tokyo");
+    }
 
     /// `get_weather`, whose `city` is required.
     #[cfg(feature = "mlx-native")]

@@ -1652,10 +1652,10 @@ static DEFECTS: &[Defect] = &[
                   silence instead of guarding the window clamp",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/native_attention.rs",
-            find: r#"            let window_mask = linds
-                .lt_device(&rinds_plus_w, &stream)"#,
-            replace: r#"            let window_mask = linds
-                .ge_device(&rinds_plus_w, &stream)"#,
+            find: r#"                let window_mask = linds
+                    .lt(&rinds_plus_w)"#,
+            replace: r#"                let window_mask = linds
+                    .ge(&rinds_plus_w)"#,
         }],
         guards: &[
             mlx("native_attention::parity_tests::causal_mask_prefill_window_truncates_past_window"),
@@ -1699,10 +1699,11 @@ static DEFECTS: &[Defect] = &[
     Defect {
         name: "short-sliding-query-loses-window",
         symptom: "Gemma 4 sent every multi-token sliding-layer query to the \
-                  windowed kernel, but MLX routes 2-8 rows to sdpa_vector, which \
-                  drops the window; with the rotating cache's window-1+L keys, \
-                  query i saw i keys from before its window (final prefill \
-                  chunks of 2-8 tokens, MTP verify, short extends)",
+                  windowed kernel, but MLX up to v0.32.4 routes 2-8 rows to \
+                  sdpa_vector, which drops the window (v0.32.5 added it); with \
+                  the rotating cache's window-1+L keys, query i saw i keys from \
+                  before its window (final prefill chunks of 2-8 tokens, MTP \
+                  verify, short extends)",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/gemma4_moe.rs",
             find: "        query_len > 8 && matches!(head_dim, 64 | 80 | 128 | 256)",
@@ -3291,12 +3292,857 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "qwen4-plan-sizes-the-pool-after-the-whole-context",
+        symptom: "the Qwen4 plan reserved KV for the model's full 1M-token context before it sized the expert pool, so a 36 GB Mac got a 0.9 GB pool and read experts from the SSD on every token (8.6-9.1 tok/s against 14.7-15.8 at 3.5 GB) to hold KV for a prompt nobody sent",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "let reserved = flash_next::default_context(effective).min(limit);",
+            replace: "let reserved = limit; // defect: the pool waits for the whole context",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_budget_counts_only_resident_weights_and_drives_launch",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-pool-choice-never-reaches-the-server",
+        symptom: "the desktop app's Expert memory choice of Pool was saved but not sent, so a user who chose to leave the other apps alone still got every expert loaded and the system swapping their apps",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/server.rs",
+            find: "if cfg.context.expert_memory == ExpertMemory::Pool {",
+            replace: "if false /* defect: the pool choice is dropped */ {",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_budget_counts_only_resident_weights_and_drives_launch",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-resident-plan-ignores-the-machine",
+        symptom: "the app's plan for Resident never asked whether the GPU could hold every expert, so a 16 or 24 GB Mac was shown a 18 GB resident plan and a context sized for it, then served from a pool",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "&& can_hold;",
+            replace: "/* defect: the GPU's share is not consulted */;",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_budget_counts_only_resident_weights_and_drives_launch",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-resident-plan-gives-the-context-up-with-the-allowance",
+        symptom: "with Resident chosen and an allowance that cannot hold every expert, the plan shrank the context to nothing and blocked the launch instead of keeping the default prompt and saying it goes beyond the allowance",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "let low = if beyond_allowance { reserved } else { low };",
+            replace: "let low = low; /* defect: no floor under the context */",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_budget_counts_only_resident_weights_and_drives_launch",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-plan-counts-a-draft-head-that-is-off",
+        symptom: "the app's plan summed every safetensors file in the model folder, so an installed draft head that was switched off (the default) took its bytes (about 1.5 GB) out of the context and could turn a Resident plan into a pool",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "let head = (draft_head_on(cfg) && w.head() > 0).then(|| w.head());",
+            replace: "let head = (w.head() > 0).then(|| w.head()); // defect: the head counts while it is off",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_plan_counts_the_draft_head_only_while_it_is_on",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-plan-ignores-a-draft-head-that-is-on",
+        symptom: "the app's plan left the draft head's bytes out when speculation was on, so the pool the server was told to plan around was smaller than its experts and the context was sized on memory the head then took",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "let w = if head.is_some() { w.with_head() } else { w };",
+            replace: "let w = w; // defect: the head's bytes are never counted",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_plan_counts_the_draft_head_only_while_it_is_on",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-plan-promises-resident-experts-with-a-draft-head",
+        symptom: "the app's plan said every expert would be held resident while the draft head was on, but the server serves a load with a head from the pool, so the Resident chip showed a speed the launch did not have",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "&& head.is_none()",
+            replace: "&& true /* defect: the head is not asked */",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_plan_counts_the_draft_head_only_while_it_is_on",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-plan-counts-the-flash-next-card-as-a-draft-head",
+        symptom: "the app's plan counted the draft head when the Flash-Next card said Auto or On, but a converted Qwen4 launch never sends that card, so the server left the head off and could have held every expert resident: the app showed a pool and a smaller context than the Mac would serve",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "fn draft_head_on(cfg: &PersistentConfig) -> bool {",
+            replace: "fn draft_head_on(cfg: &PersistentConfig) -> bool { if cfg.flash_next.draft_head != crate::config::FlashNextDraftHead::Off { return true; } /* defect: the card counts */",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_plan_counts_the_draft_head_only_while_it_is_on",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-launch-caps-a-resident-plan-at-the-allowance",
+        symptom: "with Expert memory on Resident and an allowance below what holding every expert needs, the app's plan said every expert is held beyond the allowance, but the launch sent the allowance as LUMEN_MEMORY_LIMIT_GB, which the runner plans within as a hard cap: the server fell back to a pool, at about half the speed the plan showed, with no warning",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/server.rs",
+            find: "&& !resident_beyond_allowance(cfg, qwen4, device)",
+            replace: "&& !(false /* defect: the allowance is always sent */)",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_budget_counts_only_resident_weights_and_drives_launch",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-experts-held-resident-with-half-a-pool",
+        symptom: "the runner held every expert resident whenever the pool covered half of them, so a Mac with room for part of the experts loaded all 18 GB and ran out of memory instead of serving the rest from the SSD",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: "resident_experts::get() && !copy && !draft_head && all_experts > 0 && pool >= all_experts",
+            replace: "resident_experts::get() && !copy && !draft_head && all_experts > 0 && pool + all_experts / 2 >= all_experts // defect: half the experts are enough",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::every_expert_is_held_resident_only_when_the_pool_covers_them_all_and_nothing_needs_it",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-experts-held-resident-beside-a-low-bit-copy",
+        symptom: "the runner held the checkpoint's experts resident when a low-bit expert copy was asked for, so the copy that lives in the pool was never read and the replies were the checkpoint's, not the copy's",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: "resident_experts::get() && !copy && !draft_head",
+            replace: "resident_experts::get() && !draft_head // defect: a copy is held resident",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::every_expert_is_held_resident_only_when_the_pool_covers_them_all_and_nothing_needs_it",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-experts-held-resident-beside-the-draft-head",
+        symptom: "the runner held every expert resident with the draft head on, so the head's experts, which are served through the pool, were not there and its drafts read nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: "resident_experts::get() && !copy && !draft_head",
+            replace: "resident_experts::get() && !copy // defect: the draft head is ignored",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::every_expert_is_held_resident_only_when_the_pool_covers_them_all_and_nothing_needs_it",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-expert-bytes-wrap-on-a-hostile-config",
+        symptom: "the size of every routed expert was an unchecked product of counts read from a downloaded config.json, so an absurd count wrapped to a small figure that a pool covers and the runner tried to hold resident",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/config.rs",
+            find: ".saturating_mul(self.num_experts as u64)",
+            replace: ".wrapping_mul(self.num_experts as u64) // defect: the product wraps",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::the_converted_qwen4_35b_a3b_holds_18_1_gb_of_routed_experts",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-pool-size-truncates-instead-of-rounding",
+        symptom: "a pool size written to the byte (the desktop app's `{:.9}` GB) was read back by truncating the product, which lands one byte short for about 1 size in 60, so a pool of exactly every expert was served from the pool and never held resident",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: "Ok(Some((value * per_unit).round() as u64))",
+            replace: "Ok(Some((value * per_unit) as u64)) // defect: truncated, one byte short",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::a_pool_written_to_the_byte_is_read_back_to_the_byte",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-early-eval-ignores-its-flag",
+        symptom: "LUMEN_QWEN4_EARLY_EVAL=0 still handed a resident step to the GPU in slices, so the whole-step order could not be restored to compare against or to fall back on",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "let slices = early_eval::get()",
+            replace: "let slices = true /* defect: the flag is not read */",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::tests::a_resident_step_handed_over_in_slices_gives_the_whole_step_logits",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-early-eval-never-hands-a-slice-over",
+        symptom: "a resident decode step was built whole and evaluated at the end although the flag was on, so the GPU idled for the whole host build of 40 layers and the flag measured as nothing",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "let slices = early_eval::get()",
+            replace: "let slices = false /* defect: no slice is ever handed over */",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::tests::a_resident_step_handed_over_in_slices_gives_the_whole_step_logits",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-early-eval-slices-a-prefill-piece",
+        symptom: "a prefill piece was handed to the GPU in slices as well as a decode step, so a long prompt's graph was cut into command buffers it does not need and the slice count no longer meant one decode step",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "&& ids.len() == 1",
+            replace: "/* defect: a prefill piece is sliced too */",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::tests::a_resident_step_handed_over_in_slices_gives_the_whole_step_logits",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-early-eval-slices-a-pool-step",
+        symptom: "a step with the experts offloaded to a pool was handed over in slices as well, on top of the per-layer submission it already makes",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "&& self.expert_source().is_none()",
+            replace: "/* defect: a pool step is sliced too */",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::tests::a_resident_step_handed_over_in_slices_gives_the_whole_step_logits",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-early-eval-slices-every-layer",
+        symptom: "the resident step was handed to the GPU after every layer instead of after the second and every fourth, which is a command buffer per layer and the slowdown MLX's own limit was set to avoid",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "const EARLY_EVERY: usize = 4;",
+            replace: "const EARLY_EVERY: usize = 1; // defect: a slice after every layer",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::tests::a_resident_step_is_handed_over_after_the_second_layer_and_every_fourth",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-shared-expert-ahead-ignores-its-flag",
+        symptom: "LUMEN_QWEN4_SHARED_AHEAD=0 still submitted every layer's shared expert on its own, so the plain order of the pool path could not be restored",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "let shared_early = shared_ahead::get();",
+            replace: "let shared_early = true; // defect: the flag is not read",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::tests::the_shared_expert_submitted_ahead_gives_the_plain_paths_logits",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-command-buffer-limit-overrides-the-operator",
+        symptom: "the runner wrote MLX_MAX_OPS_PER_BUFFER over a value the operator had set, so a limit chosen for a measurement or a different GPU was silently replaced",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: "(flag && operator.is_none()).then_some(COMMAND_BUFFER_OPS)",
+            replace: "flag.then_some(COMMAND_BUFFER_OPS) // defect: the operator's value is overwritten",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::the_runner_fills_in_the_command_buffer_limit_only_when_the_operator_has_not",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-resident-first-overrides-an-asked-pool",
+        symptom: "a load whose operator asked for a pool smaller than every expert was planned to hold them all anyway, so a pool chosen to leave memory to other apps or to a long prompt was ignored",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: "requested.is_none_or(|asked| asked >= all_experts)",
+            replace: "true /* defect: the operator's smaller pool is overridden */",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::a_mac_whose_working_set_holds_every_expert_plans_for_it_and_no_other_does",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-resident-first-holds-more-than-the-working-set",
+        symptom: "the room beside the trunk and a prompt's reserve was never compared with the experts, so a 24 GB Mac was planned to hold 18 GB of experts and ran out of memory halfway through a prompt",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: "let room = device.saturating_sub(plan.trunk + plan.reserve);",
+            replace: "let room = u64::MAX; /* defect: the working set is not consulted */",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::a_mac_whose_working_set_holds_every_expert_plans_for_it_and_no_other_does",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-hc-norm-kernel-adds-the-squares-backwards",
+        symptom: "the hyper-connection norm kernel summed a thread's four squares from the last to the first, where rms_norm sums them first to last, so the mean square, and every stream after it, was a few float32 steps from the composed ops'",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/hyper.rs",
+            find: "        t[i] = live ? h[at + i] : 0.0f;\n        acc += t[i] * t[i];\n    }",
+            replace: "        t[i] = live ? h[at + i] : 0.0f;\n    }\n    for (int i = N - 1; i >= 0; i--) { // defect: squares added last to first\n        acc += t[i] * t[i];\n    }",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::hyper::tests::the_mix_kernels_equal_the_composed_ops_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-hc-matvec-adds-the-products-in-pairs",
+        symptom: "the 8-value matvec lane of the hyper-connection kernels added its four products as two pairs, where MLX's qmv adds them one after another, so the low-rank mix and the inject scale were a few float32 steps from the composed ops'",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/hyper.rs",
+            find: "            (x_thread[4 * i] * (ws[i] & 0x000f) +\n             x_thread[4 * i + 1] * (ws[i] & 0x00f0) +\n             x_thread[4 * i + 2] * (ws[i] & 0x0f00) +\n             x_thread[4 * i + 3] * (ws[i] & 0xf000));",
+            replace: "            ((x_thread[4 * i] * (ws[i] & 0x000f) + // defect: products added in pairs\n             x_thread[4 * i + 1] * (ws[i] & 0x00f0)) +\n             (x_thread[4 * i + 2] * (ws[i] & 0x0f00) +\n             x_thread[4 * i + 3] * (ws[i] & 0xf000)));",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::hyper::tests::the_mix_kernels_equal_the_composed_ops_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-hc-down-kernel-is-a-sigmoid-not-a-silu",
+        symptom: "the hyper-connection down kernel wrote sigmoid(y / hc) for the low-rank activation instead of silu, dropping the factor of the value itself, so the mix of every stream used the wrong gate",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/hyper.rs",
+            find: "act[rowi * LOW + rg * 4 + r] = t * mlx_sigmoid(t);",
+            replace: "act[rowi * LOW + rg * 4 + r] = mlx_sigmoid(t); // defect: a sigmoid, not a silu",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::hyper::tests::the_mix_kernels_equal_the_composed_ops_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-hc-inject-kernel-drops-the-factor-of-two",
+        symptom: "the hyper-connection kernel wrote sigmoid(y / hc) for the write-back scale of each stream, where the composed ops write twice that, so every block's output joined the streams at half its weight",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/hyper.rs",
+            find: "inj[rowi * HC + r] = 2.0f * mlx_sigmoid(y / float(HC));",
+            replace: "inj[rowi * HC + r] = mlx_sigmoid(y / float(HC)); // defect: no factor of two",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::hyper::tests::the_mix_kernels_equal_the_composed_ops_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-hc-inject-kernel-reads-eight-values-a-lane",
+        symptom: "the hyper-connection down kernel summed the inject rows eight values a lane in blocks of 256, the order MLX ran a matvec of fewer than eight rows in before v0.32.5, where it now runs `qmv_fast` (sixteen a lane, blocks of 512) when the width is a multiple of 512, so the write-back scales differed from the composed ops' in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/hyper.rs",
+            find: "        constexpr int BLOCKS = K / 512;\n        float acc[HC];\n        for (int r = 0; r < HC; ++r) {\n            acc[r] = 0.0f;\n        }\n        for (int blk = 0; blk < BLOCKS; ++blk) {\n            float xt[16];\n            const float sum = load_vector_f32(xr + blk * 512 + lane * 16, xt);\n            const int scale_at = blk * 8 + lane / 4;\n            for (int r = 0; r < HC; ++r) {\n                const device uint16_t* pw = (const device uint16_t*)(iw + (size_t)r * WPR + blk * 64 + lane * 2);\n                acc[r] += qdot4(pw, xt, iscale[(size_t)r * G + scale_at], ibias[(size_t)r * G + scale_at], sum);\n            }\n        }",
+            replace: "        constexpr int BLOCKS = K / 256; // defect: qmv's eight values a lane, as MLX ran it before v0.32.5\n        float acc[HC];\n        for (int r = 0; r < HC; ++r) {\n            acc[r] = 0.0f;\n        }\n        for (int blk = 0; blk < BLOCKS; ++blk) {\n            float xt[8];\n            const float sum = load_vector8(xr + blk * 256 + lane * 8, xt);\n            const int scale_at = blk * 4 + lane / 8;\n            for (int r = 0; r < HC; ++r) {\n                const device uint16_t* pw = (const device uint16_t*)(iw + (size_t)r * WPR + blk * 32 + lane);\n                acc[r] += qdot8(pw, xt, iscale[(size_t)r * G + scale_at], ibias[(size_t)r * G + scale_at], sum);\n            }\n        }",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::hyper::tests::the_mix_kernels_equal_the_composed_ops_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-hc-up-kernel-sums-the-streams-backwards",
+        symptom: "the hyper-connection up kernel added the weighted streams from the last to the first, where the composed ops' sum runs first to last, so the mixed block input was a few float32 steps from theirs",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/hyper.rs",
+            find: "for (int h = 0; h < HC; ++h) {\n            const float y = simd_sum(acc[h]);",
+            replace: "for (int h = HC - 1; h >= 0; --h) { // defect: streams summed last to first\n            const float y = simd_sum(acc[h]);",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::hyper::tests::the_mix_kernels_equal_the_composed_ops_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-hc-up-kernel-sums-where-the-ops-take-the-mean",
+        symptom: "the hyper-connection up kernel returned the sum of the weighted streams without the mean's 1 / hc, so the block input was hc times too large",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/hyper.rs",
+            find: "mixed[(size_t)rowi * D + j] = total * (1.0f / float(HC));",
+            replace: "mixed[(size_t)rowi * D + j] = total; // defect: a sum, not a mean",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::hyper::tests::the_mix_kernels_equal_the_composed_ops_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-hc-kernels-take-a-state-of-more-than-one-row",
+        symptom: "the hyper-connection kernels were handed a prefill chunk, or a verify block while `decode_qmv_rows` was off, which MLX runs as a different matvec than the one the kernels transcribe, so the rows differed from the composed ops in the last bits or past the fourth were never written",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/hyper.rs",
+            find: "let rows_ok = rows == 1 || ((2..=MAX_ROWS).contains(&rows) && decode_qmv_rows::get());",
+            replace: "let rows_ok = rows >= 1; // defect: any number of rows",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::hyper::tests::what_the_kernels_do_not_read_is_declined",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-hc-kernels-read-scales-of-any-type",
+        symptom: "the hyper-connection kernels were handed a projection whose scales are bfloat16, which MLX reads through a cast the kernels do not model, so a checkpoint loaded without the widened scales drifted from the composed ops",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/kernel.rs",
+            find: "&& l.scales.dtype() == Dtype::Float32",
+            replace: "&& l.scales.shape().len() == 2 // defect: scales of any type",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::hyper::tests::what_the_kernels_do_not_read_is_declined",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-hc-kernels-ignore-their-flag",
+        symptom: "LUMEN_QWEN4_HC_KERNELS=0 left the hyper-connection kernels running, so the composed ops could not be restored to compare against or to fall back on",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/hyper.rs",
+            find: "    if !hc_kernels::get() {\n        return Ok(None);\n    }",
+            replace: "    if false { // defect: the flag is not read\n        return Ok(None);\n    }",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::hyper::tests::what_the_kernels_do_not_read_is_declined",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-norm-adds-the-squares-backwards",
+        symptom: "the q/k norm of the gated-delta kernel added a lane's four squares from the last to the first, where MLX's `sum` adds them first to last, so a head's norm differed from the composed ops in the last bit for most heads and the layer's output and recurrent state drifted",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: "const float v = sh[d * 4u + i];",
+            replace: "const float v = sh[d * 4u + (3u - i)]; // defect: the squares are added last to first",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::the_mixer_kernels_equal_the_composed_ops_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-conv-adds-the-new-row-first",
+        symptom: "the gated-delta kernel's convolution added the window's taps from the newest to the oldest, where MLX adds them in order, so a channel's window sum differed in the last bit and every norm, gate and the recurrent state after it drifted",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: "    for (uint k = 0u; k < (uint)TAPS; ++k) {\n        const uint at = ri + k;\n",
+            replace: "    for (uint kk = 0u; kk < (uint)TAPS; ++kk) { // defect: the newest tap first\n        const uint k = (uint)TAPS - 1u - kk;\n        const uint at = ri + k;\n",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::the_mixer_kernels_equal_the_composed_ops_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-q-forgets-its-scale",
+        symptom: "the gated-delta kernel wrote q without the 1/sqrt(head width) the composed path multiplies it by, so every recurrence read a query 11 times too large",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: "out_q[(ri * NK + head) * dn + d] = y * qscale[0];",
+            replace: "out_q[(ri * NK + head) * dn + d] = y; // defect: q is not scaled",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::the_mixer_kernels_equal_the_composed_ops_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-gate-uses-a-textbook-sigmoid",
+        symptom: "the gated-delta output gate took `1 / (1 + exp(-z))` with the fast `exp`, where MLX's sigmoid is `1 / (1 + precise::exp(|z|))` mirrored for negative inputs, so the gate differed from the composed ops in the last bit for a share of the values",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: "gated[at + i] = normed * mlx_sigmoid(proj[zat + i]);",
+            replace: "gated[at + i] = normed * (1.0f / (1.0f + metal::fast::exp(-proj[zat + i]))); // defect: not MLX's sigmoid",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::the_mixer_kernels_equal_the_composed_ops_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-inproj-swaps-the-b-and-a-rows",
+        symptom: "the gated-delta in-projection kernel read the `b` rows from the `a` weights and the reverse, so the beta gate and the decay were computed from each other's projections",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: "wp = bw; sc = bsc; bi = bbi; base = row0 - NQ - NZ;",
+            replace: "wp = aw; sc = asc; bi = abi; base = row0 - NQ - NZ; // defect: b rows read from the a weights",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::the_mixer_kernels_equal_the_composed_ops_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-inproj-rows-read-the-first-activation",
+        symptom: "the gated-delta in-projection kernel, which dots every weight block with all the rows of a verify pass, loaded the first row's activation for each of them, so the second row's projections (its gates, convolution input and output gate) were its predecessor's",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: "sum[v] = load_vector_f32(x + (size_t)v * K + blk * 512 + lane * 16, xt[v]);",
+            replace: "sum[v] = load_vector_f32(x + blk * 512 + lane * 16, xt[v]); // defect: every row reads the first row's activation",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::a_verify_pass_equals_the_composed_ops_and_each_row_its_own_step",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-inproj-rows-write-over-each-other",
+        symptom: "the gated-delta in-projection kernel wrote every row's projections to the first row's slot, so the second row of a verify pass was read from an output nobody wrote",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: "proj[(size_t)v * PROJ + row0 + r] = y;",
+            replace: "proj[row0 + r] = y; // defect: every row writes the first row's slot",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::a_verify_pass_equals_the_composed_ops_and_each_row_its_own_step",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-first-state-is-the-last",
+        symptom: "the gated-delta kernel that runs a verify block's two rows in one launch wrote the state after the last row where the state after the first belongs, so a rejected draft rolled the layer back to a state that had already taken the draft",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_ssm.rs",
+            find: "if (t == 0) {",
+            replace: "if (t == T - 1) { // defect: the first state is the last",
+        }],
+        guards: &[mlx(
+            "native_ssm::capture_kernel_tests::the_first_position_kernel_equals_two_plain_launches",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-rollback-state-is-the-final-state",
+        symptom: "a verify block's gated-delta layer handed back its final state as the state after the first row, so the state a rejected draft rolls back to had taken the draft",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: "(y, state, Some(first))",
+            replace: "(y, state.clone(), Some(state)) // defect: the rollback state is the final state",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::a_verify_pass_equals_the_composed_ops_and_each_row_its_own_step",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-shared-expert-takes-a-verify-block-whole",
+        symptom: "the shared expert multiplied a verify block's rows in one matmul, which MLX runs as another kernel than a decode step's, so each row's shared-expert output differed from that row's own step in the low bits, the second row's text diverged from plain decoding, and MTP's greedy text was not the plain text",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe.rs",
+            find: "let rows = gate_block_rows(w, x);",
+            replace: "let rows: Option<i32> = None; // defect: the block's rows are not asked",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::a_verify_block_runs_the_shared_expert_as_each_row_alone",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-shared-expert-gate-takes-a-verify-block-whole",
+        symptom: "the shared expert's gate projected a verify block's rows in one matmul, so the sigmoid that scales the shared expert differed from each row's own step in the low bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe.rs",
+            find: "project_gate_block(x, &w.shared_gate, rows)",
+            replace: "project_gate_block(x, &w.shared_gate, None /* defect: the gate takes the block whole */)",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::a_verify_block_runs_the_shared_expert_as_each_row_alone",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-shared-expert-down-takes-a-verify-block-whole",
+        symptom: "the shared expert's down projection took a verify block's rows in one matmul, so its output differed from each row's own step in the low bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe.rs",
+            find: "linear_block(&activated, &down_proj, rows)",
+            replace: "linear_block(&activated, &down_proj, None /* defect: the down projection takes the block whole */)",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::a_verify_block_runs_the_shared_expert_as_each_row_alone",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-shared-expert-gate-and-up-swap-in-one-launch",
+        symptom: "the launch that projects the shared expert's gate and up together handed them back swapped, so silu was applied to the up projection and a verify block's shared expert was another function",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe.rs",
+            find: "let [gate, up]: [Array; 2] = outputs",
+            replace: "let [up, gate]: [Array; 2] /* defect: the outputs are swapped */ = outputs",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::a_verify_block_runs_the_shared_expert_as_each_row_alone",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-verify-block-attends-whole",
+        symptom: "a verify block's two query rows attended as one block, which MLX runs with another kernel than a decode step's one query where the key count crosses 1,024 or 8,193, so the round that crossed left a state the plain loop would not and a near-tied token went the other way later in the text",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "if each_row_alone && rows == VERIFY_ROWS_I32 {",
+            replace: "if false /* defect: the block attends whole */ && each_row_alone && rows == VERIFY_ROWS_I32 {",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::attention_block_tests::two_query_rows_attend_as_each_row_alone_at_every_key_length",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-verify-row-zero-attends-the-key-after-it",
+        symptom: "a verify block's first row attended over the block's whole key range instead of the keys up to itself, so it saw one key more than the decode step it stands in for and its attention differed",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "let keys = kv - (VERIFY_ROWS_I32 - 1 - r);",
+            replace: "let keys = kv; /* defect: every row sees every key */",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::attention_block_tests::two_query_rows_attend_as_each_row_alone_at_every_key_length",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-host-argmax-takes-the-last-of-equal-maxima",
+        symptom: "a speculative round picked the highest-index token where the best logits are equal, while a plain step's GPU argmax picks the lowest, so a draft that was accepted could emit a different token than plain decoding and the text diverged at the first near-tie",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: "        .enumerate()\n        .rev()\n        .max_by(|a, b| a.1.total_cmp(b.1))",
+            replace: "        .enumerate()\n        .max_by(|a, b| a.1.total_cmp(b.1))",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::the_host_argmax_names_the_token_the_gpu_argmax_names_where_the_best_are_equal",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-kernels-take-more-than-one-row",
+        symptom: "the gated-delta kernels were handed a prefill chunk of several rows, a verify block of three or more, or a verify pass while `decode_qmv_rows` was off, which they ran as one verify pass, so rows past the second were dropped from the layer or differed from the composed ops in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: "let rows_ok = rows == 1 || (rows == VERIFY_ROWS && verify && decode_qmv_rows::get());",
+            replace: "let rows_ok = rows >= 1; // defect: any number of rows",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::what_the_kernels_do_not_read_is_declined",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-kernels-take-a-state-of-another-shape",
+        symptom: "the gated-delta kernels were handed a recurrent state that is not [1, heads, width, width], which the recurrence kernel reads at its own strides, so a state restored from another layout silently read the wrong rows",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: ".is_none_or(|s| s.dtype() == Dtype::Float32 && s.shape() == [1, d.nv, d.dv, d.dk]);",
+            replace: ".is_none_or(|s| s.dtype() == Dtype::Float32); // defect: a state of any shape",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::what_the_kernels_do_not_read_is_declined",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-kernels-ignore-their-flag",
+        symptom: "LUMEN_QWEN4_GDN_KERNELS=0 left the gated-delta kernels running, so the composed ops could not be restored to compare against or to fall back on",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: "    if !gdn_kernels::get() {\n        return Ok(None);\n    }",
+            replace: "    if false { // defect: the flag is not read\n        return Ok(None);\n    }",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::what_the_kernels_do_not_read_is_declined",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-router-kernels-take-a-bf16-activation",
+        symptom: "a bf16 activation went through the router kernels, which read it as f32 and give f32 logits, where the composed gate matvec gives bf16 logits and a softmax in bf16, so the experts and scores differed from the graph's",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe_decode.rs",
+            find: "    if !fused_router::get() || x.dtype() != Dtype::Float32 || hidden % 512 != 0 {",
+            replace: "    if !fused_router::get() || hidden % 512 != 0 { // defect: any dtype is served",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::the_router_kernels_decline_what_they_do_not_reproduce",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-router-kernels-ignore-the-router-flag",
+        symptom: "LUMEN_NATIVE_FUSED_MOE_ROUTER=0 left the router kernels running on a layer that opts in, so the composed routing graph could not be restored to compare against or to fall back on",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe_decode.rs",
+            find: "    if !fused_router::get() || x.dtype() != Dtype::Float32 || hidden % 512 != 0 {",
+            replace: "    if x.dtype() != Dtype::Float32 || hidden % 512 != 0 { // defect: the flag is not read",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::the_router_kernels_decline_what_they_do_not_reproduce",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-router-select-lists-the-experts-best-first",
+        symptom: "the router select stored the experts in descending order of probability, where MLX's sort lists them ascending (the last is the best), so the routed experts' sums were added in another order and the ids no longer matched the graph's",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe_decode.rs",
+            find: "                        inds[7 - r] = top_i;",
+            replace: "                        inds[r] = top_i; // defect: best first",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::the_router_kernels_give_the_composed_routing_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-router-select-renormalises-from-the-largest",
+        symptom: "the router select added the eight probabilities from the largest, where MLX's sum starts from the smallest of the ascending list, so the normaliser, and with it every score, differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe_decode.rs",
+            find: "                    denom = largest[7 - j] + denom;",
+            replace: "                    denom = largest[j] + denom; // defect: largest first",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::the_router_kernels_give_the_composed_routing_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-router-gate-block-through-the-matmul",
+        symptom: "the composed router projected a verify block through MLX's matmul over all its rows, a different kernel from a decode step's matvec, so the second row's logits, and with them its scores, differed in the low bits from the step it stands in for, while the router kernels gave the step's",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe.rs",
+            find: "            && let Some(rows) = gate_block_rows(w, x)\n",
+            replace: "            && let Some(rows) = gate_block_rows(w, x).filter(|rows| *rows > 4096) // defect: the block goes through the matmul\n",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::a_verify_block_routes_as_each_row_alone_and_as_the_composed_block",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-router-logits-every-row-reads-the-first",
+        symptom: "the router logits kernel gave every row of a verify block the first row's activation, so the second token of a verify routed to the experts of the first",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe_decode.rs",
+            find: "    const device float* x = x_rows + (size_t)thread_position_in_grid.z * H;",
+            replace: "    const device float* x = x_rows; // defect: every row reads row 0",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::a_verify_block_routes_as_each_row_alone_and_as_the_composed_block",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-router-select-rows-share-one-routing",
+        symptom: "the router select of a verify block wrote every row's expert ids to the same eight slots, so the first row was routed to the experts the second row chose and the second row's ids came back empty",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe_decode.rs",
+            find: "    device uint32_t* inds = inds_rows + ri * 8;",
+            replace: "    device uint32_t* inds = inds_rows; // defect: the rows share one routing",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::a_verify_block_routes_as_each_row_alone_and_as_the_composed_block",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-pool-keeps-the-bytes-of-the-head-held-beside-it",
+        symptom: "the expert pool kept its whole budget when the draft head's experts were held in memory beside it, so a pool sized to the free memory ran the machine out of it by the head's 0.45 GB",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "        .then(|| budget - head_bytes)",
+            replace: "        .then(|| budget) // defect: the pool does not give the head's bytes up",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::tests::a_pool_gives_up_the_heads_experts_only_when_it_can_spare_them",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-head-held-beside-a-pool-too-small-to-spare-it",
+        symptom: "the draft head's experts were held beside an expert pool of any size, so on a small pool the head took a fifth of it from the trunk, whose experts then missed and were read from the SSD",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "budget / HEAD_RESIDENT_POOL_SHARE >= head_bytes",
+            replace: "budget >= head_bytes /* defect: any pool spares them */",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::tests::a_pool_gives_up_the_heads_experts_only_when_it_can_spare_them",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-kernels-take-32-key-heads",
+        symptom: "the gated-delta kernels took a layer of 32 or more key heads, whose q/k norms MLX reduces with `row_reduce_simple` (v0.32.5, from 32 rows) in another order of sums than the `row_reduce_looped` the kernels copy, so the normalised q and k differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: "        && (1..32).contains(&d.nk)\n",
+            replace: "        && d.nk > 0 // defect: 32 key heads are served\n",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::what_the_kernels_do_not_read_is_declined",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-gdn-kernels-take-other-convolution-widths",
+        symptom: "the gated-delta kernels took a convolution of any width from two taps, where only the four-tap window was compared with MLX's depthwise convolution, so a checkpoint with another width ran kernels whose bits nobody had checked",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/gdn.rs",
+            find: "        && d.taps == 4\n",
+            replace: "        && d.taps >= 2 // defect: any width is served\n",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::gdn::tests::what_the_kernels_do_not_read_is_declined",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-hc-kernels-take-two-streams",
+        symptom: "the hyper-connection kernels took any power-of-two stream count below eight, where only four streams were compared with MLX's mean and matvecs, so a checkpoint with two streams ran kernels whose bits nobody had checked",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/hyper.rs",
+            find: "    let shape_ok = hcn == 4\n",
+            replace: "    let shape_ok = hcn > 0 && hcn < 8 && (hcn as u32).is_power_of_two() // defect: any stream count\n",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::hyper::tests::other_stream_counts_and_low_ranks_are_declined",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-hc-kernels-take-other-low-ranks",
+        symptom: "the hyper-connection kernels took any low rank that is a multiple of 256 and not of 512, where only 256 was compared with MLX's `qmv`, so a checkpoint with a low rank of 768 ran kernels whose bits nobody had checked",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model/hyper.rs",
+            find: "        && low == 256\n",
+            replace: "        && low % 8 == 0 && low % 256 == 0 && low % 512 != 0 // defect: any low rank\n",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::model::hyper::tests::other_stream_counts_and_low_ranks_are_declined",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "inkling2-vision-tower-runs-in-float32",
-        symptom: "the vision tower's adapter used mlx-rs's `nn::gelu`, which writes its constants as float32 arrays and so turns a bfloat16 activation into float32: on the checkpoint's bfloat16 weights the whole tower ran in float32 after the first MLP, the features came out `Float32` and sat farther from the reference's bfloat16 run (cosine 0.99974 against 0.99988); a float32 replica cannot see it",
+        symptom: "the vision tower's gelu wrote its constants as float32 arrays (mlx-rs's `nn::gelu` did until 0.34), which turns a bfloat16 activation into float32: on the checkpoint's bfloat16 weights the whole tower ran in float32 after the first MLP, the features came out `Float32` and sat farther from the reference's bfloat16 run (cosine 0.99974 against 0.99988); a float32 replica cannot see it",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/inkling2/vision.rs",
-            find: "Ok(mlx_rs::ops::matmul(gelu(&projected)?, &self.proj_out_t)?)",
-            replace: "Ok(mlx_rs::ops::matmul(mlx_rs::nn::gelu(&projected)?, &self.proj_out_t)?) // defect: promotes bfloat16",
+            find: "let constant = |v: f32| -> Result<Array> { Ok(Array::from_f32(v).as_dtype(dtype)?) };",
+            replace: "let constant = |v: f32| -> Result<Array> { let _ = dtype; Ok(Array::from_f32(v)) }; // defect: float32 constants promote bfloat16",
         }],
         guards: &[mlx(
             "inkling2::vision_tests::a_bfloat16_tower_stays_bfloat16_to_the_end",
@@ -3450,9 +4296,9 @@ static DEFECTS: &[Defect] = &[
         name: "inkling2-reply-ignores-the-context-room",
         symptom: "a reply was bounded by what the client asked for and nothing else, and a `max_tokens` of 0 (the server's \"until the model ends its turn\") was an empty reply: a long reply grew the caches past the context the model has, and an unbounded setting answered with nothing",
         revert: &[Mutation {
-            path: "crates/lumen-mlx/src/inkling2/backend.rs",
-            find: "let room = max_context.saturating_sub(prompt_len);",
-            replace: "let room = { let _ = (max_context, prompt_len); usize::MAX }; // defect: the context's room is not counted",
+            path: "crates/lumen-core/src/context.rs",
+            find: "let room = self.0.saturating_sub(prompt);",
+            replace: "let room = { let _ = (self.0, prompt); usize::MAX }; // defect: the context's room is not counted",
         }],
         guards: &[mlx(
             "inkling2::backend::tests::a_reply_is_bounded_by_what_the_context_has_room_for_and_zero_is_that_room",
@@ -4765,6 +5611,69 @@ static DEFECTS: &[Defect] = &[
         }],
         guards: &[mlx(
             "inkling2::loop_kernel::tests::the_down_kernel_leaves_the_other_shapes_to_the_matmul",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "native-qmv-bf16-quad-sums-in-bf16",
+        symptom: "the bf16 activation helper of the routed-expert matvec kernels added each group of four activations with a bf16 rounding after every add, where MLX's `load_vector` has summed them in f32 since v0.32.5 (#4516), so the correction term, and with it the expert's output, differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_qmv.rs",
+            find: "        sum += a + b + c + d;",
+            replace: "        sum += RB(RB(RB(a + b) + c) + d); // defect: each add rounded to bf16",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::the_expert_kernels_equal_the_composed_experts_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "moe-decode-shared-gate-runs-as-qmv",
+        symptom: "the shared expert's gate was read four values a lane in blocks of 128, the order MLX ran a one-row matvec in before v0.32.5, where it now runs `qmv_fast` (eight a lane, blocks of 256) for a width that `qmv_fast` takes, so the gate's logit differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_moe_decode.rs",
+            find: "        constexpr int BLOCKS = H / 256;\n        const device uint8_t* wr = (const device uint8_t*)sw;\n        for (int blk = 0; blk < BLOCKS; ++blk) {\n            float x_thread[8];\n            const float sum = load_vector8<8>(x + blk * 256 + lane * 8, x_thread);\n            const int scale_at = blk * 4 + lane / 8;\n            const float s = ss[scale_at];\n            const float b = sb[scale_at];\n            result += qdot8<8>(wr + blk * 256 + lane * 8, x_thread, s, b, sum);",
+            replace: "        constexpr int BLOCKS = H / 128; // defect: qmv, not qmv_fast\n        const device uint8_t* wr = (const device uint8_t*)sw;\n        for (int blk = 0; blk < BLOCKS; ++blk) {\n            float x_thread[4];\n            const float sum = load_vector8<4>(x + blk * 128 + lane * 4, x_thread);\n            const int scale_at = blk * 2 + lane / 16;\n            const float s = ss[scale_at];\n            const float b = sb[scale_at];\n            result += qdot8<4>(wr + blk * 128 + lane * 4, x_thread, s, b, sum);",
+        }],
+        guards: &[mlx(
+            "native_moe_decode::tests::the_router_and_block_equal_the_composed_ones_bit_for_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "native-qmv-serves-the-rows-mlx-runs-as-qmv-mma",
+        symptom: "the quantized matvec kernels took three to sixteen rows of a large layer, which MLX runs as the matrix-fragment `qmv_mma` kernel (v0.32.5), whose sums are in another order than any matvec's, so a pass of a few rows differed from MLX's own op in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/native_qmv.rs",
+            find: "            || self.runs_qmv_mma(vectors, inputs, outputs)\n",
+            replace: "            || (false && self.runs_qmv_mma(vectors, inputs, outputs)) // defect: qmv_mma rows are served\n",
+        }],
+        guards: &[mlx("native_qmv::tests::the_gpu_rule_is_mlx_dispatch")],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-down-never-splits-the-rows",
+        symptom: "the loop message down kernel added the rows of a narrow product in one simdgroup, where MLX's gemv_t (v0.32.5) splits them four ways from 256 inputs when the product would launch fewer than 128 simdgroups, so the first matmul's product differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "    if inputs >= 256 && outputs < 1024 && simdgroups < 128 {",
+            replace: "    if false && inputs >= 256 && outputs < 1024 && simdgroups < 128 { // defect: the rows are never split",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_down_kernel_is_the_matmul_to_the_bit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "inkling2-loop-kernel-gate-takes-a-product-mlx-splits-four-ways",
+        symptom: "the loop message gate kernel took a rank of 256 or more for a narrow hidden width, where MLX's gemv_t splits the rows four ways (v0.32.5) and adds in an order the kernel does not, so the gain differed in the last bits",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/inkling2/loop_kernel.rs",
+            find: "    if rank >= 256 && hidden < 512 {\n        return false;\n    }\n",
+            replace: "    if false && rank >= 256 && hidden < 512 { // defect: the split product is served\n        return false;\n    }\n",
+        }],
+        guards: &[mlx(
+            "inkling2::loop_kernel::tests::the_gate_kernel_leaves_the_other_shapes_to_the_three_launches",
         )],
         ..PLAIN
     },
@@ -6270,8 +7179,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "the sink column of the explicit-scores attention was a zero logit instead of the layer's own, so the sink took the wrong share of every softmax over a quantized global cache",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/inkling2/quant_attention.rs",
-            find: "concatenate_axis(&[sink_logit, &scores], -1)?;",
-            replace: "concatenate_axis(&[&mlx_rs::ops::zeros_like(sink_logit)?, &scores], -1)?; // defect: sink logit lost",
+            find: "concatenate(&[sink_logit, &scores], -1)?;",
+            replace: "concatenate(&[&mlx_rs::ops::zeros_like(sink_logit)?, &scores], -1)?; // defect: sink logit lost",
         }],
         guards: &[mlx(
             "inkling2::quant_attention::tests::the_sink_takes_its_share_of_the_softmax",
@@ -6425,8 +7334,8 @@ static DEFECTS: &[Defect] = &[
         symptom: "an mlx-vlm checkpoint keeps the gate and up experts apart; the loader reads one `w13` whose rows alternate gate, up, gate, up. Joined one half after the other, every expert multiplied the wrong rows: the model loaded and produced words with no sense",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/inkling2/layout.rs",
-            find: "let stacked = mlx_rs::ops::stack_axis(&[a, b], rows_axis + 1)?;",
-            replace: "let stacked = mlx_rs::ops::concatenate_axis(&[a, b], rows_axis)?; // defect: one half after the other",
+            find: "let stacked = mlx_rs::ops::stack(&[a, b], rows_axis + 1)?;",
+            replace: "let stacked = mlx_rs::ops::concatenate(&[a, b], rows_axis)?; // defect: one half after the other",
         }],
         guards: &[
             mlx("inkling2::layout::tests::interleaving_puts_a_row_of_each_half_in_turn"),

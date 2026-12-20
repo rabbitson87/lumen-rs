@@ -356,6 +356,27 @@ pub struct ContextConfig {
     /// "unbounded — generate until EOS / stop / context budget".
     #[serde(default = "default_default_max_tokens")]
     pub default_max_tokens: u32,
+    /// Where the Qwen4 text model keeps its routed experts → `LUMEN_QWEN4_RESIDENT_EXPERTS`.
+    /// Read only for that model; the others have no expert pool.
+    #[serde(default)]
+    pub expert_memory: ExpertMemory,
+}
+
+/// Where the converted Qwen4 model's routed experts (18.1 GB of its 29 GB) live while the server
+/// runs. The pool's size cannot change while the server runs, so this is chosen at launch. The
+/// two have the same output; they trade speed against memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExpertMemory {
+    /// Every expert in memory, even when other apps hold it (the system compresses or swaps
+    /// them, once, at load): about twice the speed, 71-73 against 33-35 tok/s measured on a
+    /// 36 GB M3 Max. The server's own default, so nothing is sent. A Mac whose GPU cannot hold
+    /// every expert serves from a pool as it always did.
+    #[default]
+    Resident,
+    /// A pool of the most-used experts, the rest read from the SSD, sized to the memory free at
+    /// load: leaves the other apps alone and more room for a long prompt.
+    Pool,
 }
 
 fn default_auto_memory() -> bool {
@@ -634,6 +655,7 @@ impl Default for PersistentConfig {
                 sliding: 1024,
                 prefill: 40960,
                 default_max_tokens: 2048,
+                expert_memory: ExpertMemory::Resident,
             },
             advanced: AdvancedConfig {
                 backend_mode: BackendMode::Auto,

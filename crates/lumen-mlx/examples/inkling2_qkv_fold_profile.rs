@@ -60,7 +60,7 @@ fn l2_clip(x: &Array, scale: &Array, threshold: f32) -> std::result::Result<Arra
 
 /// `ops::unit_rms`.
 fn unit_rms(x: &Array, ones: &Array) -> std::result::Result<Array, Exception> {
-    mlx_rs::fast::rms_norm(x, ones, 1e-6)
+    mlx_rs::fast::rms_norm(x, Some(ones), 1e-6)
 }
 
 /// `ops::static_conv`.
@@ -72,7 +72,7 @@ fn static_conv(
 ) -> std::result::Result<(Array, Array), Exception> {
     let xf = x.as_dtype(Dtype::Float32)?;
     let length = xf.shape()[1];
-    let xp = mlx_rs::ops::concatenate_axis(&[state, &xf], 1)?;
+    let xp = mlx_rs::ops::concatenate(&[state, &xf], 1)?;
     let mut out: Option<Array> = None;
     for j in 0..TAPS {
         let wj = w.try_index((.., j))?;

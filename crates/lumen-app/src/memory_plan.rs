@@ -9,14 +9,24 @@ use std::fs;
 
 const GIB: u64 = 1 << 30;
 const CACHE_GB: usize = 2;
+mod qwen4;
 
 #[derive(Debug, Default, Serialize)]
 pub struct MemoryPlan {
+    #[serde(skip)]
+    pub(crate) expert_pool_bytes: Option<u64>,
     pub supports_batch: bool,
     pub output_uses_remaining_context: bool,
     /// A dedicated planner already owns the budget and context at launch.
     pub dedicated: bool,
     pub exceeds_budget: bool,
+    /// Whether the server holds every routed expert in memory (`true`) or serves them from a pool
+    /// (`false`); `None` for a model with no expert pool. The Resident choice lands on `false`
+    /// when the machine's GPU cannot hold them, or when the draft head is on.
+    pub resident_experts: Option<bool>,
+    /// The draft head's weights, counted in the plan because it is on; `None` when it is off or
+    /// not installed. Only a Qwen4 text model has one.
+    pub draft_head_bytes: Option<u64>,
     pub budget_gb: usize,
     pub effective_budget_bytes: u64,
     pub cache_bytes: u64,
@@ -34,6 +44,7 @@ enum Family {
     Qwen35,
     Gemma4,
     Inkling2,
+    Qwen4,
     FlashNext,
 }
 
@@ -406,7 +417,7 @@ pub fn preview(cfg: &PersistentConfig, budget: Option<usize>) -> Option<MemoryPl
     )
 }
 
-fn preview_with_ram(
+pub(crate) fn preview_with_ram(
     cfg: &PersistentConfig,
     budget: Option<usize>,
     device: impl Into<DeviceMemory>,
@@ -437,6 +448,15 @@ fn preview_with_ram(
     let budget = budget
         .or(cfg.server.memory_limit_gb)
         .unwrap_or_else(|| sysinfo::ram_defaults((ram.ram / GIB) as usize).memory_limit_gb);
+    // Flash-Next's plan never read config.json, so a missing or malformed one costs it nothing.
+    let config: Option<Value> = fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    if let Some(config) = &config
+        && models::qwen4_config_layout(config) == Some(models::Qwen4Layout::Converted)
+    {
+        return qwen4::plan(cfg, &dir, &config["text_config"], budget, ram);
+    }
     if flash_next::is_flash_next_id(id) {
         if cfg.env_overrides.contains_key("LUMEN_MOE_EXPERT_CACHE_GB")
             || cfg.env_overrides.contains_key("LUMEN_QWEN35_PREFILL_CHUNK")
@@ -454,7 +474,6 @@ fn preview_with_ram(
         let build = flash_next::Build::of_installed(cfg, &dir);
         return Some(ModelProfile::Streamed(build).preview(cfg, budget, ram));
     }
-    let config: Value = serde_json::from_slice(&fs::read(dir.join("config.json")).ok()?).ok()?;
     // Follow individual HF shard links, never walk other snapshots or count blobs twice.
     let mut disk = 0u64;
     for entry in fs::read_dir(dir).ok()? {
@@ -463,6 +482,7 @@ fn preview_with_ram(
             disk = disk.checked_add(path.metadata().ok()?.len())?;
         }
     }
+    let config = config?;
     let g = geometry(cfg, id, config.get("text_config").unwrap_or(&config), disk)?;
     Some(ModelProfile::Resident(g).preview(cfg, budget, ram))
 }
@@ -506,6 +526,7 @@ fn apply(cfg: &mut PersistentConfig, plan: Option<MemoryPlan>) -> Option<MemoryP
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::{Path, PathBuf};
 
     fn gemma(cfg: &PersistentConfig) -> Geometry {
         let text = json!({
@@ -518,6 +539,250 @@ mod tests {
         geometry(cfg, "test", &text, 10 * GIB).unwrap()
     }
 
+    /// A converted Qwen4 folder of four layers whose experts are one 4 GiB sparse tensor.
+    fn qwen4_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("lumen-4-{name}-{}", std::process::id()));
+        let dir = root.join("local-q4");
+        fs::create_dir_all(&dir).unwrap();
+        let config = json!({
+            "model_type":"qwen4_moe", "language_model_only":true, "lumen_layout":"qwen4_moe_affine_v1",
+            "quantization":{"mode":"affine","bits":4,"group_size":64},
+            "text_config":{"model_type":"qwen4_moe_text","output_gate_type":"sigmoid","eos_token_id":7,
+                "num_hidden_layers":4,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],
+                "num_key_value_heads":2,"head_dim":256,"indexer_head_dim":128,"num_attention_heads":16,
+                "linear_num_value_heads":32,"linear_num_key_heads":16,"linear_key_head_dim":128,
+                "linear_value_head_dim":128,"linear_conv_kernel_dim":4,"max_position_embeddings":1048576}
+        });
+        fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        sparse_safetensors(
+            &dir.join("model.safetensors"),
+            &json!({
+                "language_model.model.embed_tokens.weight":{"dtype":"U32","data_offsets":[0,64]},
+                "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight":{"dtype":"U32","data_offsets":[64,128]},
+                "language_model.lm_head.scales":{"dtype":"BF16","data_offsets":[128,160]},
+                "language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight":{"dtype":"U32","data_offsets":[160,160+4*GIB]}
+            }),
+            160 + 4 * GIB,
+        );
+        (root, dir)
+    }
+
+    /// A safetensors file of `header`'s tensors whose body is `body` sparse bytes, so a bank
+    /// larger than the spare budget costs no disk.
+    fn sparse_safetensors(path: &Path, header: &Value, body: u64) {
+        let header = header.to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.as_bytes());
+        fs::write(path, &bytes).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(bytes.len() as u64 + body)
+            .unwrap();
+    }
+
+    #[test]
+    fn qwen4_budget_counts_only_resident_weights_and_drives_launch() {
+        use crate::server::{ServeKind, launch_env_on};
+        let (root, dir) = qwen4_fixture("plan");
+        let mut cfg = PersistentConfig {
+            models_dir: root.clone(),
+            active_model: Some("local-q4".into()),
+            ..Default::default()
+        };
+        cfg.context.default_max_tokens = 0;
+        cfg.advanced.batched_engine = false;
+        // The pool-first rule below is the Pool choice's; Resident is checked after it.
+        cfg.context.expert_memory = crate::config::ExpertMemory::Pool;
+        let calculate = |c: &PersistentConfig, b| preview_with_ram(c, Some(b), 36 * GIB).unwrap();
+        let p = calculate(&cfg, 8);
+        assert!(p.context_tokens > calculate(&cfg, 7).context_tokens);
+        // The pool comes first: every expert fits at 8 GB, and at 7 GB the pool takes all but the
+        // default prompt's KV (8,192 tokens on a tight Mac), well above its two-layer floor,
+        // where a plan that held the model's whole 1M-token context first would leave it at the
+        // floor.
+        assert_eq!(p.expert_pool_bytes, Some(4 * GIB));
+        let seven = calculate(&cfg, 7);
+        assert_eq!(seven.context_tokens, 8_192);
+        assert!(seven.expert_pool_bytes.unwrap() > 3 * GIB);
+        assert_eq!(p.weights_bytes, 4 * GIB + 64);
+        assert_eq!(p.cache_bytes, 2 * GIB);
+        assert_eq!(p.bytes_per_token, 2 * (2 * 2 * 256 + 128) * 2);
+        assert_eq!(calculate(&cfg, 1).context_tokens, 0);
+        assert!(calculate(&cfg, 6).context_tokens < p.context_tokens);
+        assert_eq!(p.resident_experts, Some(false));
+
+        // Resident, the default, holds every expert whatever the allowance: at 6 GB the pool
+        // choice would have shrunk the pool, and this keeps all 4 GB and the default prompt.
+        let mut resident = cfg.clone();
+        resident.context.expert_memory = crate::config::ExpertMemory::Resident;
+        let held = calculate(&resident, 8);
+        assert_eq!(held.expert_pool_bytes, Some(4 * GIB));
+        assert_eq!(held.resident_experts, Some(true));
+        assert!(!held.exceeds_budget && held.context_tokens > 8_192);
+        let short = calculate(&resident, 6);
+        assert_eq!(short.expert_pool_bytes, Some(4 * GIB));
+        assert_eq!(short.resident_experts, Some(true));
+        assert!(
+            short.exceeds_budget,
+            "it is beyond the allowance, and says so"
+        );
+        assert_eq!(short.context_tokens, 8_192, "the default prompt, not none");
+        assert_eq!(
+            calculate(&resident, 1).context_tokens,
+            0,
+            "an allowance below the trunk and the cache is still refused"
+        );
+        // A Mac whose GPU cannot hold them serves the pool, and an override of the variable
+        // wins over the choice.
+        let small = preview_with_ram(&resident, Some(8), 8 * GIB).unwrap();
+        assert_eq!(small.resident_experts, Some(false));
+        resident
+            .env_overrides
+            .insert("LUMEN_QWEN4_RESIDENT_EXPERTS".into(), "0".into());
+        assert_eq!(calculate(&resident, 8).resident_experts, Some(false));
+        let context = p.context_tokens;
+        cfg.env_overrides
+            .insert("LUMEN_QWEN35_PREFILL_CHUNK".into(), "256".into());
+        assert!(calculate(&cfg, 8).context_tokens > context);
+        cfg.env_overrides.remove("LUMEN_QWEN35_PREFILL_CHUNK");
+        apply(&mut cfg, Some(p));
+        let env = launch_env_on(
+            &cfg,
+            &dir.to_string_lossy(),
+            Some(100 * GIB),
+            None,
+            ServeKind::Chat,
+            Some(36 * GIB),
+        );
+        assert_eq!(env["LUMEN_MAX_PROMPT_TOKENS"], context.to_string());
+        assert_eq!(env["LUMEN_MAX_CTX"], context.to_string());
+        assert!(env.contains_key("LUMEN_MOE_EXPERT_CACHE_GB"));
+        assert_eq!(env["LUMEN_QWEN4_RESIDENT_EXPERTS"], "0", "Pool is sent");
+        let mut chosen = cfg.clone();
+        chosen.context.expert_memory = crate::config::ExpertMemory::Resident;
+        let env = launch_env_on(
+            &chosen,
+            &dir.to_string_lossy(),
+            Some(100 * GIB),
+            None,
+            ServeKind::Chat,
+            Some(36 * GIB),
+        );
+        assert!(
+            !env.contains_key("LUMEN_QWEN4_RESIDENT_EXPERTS"),
+            "Resident is the server's own default, so nothing is sent"
+        );
+        assert!(env.contains_key("LUMEN_MOE_EXPERT_CACHE_GB"));
+        // The runner reads LUMEN_MEMORY_LIMIT_GB as a hard cap on what it plans within. An
+        // allowance that holds every expert goes through; one that cannot is not sent for a plan
+        // that holds them beyond it (it would come back as a pool), and a Pool choice, which
+        // stays inside the allowance, keeps it.
+        assert_eq!(env["LUMEN_MEMORY_LIMIT_GB"], "8");
+        let mut short_allowance = chosen.clone();
+        apply(&mut short_allowance, Some(calculate(&chosen, 6)));
+        let launch = |c: &PersistentConfig| {
+            launch_env_on(
+                c,
+                &dir.to_string_lossy(),
+                Some(100 * GIB),
+                None,
+                ServeKind::Chat,
+                Some(36 * GIB),
+            )
+        };
+        assert!(!launch(&short_allowance).contains_key("LUMEN_MEMORY_LIMIT_GB"));
+        short_allowance.context.expert_memory = crate::config::ExpertMemory::Pool;
+        assert_eq!(launch(&short_allowance)["LUMEN_MEMORY_LIMIT_GB"], "6");
+        cfg.advanced.batched_engine = true;
+        cfg.advanced.mlx_batch_max = Some(4);
+        assert!(calculate(&cfg, 8).context_tokens < context);
+        cfg.env_overrides
+            .insert("LUMEN_MOE_EXPERT_CACHE_GB".into(), "5".into());
+        assert!(preview_with_ram(&cfg, Some(8), 36 * GIB).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The draft head's file sits in the model folder whether or not it is used. The plan counts
+    /// it only while it is on, and a load with a head is served from the pool, never resident.
+    #[test]
+    fn qwen4_plan_counts_the_draft_head_only_while_it_is_on() {
+        use crate::config::{ExpertMemory, FlashNextDraftHead};
+        let (root, dir) = qwen4_fixture("head");
+        let mut cfg = PersistentConfig {
+            models_dir: root.clone(),
+            active_model: Some("local-q4".into()),
+            ..Default::default()
+        };
+        cfg.context.default_max_tokens = 0;
+        cfg.advanced.batched_engine = false;
+        let calculate = |c: &PersistentConfig| preview_with_ram(c, Some(12), 36 * GIB).unwrap();
+        let without = calculate(&cfg);
+        assert_eq!(without.resident_experts, Some(true));
+        assert_eq!(without.draft_head_bytes, None);
+
+        // A 1 GiB bank of experts and a pair of BF16 scales, which the server widens.
+        sparse_safetensors(
+            &dir.join("mtp.safetensors"),
+            &json!({
+                "mtp.fc_hidden.scales":{"dtype":"BF16","data_offsets":[0,64]},
+                "mtp.layers.0.mlp.switch_mlp.gate_proj.weight":{"dtype":"U32","data_offsets":[64,64+GIB]}
+            }),
+            64 + GIB,
+        );
+        let head = GIB + 128;
+        let off = calculate(&cfg);
+        assert_eq!(off.draft_head_bytes, None, "the file alone costs nothing");
+        assert_eq!(off.weights_bytes, without.weights_bytes);
+        assert_eq!(off.expert_pool_bytes, without.expert_pool_bytes);
+        assert_eq!(off.resident_experts, Some(true));
+
+        // The Flash-Next card is that model's: a converted Qwen4 launch never sends it, so the
+        // server leaves the head off and the plan must not count it.
+        for chosen in [FlashNextDraftHead::Auto, FlashNextDraftHead::On] {
+            cfg.flash_next.draft_head = chosen;
+            let card = calculate(&cfg);
+            assert_eq!(card.draft_head_bytes, None);
+            assert_eq!(card.weights_bytes, without.weights_bytes);
+            assert_eq!(card.resident_experts, Some(true));
+        }
+        cfg.flash_next.draft_head = FlashNextDraftHead::Off;
+
+        // The env override the launch does send turns it on, and the server reads it as
+        // `auto` or `on`.
+        for value in ["auto", "on"] {
+            cfg.env_overrides
+                .insert("LUMEN_QWEN4_MTP".into(), value.into());
+            let on = calculate(&cfg);
+            assert_eq!(on.draft_head_bytes, Some(head), "{value}");
+            assert_eq!(
+                on.expert_pool_bytes,
+                Some(5 * GIB),
+                "the head's experts join the pool"
+            );
+            assert_eq!(on.weights_bytes, without.weights_bytes + head);
+            assert_eq!(
+                on.resident_experts,
+                Some(false),
+                "the server never holds every expert beside a draft head"
+            );
+            assert!(!on.exceeds_budget);
+        }
+        cfg.env_overrides
+            .insert("LUMEN_QWEN4_MTP".into(), "off".into());
+        assert_eq!(calculate(&cfg).draft_head_bytes, None);
+
+        // The Pool choice plans the same bytes; only the claim of holding them changes.
+        cfg.env_overrides
+            .insert("LUMEN_QWEN4_MTP".into(), "on".into());
+        cfg.context.expert_memory = ExpertMemory::Pool;
+        let pooled = calculate(&cfg);
+        assert_eq!(pooled.draft_head_bytes, Some(head));
+        assert_eq!(pooled.expert_pool_bytes, Some(5 * GIB));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn auto_memory_defaults_on_for_existing_profiles_and_preserves_opt_out() {
         let old = "max = 32000\nsliding = 1024\nprefill = 4096\n";
@@ -528,6 +793,19 @@ mod tests {
             toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
         assert!(!manual.auto_memory);
         assert_eq!(manual.max, 32000);
+    }
+
+    #[test]
+    fn expert_memory_defaults_to_resident_for_existing_profiles_and_keeps_a_pool_choice() {
+        use crate::config::{ContextConfig, ExpertMemory};
+        let old = "max = 32000\nsliding = 1024\nprefill = 4096\n";
+        let mut c: ContextConfig = toml::from_str(old).unwrap();
+        assert_eq!(c.expert_memory, ExpertMemory::Resident);
+        c.expert_memory = ExpertMemory::Pool;
+        let saved = toml::to_string(&c).unwrap();
+        assert!(saved.contains("expert_memory = \"pool\""), "{saved}");
+        let back: ContextConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(back.expert_memory, ExpertMemory::Pool);
     }
 
     #[test]

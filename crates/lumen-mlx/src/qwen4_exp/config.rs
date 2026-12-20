@@ -134,6 +134,8 @@ impl QuantMap {
 
 #[derive(Debug, Clone)]
 pub struct Qwen4ExpConfig {
+    /// Validated Qwen4 MoE checkpoints use their own text chat template.
+    pub(crate) qwen4_moe: bool,
     pub hidden_size: usize,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
@@ -261,7 +263,24 @@ impl Qwen4ExpConfig {
     pub fn from_json(root: &Value) -> Result<Self> {
         match root.get("model_type").and_then(Value::as_str) {
             Some("qwen4_exp") => {}
-            other => bail!("config.json: model_type {other:?} is not `qwen4_exp`"),
+            Some("qwen4_moe") => {
+                // Upstream BF16 has fused experts, unquantized PLE shards and HF tensor names.
+                // Other MLX conversions can have the same model type but incompatible layouts.
+                let text = &root["text_config"];
+                if root["lumen_layout"] != "qwen4_moe_affine_v1"
+                    || root["language_model_only"] != true
+                    || !root["quantization"].is_object()
+                    || text["model_type"] != "qwen4_moe_text"
+                    || text["output_gate_type"] != "sigmoid"
+                    || !text["eos_token_id"].is_u64()
+                {
+                    bail!(
+                        "Qwen4 MoE requires a Lumen affine text checkpoint. Convert the official \
+                         Qwen/Qwen4-35B-A3B BF16 weights with scripts/convert_qwen4.py"
+                    );
+                }
+            }
+            other => bail!("config.json: unsupported Qwen4 model_type {other:?}"),
         }
         let t = root
             .get("text_config")
@@ -334,6 +353,7 @@ impl Qwen4ExpConfig {
         )?;
 
         let mut cfg = Self {
+            qwen4_moe: root["model_type"] == "qwen4_moe",
             hidden_size: usize_of("hidden_size")?,
             num_hidden_layers,
             num_attention_heads: usize_of("num_attention_heads")?,
@@ -526,6 +546,17 @@ impl Qwen4ExpConfig {
             .quant
             .for_base("language_model.model.layers.0.mlp.switch_mlp");
         3 * q.stored_bytes((self.hidden_size * self.moe_intermediate_size) as u64)
+    }
+
+    /// Bytes of every layer's routed experts as the checkpoint stores them: what a pool must
+    /// hold for no expert ever to be read from the SSD. The counts come from a downloaded
+    /// `config.json`, so the product saturates: an absurd config reads as "more than any pool
+    /// holds" and keeps the pool, instead of wrapping to a small figure that would be held
+    /// resident.
+    pub fn all_routed_expert_bytes(&self) -> u64 {
+        (self.num_hidden_layers as u64)
+            .saturating_mul(self.num_experts as u64)
+            .saturating_mul(self.routed_expert_bytes())
     }
 
     /// Bytes of the token embedding table as stored: packed rows, with a bf16 scale and bias per

@@ -698,7 +698,8 @@ impl Attention {
                 let (q, k, v, r, gate, sink, srcs) = match (xk, xv) {
                     (None, None) => {
                         let full = in_proj.apply(xq)?;
-                        let mut p = mlx_rs::ops::split_sections(&full, &self.cuts, -1)?.into_iter();
+                        let mut p =
+                            mlx_rs::ops::split_at_indices(&full, &self.cuts, -1)?.into_iter();
                         let mut next = || {
                             p.next()
                                 .ok_or_else(|| anyhow!("split yielded too few parts"))
@@ -723,7 +724,8 @@ impl Attention {
                         let tail = cols.tail.apply(xq)?;
                         let at = self.cuts[2];
                         let sections = [self.cuts[3] - at, self.cuts[4] - at];
-                        let mut p = mlx_rs::ops::split_sections(&tail, &sections, -1)?.into_iter();
+                        let mut p =
+                            mlx_rs::ops::split_at_indices(&tail, &sections, -1)?.into_iter();
                         let mut next = || {
                             p.next()
                                 .ok_or_else(|| anyhow!("split yielded too few parts"))
@@ -734,9 +736,9 @@ impl Attention {
                     (Some(xk), Some(xv)) => {
                         // Looped passes give q, k and v their own inputs; one stacked projection
                         // serves all three.
-                        let stacked = mlx_rs::ops::concatenate_axis(&[xq, xk, xv], 0)?;
+                        let stacked = mlx_rs::ops::concatenate(&[xq, xk, xv], 0)?;
                         let mut thirds =
-                            mlx_rs::ops::split(&in_proj.apply(&stacked)?, 3, 0)?.into_iter();
+                            mlx_rs::ops::split_equal(&in_proj.apply(&stacked)?, 3, 0)?.into_iter();
                         let (pq, pk, pv) = (
                             thirds
                                 .next()
@@ -748,7 +750,7 @@ impl Attention {
                                 .next()
                                 .ok_or_else(|| anyhow!("split yielded too few parts"))?,
                         );
-                        let mut p = mlx_rs::ops::split_sections(&pq, &self.cuts, -1)?.into_iter();
+                        let mut p = mlx_rs::ops::split_at_indices(&pq, &self.cuts, -1)?.into_iter();
                         let mut next = || {
                             p.next()
                                 .ok_or_else(|| anyhow!("split yielded too few parts"))
@@ -802,7 +804,7 @@ impl Attention {
                     .zip(xv)
                     .ok_or_else(|| anyhow!("a global layer needs separate k and v inputs"))?;
                 let mut p =
-                    mlx_rs::ops::split_sections(&q_proj.apply(xq)?, &self.cuts, -1)?.into_iter();
+                    mlx_rs::ops::split_at_indices(&q_proj.apply(xq)?, &self.cuts, -1)?.into_iter();
                 let mut next = || {
                     p.next()
                         .ok_or_else(|| anyhow!("split yielded too few parts"))
@@ -1004,7 +1006,7 @@ impl Moe {
         let last = pair_shape.pop().expect("rank >= 1");
         pair_shape.extend([last / 2, 2]);
         let pairs = mlx_rs::ops::reshape(&y, &pair_shape)?;
-        let mut halves = mlx_rs::ops::split(&pairs, 2, -1)?.into_iter();
+        let mut halves = mlx_rs::ops::split_equal(&pairs, 2, -1)?.into_iter();
         let (gate, up) = (
             mlx_rs::ops::squeeze_axes(
                 &halves
@@ -1275,7 +1277,10 @@ impl Layer {
             profile::mark("loop message bank mix", &[m])?;
         }
         let norm = |x: &Array, w: &NormWeight| -> Result<Array> {
-            Ok(mlx_rs::fast::rms_norm(x, w.for_input(x), args.rms_norm_eps)?.as_dtype(dtype)?)
+            Ok(
+                mlx_rs::fast::rms_norm(x, Some(w.for_input(x)), args.rms_norm_eps)?
+                    .as_dtype(dtype)?,
+            )
         };
 
         // -- the inputs of attention --
@@ -1331,7 +1336,7 @@ impl Layer {
             let mixed = match by_kernel {
                 Some(mixed) => mixed,
                 None => {
-                    let x = mlx_rs::ops::stack_axis(&[&xq, &xk, &xv], 0)?;
+                    let x = mlx_rs::ops::stack(&[&xq, &xk, &xv], 0)?;
                     let message = mlx_rs::ops::transpose_axes(
                         &m.try_index((.., .., ..3, ..))?,
                         &[2, 0, 1, 3],
@@ -1549,7 +1554,7 @@ impl ImageRows {
             0,
         )?;
         let mask = Array::from_slice(&mask, &[1, len as i32, 1]);
-        Ok(mlx_rs::ops::which(&mask, &picked, h)?)
+        Ok(mlx_rs::ops::select(&mask, &picked, h)?)
     }
 }
 
@@ -1948,7 +1953,7 @@ impl Inkling2Model {
             rows.remove(0)
         } else {
             let refs: Vec<&Array> = rows.iter().collect();
-            mlx_rs::ops::concatenate_axis(&refs, -1)?
+            mlx_rs::ops::concatenate(&refs, -1)?
         };
         Ok((hidden, taps))
     }
@@ -1967,8 +1972,11 @@ impl Inkling2Model {
             &rows(&h.weight)?,
             &rows(&h.scales)?,
             &rows(&h.biases)?,
-            h.group_size,
-            h.bits,
+            mlx_rs::ops::DequantizeOptions {
+                group_size: Some(h.group_size),
+                bits: Some(h.bits),
+                ..Default::default()
+            },
         )?
         .as_dtype(Dtype::Float32)?)
     }
@@ -1987,7 +1995,7 @@ impl Inkling2Model {
         let embedded = self.embed.lookup(&ids)?;
         Ok(mlx_rs::fast::rms_norm(
             &embedded,
-            &self.embed_norm,
+            Some(&self.embed_norm),
             self.args.rms_norm_eps,
         )?)
     }
@@ -2148,8 +2156,9 @@ impl Inkling2Model {
                 Fuse::PLAIN,
             )?
             .try_index((.., .., 0))?;
-        let out = mlx_rs::fast::rms_norm(&x, self.norm.for_input(&x), self.args.rms_norm_eps)?
-            .as_dtype(h.dtype())?;
+        let out =
+            mlx_rs::fast::rms_norm(&x, Some(self.norm.for_input(&x)), self.args.rms_norm_eps)?
+                .as_dtype(h.dtype())?;
         profile::mark("final mix + norm", &[&out])?;
         if let Some(captured) = rec.capture {
             captured.push(out.clone());
@@ -2402,8 +2411,8 @@ mod loop_columns_tests {
     fn moved_bits(all: &QLinear, cols: &LoopColumns, rows: i32, dtype: Dtype) -> [usize; 4] {
         let x = |seed| rows_bf16(seed, &[1, rows, 2304]).as_dtype(dtype).unwrap();
         let (xq, xk, xv) = (x(1), x(2), x(3));
-        let stacked = mlx_rs::ops::concatenate_axis(&[&xq, &xk, &xv], 0).unwrap();
-        let parts = mlx_rs::ops::split(all.apply(&stacked).unwrap(), 3, 0).unwrap();
+        let stacked = mlx_rs::ops::concatenate(&[&xq, &xk, &xv], 0).unwrap();
+        let parts = mlx_rs::ops::split_equal(all.apply(&stacked).unwrap(), 3, 0).unwrap();
         let moved = |stack: &Array, from: i32, to: i32, slice: &QLinear, input: &Array| {
             let want = bits(&stack.try_index((.., .., from..to)).unwrap());
             let got = bits(&slice.apply(input).unwrap());

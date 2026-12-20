@@ -32,7 +32,7 @@ mod imp {
 
     use anyhow::{Context, Result};
     use mlx_rs::Array;
-    use mlx_rs::ops::{concatenate_axis, split, split_sections};
+    use mlx_rs::ops::{concatenate, split_at_indices, split_equal};
 
     use crate::ops::layernorm::layer_norm_no_affine;
     use crate::ops::qlinear::Linear;
@@ -278,7 +278,7 @@ mod imp {
 
         /// Per-head RMSNorm over the last (head_dim) axis, applied in f32.
         fn rmsnorm(&self, x: &Array, w: &Array) -> Result<Array> {
-            mlx_rs::fast::rms_norm(x, w, self.cfg.eps_rms).context("rms_norm failed")
+            mlx_rs::fast::rms_norm(x, Some(w), self.cfg.eps_rms).context("rms_norm failed")
         }
 
         /// Reshape `[B,S,inner]` -> `[B,H,S,D]`.
@@ -307,7 +307,7 @@ mod imp {
         /// split(linear_in(x), 2)`.
         fn feedforward(&self, x: &Array, w: &FeedForwardW) -> Result<Array> {
             let h = w.linear_in.apply(x)?;
-            let parts = split(&h, 2, -1).context("ff split failed")?;
+            let parts = split_equal(&h, 2, -1).context("ff split failed")?;
             let g = silu(&parts[0])?;
             let gated = g.multiply(&parts[1]).context("ff gate mul failed")?;
             w.linear_out.apply(&gated)
@@ -324,7 +324,7 @@ mod imp {
             let m = m
                 .reshape(&[b, 1, inner * 3 * (sets as i32)])
                 .context("mod expand")?;
-            let parts = split(&m, 3 * sets as i32, -1).context("mod split failed")?;
+            let parts = split_equal(&m, 3 * sets as i32, -1).context("mod split failed")?;
             let mut out = Vec::with_capacity(sets);
             for i in 0..sets {
                 out.push([
@@ -371,13 +371,13 @@ mod imp {
             eq = self.rmsnorm(&eq, &w.norm_added_q)?;
             ek = self.rmsnorm(&ek, &w.norm_added_k)?;
             // concat [enc, img] along seq axis (axis 2 in BHSD)
-            let q = concatenate_axis(&[&eq, &q], 2).context("double q concat")?;
-            let k = concatenate_axis(&[&ek, &k], 2).context("double k concat")?;
-            let v = concatenate_axis(&[&ev, &v], 2).context("double v concat")?;
+            let q = concatenate(&[&eq, &q], 2).context("double q concat")?;
+            let k = concatenate(&[&ek, &k], 2).context("double k concat")?;
+            let v = concatenate(&[&ev, &v], 2).context("double v concat")?;
             let (q, k) = apply_rope_bshd(&q, &k, cos, sin)?;
             let out = self.sdpa(&q, &k, &v)?; // [B, st+si, inner]
             // split back [enc | img]
-            let parts = split_sections(&out, &[st], 1).context("double out split")?;
+            let parts = split_at_indices(&out, &[st], 1).context("double out split")?;
             let enc_out = w.to_add_out.apply(&parts[0])?;
             let img_out = w.to_out.apply(&parts[1])?;
             Ok((img_out, enc_out))
@@ -440,10 +440,11 @@ mod imp {
             let proj = w.to_qkv_mlp.apply(&nh)?;
             let inner = self.cfg.inner_dim() as i32;
             // split [qkv (inner*3) | mlp (mlp_hidden*2)]
-            let split1 = split_sections(&proj, &[inner * 3], -1).context("single qkv|mlp split")?;
+            let split1 =
+                split_at_indices(&proj, &[inner * 3], -1).context("single qkv|mlp split")?;
             let qkv = &split1[0];
             let mlp_hidden = &split1[1];
-            let qkv_parts = split(qkv, 3, -1).context("single qkv split")?;
+            let qkv_parts = split_equal(qkv, 3, -1).context("single qkv split")?;
             let q = self.heads(&qkv_parts[0])?;
             let k = self.heads(&qkv_parts[1])?;
             let v = self.heads(&qkv_parts[2])?;
@@ -452,11 +453,11 @@ mod imp {
             let (q, k) = apply_rope_bshd(&q, &k, cos, sin)?;
             let attn = self.sdpa(&q, &k, &v)?; // [B,S,inner]
             // SwiGLU on mlp half
-            let mlp_parts = split(mlp_hidden, 2, -1).context("single mlp split")?;
+            let mlp_parts = split_equal(mlp_hidden, 2, -1).context("single mlp split")?;
             let mlp = silu(&mlp_parts[0])?
                 .multiply(&mlp_parts[1])
                 .context("single mlp gate")?;
-            let cat = concatenate_axis(&[&attn, &mlp], -1).context("single concat attn|mlp")?;
+            let cat = concatenate(&[&attn, &mlp], -1).context("single concat attn|mlp")?;
             let out = w.to_out.apply(&cat)?;
             hidden
                 .add(&gate.multiply(&out).context("single gate mul")?)
@@ -574,7 +575,7 @@ mod imp {
             }
 
             // joint [txt;img]
-            let mut joint = concatenate_axis(&[&enc, &hidden], 1).context("joint concat")?;
+            let mut joint = concatenate(&[&enc, &hidden], 1).context("joint concat")?;
             for blk in &self.single_blocks {
                 joint = self.single_block(&joint, blk, mod_single, &cos, &sin)?;
             }
@@ -582,13 +583,13 @@ mod imp {
 
             // image part, norm_out (AdaLN-continuous), proj_out.
             let img_part =
-                split_sections(&joint, &[s_txt as i32], 1).context("split image part failed")?;
+                split_at_indices(&joint, &[s_txt as i32], 1).context("split image part failed")?;
             let img = &img_part[1];
 
             // AdaLN-continuous: silu(temb) -> linear -> [scale|shift].
             let t = self.norm_out.apply(&silu(&temb)?)?; // [B, inner*2]
             let inner = self.cfg.inner_dim() as i32;
-            let sc_sh = split_sections(&t, &[inner], -1).context("norm_out split")?;
+            let sc_sh = split_at_indices(&t, &[inner], -1).context("norm_out split")?;
             let scale = sc_sh[0]
                 .reshape(&[b, 1, inner])
                 .context("norm_out scale reshape")?;
