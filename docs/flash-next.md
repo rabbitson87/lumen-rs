@@ -100,9 +100,11 @@ is MLX's own `qmv_fast`, `sum`, `rms_norm` and unary arithmetic, so the output, 
 the recurrent state equal the ops' **in every bit**: `qwen4_exp::model::gdn::tests` compares all three on
 several weight spreads. The two-row verify pass of MTP runs them too (each row's arithmetic is a step's;
 the convolution window and the state after the first row, which a rejected draft resumes from, come out
-of the same kernels, and the recurrence runs once a row; the in-projections' weights, 12 MB a layer,
-are read once for both rows, each dotted with both activations and added as for one row: 30 mixers take
-6.7 ms for two rows read separately, 5.85 ms read once, 3.6 ms for one row); a prefill chunk and a checkpoint with other
+of the same kernels, and the recurrence of both rows is one launch that carries the state in registers from
+the first row to the second and writes the state after the first on the way; the in-projections' weights,
+12 MB a layer, are read once for both rows, each dotted with both activations and added as for one row: 30
+mixers take 6.7 ms for two rows read separately, 5.85 ms read once, 4.7 ms with the recurrence in one launch,
+3.6 ms for one row); a prefill chunk and a checkpoint with other
 dimensions (head width 128, a hidden size that is a multiple of 512, f32 scales) keep the ops, and a layer
 the kernels decline leaves its state untouched. `LUMEN_QWEN4_GDN_KERNELS=0` restores the ops.
 
@@ -612,7 +614,11 @@ and writes `mtp.safetensors` and `mtp.json` into the model directory. The server
   to 20.4 ms a token against 27.1 to 27.6 plain (a round is a 2.3 ms draft, a 35.5 ms verify and 0.6 ms
   to settle the head). At the 82% acceptance measured on the same head that projects to 1.29 times a plain
   step's speed on that pool. Reading the gated-delta in-projections' weights once for both rows took a further
-  0.9 ms off the pass (34.5 to 33.6 ms, three processes each, interleaved; a plain step 26.3 to 28.0 ms).
+  0.9 ms off the pass (34.5 to 33.6 ms, three processes each, interleaved; a plain step 26.3 to 28.0 ms), and
+  running both rows' recurrence in one launch (the state after the first row comes out of the same kernel, bit
+  for bit what a launch of its own writes, and the ten per-row slices and the concatenation around two launches
+  are gone) another 1.2 ms (33.5 and 33.2 to 32.1 and 32.1 ms, two processes each, interleaved: 1.24 to 1.29 plain
+  steps down to 1.21 to 1.23).
 - **On the server, with that head and the whole expert bank held in the pool** (greedy, `LUMEN_QWEN4_MTP=on`,
   `LUMEN_QWEN4_MTP_FLOOR=0`; the acceptance is the server's own count, at every 512 rounds): 83.0% of drafts
   accepted over the first 512 rounds of 1,800 tokens of code (84% at 1,536 rounds), 64% over 1,024 rounds of
@@ -650,12 +656,23 @@ and writes `mtp.safetensors` and `mtp.json` into the model directory. The server
   and speculates only while that is clearly faster (it switches on below 0.95 of the plain time and
   off above 1.02); it looks at the other mode every few hundred tokens. Machines whose reads are
   slower or faster than this one's settle where it is better.
-- **Not bit-identical to plain decoding.** The verify pass computes two rows at once, which adds
-  floating-point sums in a different order than two single steps. Where two tokens are nearly tied
-  the choice can differ, and the text diverges from there (a greedy run and a speculative run of the
-  same prompt agree for the first dozens of tokens, then may differ in wording). The default `off` gives
-  the exact plain-decode text. Because the governor switches by measured speed, the text of an `auto` run
-  can also differ from run to run.
+- **Making the verify rows exact cost 0.8 ms.** Running the shared expert's projections through the row-exact
+  kernels (its gate and up in one launch) and the attention one query at a time took a verify pass from 33.07
+  to 33.87 ms on a 12 GB pool (+2.4%; six runs each, interleaved, on a machine at load 11 to 13); a plain step
+  is unchanged.
+- **Greedy text is the plain text, byte for byte.** A verify pass computes each of its two rows as the
+  decode step it stands in for: the matvec, hyper-connection, gated-delta and router kernels, the shared
+  expert (its gate and up in one launch, its gate and down a row at a time) and the attention (the two
+  query rows attend one at a time over their own keys, because MLX runs two queries with another kernel
+  than one at 1,024, 1,025 and 8,193 keys) read the same bits a plain step does. On the real checkpoint
+  every verify row equals its plain step (96 of 96), and the runner with the head on, walked 2,600 tokens
+  of code through the contexts of 1,024 and 2,048 (where the indexer starts masking), held the plain
+  walk's state and token after every call. The server's text over 1,800 tokens of code, 1,200 of English
+  prose and 1,200 of Korean prose matched the plain server's text in all three (greedy, `LUMEN_QWEN4_MTP=on`,
+  `LUMEN_QWEN4_MTP_FLOOR=0`). So the governor, which switches by measured speed, changes how fast the
+  text comes and not the text. It holds while `LUMEN_NATIVE_DECODE_QMV_ROWS` is on, as it is by default;
+  with it off MLX picks its own kernels for two rows and the text can differ from the plain text. Only
+  greedy requests were compared.
 - Requests with a repetition, presence or frequency penalty, or under a grammar (tool calls,
   `response_format`), take plain steps.
 
