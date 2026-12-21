@@ -173,7 +173,9 @@ MODEL_ID=/path/to/qwen-checkpoint-with-vision \
 
 A Qwen4 35B-A3B you converted yourself keeps its tower as `vision.safetensors` next to the shards, so
 the same flag works on it; a checkpoint converted before the tower was kept gets it with
-`uv run scripts/convert_qwen4.py --vision-only SOURCE OUTPUT`.
+`uv run scripts/convert_qwen4.py --vision-only SOURCE OUTPUT`. That adds a file to the folder, so an
+expert pack or low-bit copy made from it earlier has to be made again
+([docs/flash-next.md](flash-next.md)).
 
 Either way, the request looks the same:
 

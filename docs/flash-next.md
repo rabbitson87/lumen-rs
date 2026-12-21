@@ -573,7 +573,10 @@ named all three, in 14 s for a 334-token prompt, and again with an 11K-character
 The 35B-A3B you convert yourself (README, "Qwen4 35B-A3B") carries the same tower. `scripts/convert_qwen4.py`
 writes it untouched in BF16 as `vision.safetensors` beside the shards, outside the weight index, and puts
 `vision_config` and the three token ids in `config.json`; `--vision-only SOURCE OUTPUT` adds it to a
-checkpoint converted before (its shards are not touched), `--no-vision` leaves it out. With `LUMEN_VISION=1`
+checkpoint converted before (its shards are not touched), `--no-vision` leaves it out. The new file is part
+of what an expert pack and a low-bit copy are tied to (below), so make those after the tower is in the
+folder, or again if you add it later: the server ignores a pack made without it, and refuses to start with
+`LUMEN_QWEN4_EXPERT_COPY` set to a copy made without it. With `LUMEN_VISION=1`
 the server loads it (`[qwen4_exp] vision tower loaded (0.89 GB)`, counted in the memory plan) and takes
 OpenAI `image_url` and Anthropic `image` blocks. Without the flag an image request is a 400 that names it,
 and the text path is untouched: the same greedy 80 tokens, md5 equal with the flag off and on. Bytes that are
@@ -582,7 +585,8 @@ not an image, or over the size limits, are a 400 too.
 An image is `<|vision_start|><|image_pad|><|vision_end|>` inside its message, as the checkpoint's own chat
 template renders it, and expands to one placeholder per 32x32 pixels after resizing (16 to 1,024 per image;
 the resize rounds a half to the even multiple, as the processor it follows does, so 1280x720 is 704x1280 =
-880 tokens). Its pixels are normalized with CLIP's constants, not the 0.5 / 0.5 of the upstream
+880 tokens; the rule is shared with Qwen 3.6 and Flash-Next above, whose tokens for a side that is an exact
+half multiple of 32 change with it: that same 1280x720 was 736x1280 = 920 tokens before). Its pixels are normalized with CLIP's constants, not the 0.5 / 0.5 of the upstream
 `preprocessor_config.json`, which the converter does not copy: on 96 images of random five-letter codes the
 same weights read 80 exactly with CLIP and 51 with 0.5 / 0.5. The tower agrees with the reference
 implementation (mlx-vlm's Qwen3-VL tower, run by `scripts/golden/qwen_vision_ref.py` on the pixels

@@ -381,7 +381,10 @@ name; give it to the server as a local directory.
   default, so a text-only run keeps its memory; on, the tower adds 0.9 GB. A
   checkpoint converted before the tower was kept gets it with
   `uv run scripts/convert_qwen4.py --vision-only SOURCE OUTPUT` (its weight
-  shards are not touched); `--no-vision` leaves it out of a new conversion. An
+  shards are not touched, but an expert pack or low-bit copy already made from
+  the folder is: make it again, see
+  [docs/flash-next.md](docs/flash-next.md)); `--no-vision` leaves it out of a
+  new conversion. An
   image goes through the same chat template as the official one
   (`<|vision_start|><|image_pad|><|vision_end|>` inside its message) and the
   prompt's images are read in order, in the OpenAI and the Anthropic request
