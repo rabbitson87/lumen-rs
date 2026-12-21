@@ -171,6 +171,10 @@ MODEL_ID=/path/to/qwen-checkpoint-with-vision \
   cargo run --release -p lumen-server
 ```
 
+A Qwen4 35B-A3B you converted yourself keeps its tower as `vision.safetensors` next to the shards, so
+the same flag works on it; a checkpoint converted before the tower was kept gets it with
+`uv run scripts/convert_qwen4.py --vision-only SOURCE OUTPUT`.
+
 Either way, the request looks the same:
 
 ```bash

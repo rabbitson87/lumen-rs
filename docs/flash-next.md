@@ -568,6 +568,35 @@ Measured on this Mac with a generated test image (a red circle, a blue square, "
 named all three, in 14 s for a 334-token prompt, and again with an 11K-character document before it
 (3,833 tokens, past the indexer's 2,048-token budget) in 15 s.
 
+### The converted Qwen4 35B-A3B
+
+The 35B-A3B you convert yourself (README, "Qwen4 35B-A3B") carries the same tower. `scripts/convert_qwen4.py`
+writes it untouched in BF16 as `vision.safetensors` beside the shards, outside the weight index, and puts
+`vision_config` and the three token ids in `config.json`; `--vision-only SOURCE OUTPUT` adds it to a
+checkpoint converted before (its shards are not touched), `--no-vision` leaves it out. With `LUMEN_VISION=1`
+the server loads it (`[qwen4_exp] vision tower loaded (0.89 GB)`, counted in the memory plan) and takes
+OpenAI `image_url` and Anthropic `image` blocks. Without the flag an image request is a 400 that names it,
+and the text path is untouched: the same greedy 80 tokens, md5 equal with the flag off and on. Bytes that are
+not an image, or over the size limits, are a 400 too.
+
+An image is `<|vision_start|><|image_pad|><|vision_end|>` inside its message, as the checkpoint's own chat
+template renders it, and expands to one placeholder per 32x32 pixels after resizing (16 to 1,024 per image;
+the resize rounds a half to the even multiple, as the processor it follows does, so 1280x720 is 704x1280 =
+880 tokens). Its pixels are normalized with CLIP's constants, not the 0.5 / 0.5 of the upstream
+`preprocessor_config.json`, which the converter does not copy: on 96 images of random five-letter codes the
+same weights read 80 exactly with CLIP and 51 with 0.5 / 0.5. The tower agrees with the reference
+implementation (mlx-vlm's Qwen3-VL tower, run by `scripts/golden/qwen_vision_ref.py` on the pixels
+`examples/qwen_vision_dump.rs` writes) to the noise of bf16: mean cosine 0.999 per token, a relative error of
+0.03, the same as the reference's own bf16 against float32. Rotary positions, the indexer and the restrictions
+on a request with an image are as for Flash-Next above.
+
+Measured on the 36 GB M3 Max with every expert resident: a 1,792x1,792 image (1,024 tokens, 1,063 in the
+prompt) is read and answered with 7 tokens in 2.4-2.6 s; MLX's peak went from 20.75 GB to 21.52 GB and the
+active memory came back to 20.63 GB (the tower's 0.9 GB is in both). Three 1,024-token images (3,126
+tokens, past the indexer's budget) came back as the three codes they showed, in order, in 7.4 s, and the
+same at a prefill chunk of 128. A chunk size changes greedy text slightly on any prompt (a text-only one
+too; each setting repeats itself exactly), so an image reply is not word for word the same across chunk sizes.
+
 ## Options
 
 | Variable | Default | What it does |

@@ -9,7 +9,7 @@ a personal research project. Apple Silicon only. What it serves:
 
 - **Chat** (`/v1/chat/completions`, `/v1/completions`, Anthropic-style
   `/v1/messages`): Qwen 3.5 / 3.6 / 3.8 (dense and MoE), Qwen 3.8 Flash-Next
-  (125B, run from the SSD), Qwen4 35B-A3B (text only, converted by you from the
+  (125B, run from the SSD), Qwen4 35B-A3B (converted by you from the
   official checkpoint), Gemma 4 26B-A4B and Inkling 2 Mini.
 - **Image input**: all of those families, on checkpoints that carry vision
   weights (see [Image input](#image-input)).
@@ -365,18 +365,31 @@ with `LUMEN_VISION=1`. Setup, memory and speed:
 A mixture-of-experts model (35B parameters, about 3B active) that runs on the
 same runner as Flash-Next (`qwen4_exp`) but is not in the tables, because there
 is no public converted build. `uv run scripts/convert_qwen4.py SOURCE OUTPUT`
-turns the official BF16 snapshot into text-only 4-bit affine weights (group size
-64; the config lists any tensor that differs) and refuses a checkpoint that is
-already quantized. The app recognises the result by its `config.json`
-(`lumen_layout: qwen4_moe_affine_v1`), not by the folder's name; give it to the
-server as a local directory.
+turns the official BF16 snapshot into 4-bit affine weights (group size 64; the
+config lists any tensor that differs), keeps the image tower beside them
+untouched as `vision.safetensors` (BF16, 0.9 GB, outside the weight index), and
+refuses a checkpoint that is already quantized. The app recognises the result by
+its `config.json` (`lumen_layout: qwen4_moe_affine_v1`), not by the folder's
+name; give it to the server as a local directory.
 
 - Chat with reasoning and tool definitions, written the way the checkpoint's own
   template writes them. Reasoning is off unless the request asks for it
   (`chat_template_kwargs.enable_thinking`, `thinking: true` or a
   `reasoning_effort`, which takes `low`, `high` or `xhigh` here);
   `LUMEN_BACKEND_THINKING_DEFAULT=on` asks for it on every request.
-- Text only: the converter keeps no vision weights, so there is no image input.
+- Image input with `LUMEN_VISION=1` (see [Image input](#image-input)): off by
+  default, so a text-only run keeps its memory; on, the tower adds 0.9 GB. A
+  checkpoint converted before the tower was kept gets it with
+  `uv run scripts/convert_qwen4.py --vision-only SOURCE OUTPUT` (its weight
+  shards are not touched); `--no-vision` leaves it out of a new conversion. An
+  image goes through the same chat template as the official one
+  (`<|vision_start|><|image_pad|><|vision_end|>` inside its message) and the
+  prompt's images are read in order, in the OpenAI and the Anthropic request
+  shapes. A prompt with images is decoded without the draft head, speculation,
+  the prefix cache and conversation reuse. Pixels are normalized with CLIP's
+  constants, not the 0.5 / 0.5 of the checkpoint's `preprocessor_config.json`:
+  the same weights read 80 of 96 random five-letter codes exactly that way and
+  51 of 96 the other way.
 - **Expert memory is your choice**, in the app's memory card (Resident or Pool)
   or with `LUMEN_QWEN4_RESIDENT_EXPERTS=0` for the pool. Resident holds all
   18.1 GB of routed experts in memory and needs about 22.5 GB of the GPU's share
