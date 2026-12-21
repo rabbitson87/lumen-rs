@@ -15,6 +15,7 @@ use crate::config::{
     BackendMode, CorsMode, ExpertMemory, KvQuantNames, PersistentConfig, SpecKind,
 };
 use crate::flash_next;
+use crate::server_exit::{self, ExitCause, StderrTail};
 use crate::sysinfo;
 
 /// What the spawned `lumen-server` loads. Mirrors the server-side `ServeMode`
@@ -76,6 +77,8 @@ struct Inner {
     model_id: Option<String>,
     last_error: Option<String>,
     metrics: MetricsAccumulator,
+    /// The last lines the running server printed on stderr, for the exit log.
+    stderr_tail: StderrTail,
 }
 
 /// One completion per engine event. Older servers only emit backend/SSE timings.
@@ -518,6 +521,7 @@ impl ServerSupervisor {
                 model_id: None,
                 last_error: None,
                 metrics: MetricsAccumulator::default(),
+                stderr_tail: StderrTail::default(),
             }),
         })
     }
@@ -599,6 +603,7 @@ impl ServerSupervisor {
             g.state = LifecycleState::Starting;
             g.started_at = Some(started_at);
             g.metrics = MetricsAccumulator::default();
+            g.stderr_tail.clear();
             g.host = cfg.server.host.clone();
             g.port = cfg.server.port;
             // Display id: the LLM when present, else the image model (image-only
@@ -621,13 +626,15 @@ impl ServerSupervisor {
                 async move { pipe_to_event(app2, sup2, stdout, "stdout", started_at).await },
             );
         }
-        if let Some(stderr) = stderr {
+        // The reaper waits for this one: the last lines the server printed are what say why it
+        // went, and they can still be in the pipe when the process is already gone.
+        let stderr_reader = stderr.map(|stderr| {
             let app2 = app.clone();
             let sup2 = Arc::clone(self);
             tokio::spawn(
                 async move { pipe_to_event(app2, sup2, stderr, "stderr", started_at).await },
-            );
-        }
+            )
+        });
 
         // A cold load can exceed a minute. Only the reaper knows that the
         // process exited; until then the user can still stop a slow startup.
@@ -673,15 +680,32 @@ impl ServerSupervisor {
                 g.child.take()
             };
             if let Some(mut child) = child_opt {
-                let _ = child.wait().await;
+                let status = child.wait().await;
+                // Its last words may still be in the pipe; they are the evidence of why it went.
+                if let Some(reader) = stderr_reader {
+                    let _ = tokio::time::timeout(STDERR_DRAIN, reader).await;
+                }
                 let mut g = sup_reap.inner.lock().await;
                 if g.started_at != Some(started_at) {
                     return;
                 }
                 g.metrics = MetricsAccumulator::default();
+                let mut exit_record = None;
                 if g.state != LifecycleState::Stopping {
+                    let cause = status.as_ref().map_or(ExitCause::Unknown, ExitCause::of);
                     g.state = LifecycleState::Crashed;
-                    g.last_error = Some("server exited unexpectedly".into());
+                    g.last_error = Some(cause.crashed_message());
+                    exit_record = Some(
+                        server_exit::ExitRecord {
+                            unix_secs: unix_secs_now(),
+                            pid: g.pid,
+                            model_id: g.model_id.as_deref(),
+                            uptime: Some(started_at.elapsed()),
+                            cause,
+                            tail: &g.stderr_tail,
+                        }
+                        .render(),
+                    );
                 } else {
                     g.state = LifecycleState::Stopped;
                 }
@@ -696,7 +720,11 @@ impl ServerSupervisor {
                     uptime_secs: None,
                     last_error: g.last_error.clone(),
                 };
+                drop(g);
                 let _ = app_reap.emit(EVENT_STATUS, status);
+                if let Some(text) = exit_record {
+                    write_exit_record(text).await;
+                }
             }
         });
 
@@ -804,6 +832,7 @@ async fn flush_log_batch(
         if g.started_at == Some(started_at) {
             for l in batch.iter() {
                 g.metrics.observe(&l.line);
+                g.stderr_tail.push(&l.line);
             }
         } else if g.started_at.is_some() {
             batch.clear();
@@ -811,6 +840,30 @@ async fn flush_log_batch(
         }
     }
     let _ = app.emit(EVENT_LOG, std::mem::take(batch));
+}
+
+/// How long the reaper waits for the stderr reader to reach end of file once the server is gone.
+const STDERR_DRAIN: Duration = Duration::from_secs(2);
+
+fn unix_secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Append an unexpected exit to `server-exits.log` in the config directory. Failing to write the
+/// log must not cost the status update, so it is reported on the app's own stderr and no more.
+async fn write_exit_record(text: String) {
+    let written = match crate::config::config_dir() {
+        Ok(dir) => tokio::task::spawn_blocking(move || server_exit::append(&dir, &text))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string())),
+        Err(e) => Err(format!("{e:#}")),
+    };
+    if let Err(e) = written {
+        eprintln!("[lumen-app] could not write {}: {e}", server_exit::LOG_FILE);
+    }
 }
 
 /// Read the child's stdout/stderr line-by-line and forward it to the webview.

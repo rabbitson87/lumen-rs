@@ -128,6 +128,12 @@ const fn srv(filter: &'static str) -> Guard {
     guard("lumen-server", "mlx-native", true, "", filter)
 }
 
+/// `lumen-server` lib guard with no feature and no GPU: the modules that need neither (the
+/// listener), so it builds in seconds where the `mlx-native` one takes minutes.
+const fn srv_plain(filter: &'static str) -> Guard {
+    guard("lumen-server", "", true, "", filter)
+}
+
 /// `lumen-app` lib guard: the desktop app's settings and the environment it launches the server
 /// with. No feature and no GPU, so it builds in seconds once the app's dependencies are built.
 const fn app(filter: &'static str) -> Guard {
@@ -7692,6 +7698,151 @@ static DEFECTS: &[Defect] = &[
         occurrences: 4, // the four progress events of a file: start, chunk, kept and done
         guards: &[app(
             "models::tests::a_companion_lands_beside_the_model_from_its_own_repository",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "accept-error-ends-the-server",
+        symptom: "the accept loop read `server.accept().await?`, and atomic_http returns an error \
+                  for every failed accept (a client that left before it was accepted, no free file \
+                  descriptor): one of them returned from main, so the whole server, model and all, \
+                  exited with status 1 and no response to anyone",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/main.rs",
+            find: "        let Some(accept) = listener::next_connection(server.accept(), &mut accept_failures).await\n        else {\n            continue;\n        };",
+            replace: "        let accept = server.accept().await?; // defect: one failed accept ends main\n        let _ = &mut accept_failures;",
+        }],
+        guards: &[srv_plain(
+            "listener::tests::main_asks_for_connections_through_next_connection",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "accept-retried-without-a-pause",
+        symptom: "after a failed accept the loop asked again at once, so a listener that keeps \
+                  failing (no free file descriptor) spun a core and flooded the log",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/listener.rs",
+            find: "            tokio::time::sleep(pause).await;",
+            replace: "            // defect: no pause before the retry",
+        }],
+        guards: &[srv_plain(
+            "listener::tests::a_failed_accept_is_a_pause_not_the_end",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "accept-retry-spins-on-an-instant-failure",
+        symptom: "the first pause after a failed accept was zero, so a listener that fails the \
+                  instant it is asked retried without waiting at all",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/listener.rs",
+            find: "const FIRST_PAUSE: Duration = Duration::from_millis(50);",
+            replace: "const FIRST_PAUSE: Duration = Duration::ZERO; // defect: no first pause",
+        }],
+        guards: &[
+            srv_plain("listener::tests::the_pause_is_never_zero"),
+            srv_plain(
+                "listener::tests::the_pause_grows_from_the_first_failure_and_stops_at_the_cap",
+            ),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "open-file-limit-left-at-the-app-default",
+        symptom: "the server started with the 256 open files macOS gives a desktop app's child, so \
+                  a few dozen clients and the mapped shards used them all and accept failed",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/main.rs",
+            find: "    listener::raise_open_file_limit();",
+            replace: "    // defect: the app's 256 open files stay",
+        }],
+        guards: &[srv_plain(
+            "listener::tests::main_asks_for_connections_through_next_connection",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "open-file-limit-asked-past-the-hard-limit",
+        symptom: "the open-file request ignored the hard limit, so setrlimit refused it and the \
+                  server kept the limit it was started with",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/listener.rs",
+            find: "    let target = wanted.min(hard);",
+            replace: "    let target = wanted; // defect: past the hard limit",
+        }],
+        guards: &[srv_plain(
+            "listener::tests::the_limit_is_raised_only_when_it_is_too_low_and_never_past_the_hard_limit",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "server-exit-status-thrown-away",
+        symptom: "the app's reaper dropped the child's exit status (`let _ = child.wait()`): \
+                  whether the server was killed for memory (SIGKILL), aborted (SIGABRT), crashed \
+                  or returned an error was written down nowhere, only \"server exited \
+                  unexpectedly\"",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/server.rs",
+            find: ".map_or(ExitCause::Unknown, ExitCause::of);",
+            replace: ".map_or(ExitCause::Unknown, |_| ExitCause::Unknown); // defect: the status is thrown away",
+        }],
+        guards: &[app("server_exit::tests::the_reaper_keeps_the_exit_status")],
+        ..PLAIN
+    },
+    Defect {
+        name: "server-exit-code-lost",
+        symptom: "an exit code was read as 0, so a server that returned an error from main \
+                  (status 1) was logged as a clean exit",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/server_exit.rs",
+            find: "            (Some(code), _) => Self::Code(code),",
+            replace: "            (Some(_), _) => Self::Code(0), // defect: the exit code is lost",
+        }],
+        guards: &[app(
+            "server_exit::tests::a_status_is_read_as_a_code_or_as_the_signal_that_ended_the_process",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "server-exit-tail-unbounded",
+        symptom: "the stderr tail kept every line the server ever printed, growing for as long as \
+                  it ran, in the memory of the app that is supposed to outlive it",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/server_exit.rs",
+            find: "        if self.lines.len() == TAIL_LINES {",
+            replace: "        if false { // defect: the tail never drops a line",
+        }],
+        guards: &[app(
+            "server_exit::tests::the_tail_keeps_the_last_lines_and_cuts_long_ones_on_a_character_boundary",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "server-exit-tail-cut-inside-a-character",
+        symptom: "a long stderr line was cut at a byte count, so a line of Korean text (three \
+                  bytes a character) panicked the reaper at the moment the server died",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/server_exit.rs",
+            find: "line.chars().take(TAIL_LINE_CHARS).collect()",
+            replace: "line[..line.len().min(TAIL_LINE_CHARS)].to_string() /* defect: cut by bytes */",
+        }],
+        guards: &[app(
+            "server_exit::tests::the_tail_keeps_the_last_lines_and_cuts_long_ones_on_a_character_boundary",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "server-exit-log-never-rolls",
+        symptom: "server-exits.log was appended to forever, with stderr tails in it, instead of \
+                  starting over past its size cap",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/server_exit.rs",
+            find: "m.len() > LOG_CAP_BYTES",
+            replace: "m.len() > u64::MAX /* defect: never rolls */",
+        }],
+        guards: &[app(
+            "server_exit::tests::the_log_is_appended_to_and_started_over_past_its_cap",
         )],
         ..PLAIN
     },
