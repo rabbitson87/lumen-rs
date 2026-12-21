@@ -7851,6 +7851,58 @@ static DEFECTS: &[Defect] = &[
         )],
         ..PLAIN
     },
+    Defect {
+        name: "qwen4-image-prompt-built-on-the-qwen3-template",
+        symptom: "a Qwen4 image request without tools was rendered with the Qwen3 chat template, which has no reasoning-effort system block and a different thinking header, so the model saw a prompt it was not trained on around the picture, with no error to say so",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "let prompt = if self.qwen4_chat {\n            qwen4_chat::render_with_images(",
+            replace: "let prompt = if false && self.qwen4_chat { // defect: the Qwen3 template\n            qwen4_chat::render_with_images(",
+        }],
+        guards: &[mlx(
+            "tests::the_image_prompt_builders_use_the_qwen4_template_on_a_qwen4_backend",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-tool-image-prompt-built-on-the-qwen3-template",
+        symptom: "a Qwen4 image request with tools, sent as a flat message list, was rendered with the Qwen3 tool template instead of Qwen4's, so the tools block and the thinking header the model was trained on were both wrong",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "let prompt_only = if self.qwen4_chat {\n            qwen4_chat::render_with_images(\n                PromptSource::Flat(messages),",
+            replace: "let prompt_only = if false && self.qwen4_chat { // defect: the Qwen3 template\n            qwen4_chat::render_with_images(\n                PromptSource::Flat(messages),",
+        }],
+        guards: &[mlx(
+            "tests::the_image_prompt_builders_use_the_qwen4_template_on_a_qwen4_backend",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-history-image-prompt-built-on-the-qwen3-template",
+        symptom: "a Qwen4 image request with tool-call history was rendered with the Qwen3 tool template instead of Qwen4's, so the tools block, the tool-result turns and the thinking header the model was trained on were all wrong",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "let prompt_only = if self.qwen4_chat {\n            qwen4_chat::render_with_images(\n                PromptSource::History(turns),",
+            replace: "let prompt_only = if false && self.qwen4_chat { // defect: the Qwen3 template\n            qwen4_chat::render_with_images(\n                PromptSource::History(turns),",
+        }],
+        guards: &[mlx(
+            "tests::the_image_prompt_builders_use_the_qwen4_template_on_a_qwen4_backend",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-history-image-on-another-turn-is-a-server-error",
+        symptom: "an image on a system or tool turn of a tool-calling request was refused with HTTP 500, which an SDK retries, instead of the client's 400",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "return Err(anyhow::Error::new(crate::chat_io::UnsupportedRequest(",
+            replace: "return Err(anyhow::Error::new(std::io::Error::other( // defect: a 5xx",
+        }],
+        guards: &[mlx(
+            "tests::an_image_on_another_turn_than_the_users_is_a_client_error_on_the_history_path",
+        )],
+        ..PLAIN
+    },
 ];
 
 /// The file a mutation edits.

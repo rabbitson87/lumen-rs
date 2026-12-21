@@ -25,7 +25,6 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import mlx.core as mx
-import mlx.nn as nn
 
 
 def rotate_half(x):
@@ -41,7 +40,9 @@ def ensure_fused_sdpa(q, k, v, scale, mask=None):
     if target != d:
         pad = [(0, 0)] * (q.ndim - 1) + [(0, target - d)]
         q, k, v = mx.pad(q, pad), mx.pad(k, pad), mx.pad(v, pad)
-    return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)[..., :d]
+    return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)[
+        ..., :d
+    ]
 
 
 def load_reference(path: Path) -> ModuleType:
@@ -52,7 +53,9 @@ def load_reference(path: Path) -> ModuleType:
         ("from .config import VisionConfig\n", "VisionConfig = object\n"),
     ):
         if line not in source:
-            raise SystemExit(f"{path}: expected `{line.strip()}`; the reference has changed")
+            raise SystemExit(
+                f"{path}: expected `{line.strip()}`; the reference has changed"
+            )
         source = source.replace(line, defined)
     module = ModuleType("reference_vision")
     module.ensure_fused_sdpa, module.rotate_half = ensure_fused_sdpa, rotate_half
@@ -63,7 +66,9 @@ def load_reference(path: Path) -> ModuleType:
 def stats(a: mx.array, b: mx.array) -> str:
     a, b = a.astype(mx.float32), b.astype(mx.float32)
     dot = (a * b).sum(axis=-1)
-    cos = dot / mx.maximum(mx.sqrt((a * a).sum(axis=-1)) * mx.sqrt((b * b).sum(axis=-1)), 1e-30)
+    cos = dot / mx.maximum(
+        mx.sqrt((a * a).sum(axis=-1)) * mx.sqrt((b * b).sum(axis=-1)), 1e-30
+    )
     rel = mx.sqrt(((a - b) ** 2).sum()) / mx.sqrt((b * b).sum())
     return (
         f"min cos {mx.min(cos).item():.6f}  mean cos {mx.mean(cos).item():.6f}  "
@@ -88,11 +93,19 @@ def main() -> None:
     mx.eval(model.parameters())
 
     tensors = mx.load(str(dump))
-    patches, grid, ours = tensors["patches"], tensors["grid"].tolist(), tensors["features"]
+    patches, grid, ours = (
+        tensors["patches"],
+        tensors["grid"].tolist(),
+        tensors["features"],
+    )
     gh, gw = grid
     # Lumen's rows are (t, py, px, c); the reference flattens its kernel as (c, t, py, px).
     t, p, c = cfg.temporal_patch_size, cfg.patch_size, cfg.in_channels
-    px = patches.reshape(-1, t, p, p, c).transpose(0, 4, 1, 2, 3).reshape(patches.shape[0], -1)
+    px = (
+        patches.reshape(-1, t, p, p, c)
+        .transpose(0, 4, 1, 2, 3)
+        .reshape(patches.shape[0], -1)
+    )
     grid_thw = mx.array([[1, gh, gw]], dtype=mx.int32)
     print(f"grid {gh}x{gw}, {ours.shape[0]} tokens, features width {ours.shape[1]}")
 
