@@ -690,9 +690,13 @@ impl ImageNorm {
     }
 }
 
-/// Round `value` to the nearest multiple of `factor`.
+/// Round `value` to the nearest multiple of `factor`, a half going to the even multiple.
+///
+/// The processor this follows does `round(height / factor) * factor` in Python, whose `round`
+/// breaks a tie to even (720 / 32 = 22.5 gives 22, not 23). `f64::round` breaks it away from
+/// zero and lands a whole factor row off at every such size, 1280×720 among them.
 fn round_by_factor(value: f64, factor: usize) -> usize {
-    ((value / factor as f64).round() as usize).max(1) * factor
+    ((value / factor as f64).round_ties_even() as usize).max(1) * factor
 }
 fn floor_by_factor(value: f64, factor: usize) -> usize {
     (value / factor as f64).floor() as usize * factor
@@ -1362,6 +1366,19 @@ mod tests {
         let min_pixels = 64 * 32 * 32;
         let (h, w) = smart_resize(40, 30, FACTOR, min_pixels, 16384 * 32 * 32).unwrap();
         assert!(h * w >= min_pixels, "{h}×{w} = {} px", h * w);
+    }
+
+    /// A side that is an odd multiple of half a factor sits exactly between two grid sizes. The
+    /// reference rounds it to the even multiple (Python's `round`), so 720 is 22 rows of 32, not 23.
+    #[test]
+    fn smart_resize_breaks_a_tie_to_the_even_multiple() {
+        let (min_pixels, max_pixels) = (16 * 32 * 32, 1024 * 32 * 32);
+        assert_eq!(
+            smart_resize(720, 1280, FACTOR, min_pixels, max_pixels),
+            Ok((704, 1280))
+        );
+        // 2.5 -> 2 and 3.5 -> 4: the tie goes to whichever multiple is even, not always down.
+        assert_eq!(smart_resize(80, 112, FACTOR, 1, max_pixels), Ok((64, 128)));
     }
 
     #[test]

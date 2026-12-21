@@ -1474,21 +1474,32 @@ impl Qwen4ExpRunner {
     }
 }
 
+/// `encoded` on the patch grid of `tower`, or the reason it cannot be. Both failures are the
+/// client's to fix (a flag, a checkpoint, a file), so each is a 400 and not a 5xx an SDK would retry.
+fn prepare_for(
+    tower: Option<&crate::qwen35_config::NativeQwen36VisionConfig>,
+    norm: crate::qwen36_vision::ImageNorm,
+    encoded: &[u8],
+) -> Result<crate::qwen36_vision::PreparedImage> {
+    let client = |why: String| anyhow::Error::new(crate::chat_io::UnsupportedRequest(why));
+    let tower = tower.ok_or_else(|| {
+        client("image input requires LUMEN_VISION=1 and a checkpoint with a vision tower".into())
+    })?;
+    crate::qwen36_vision::prepare_image_with(encoded, tower, norm)
+        .map_err(|e| client(format!("image cannot be read: {e}")))
+}
+
 impl Qwen4ExpRunner {
     /// Decode and resize one image onto the tower's patch grid.
     pub(crate) fn prepare_image(
         &self,
         encoded: &[u8],
     ) -> Result<crate::qwen36_vision::PreparedImage> {
-        let tower = self.model.vision().ok_or_else(|| {
-            anyhow!("image input requires LUMEN_VISION=1 and a checkpoint with a vision tower")
-        })?;
-        crate::qwen36_vision::prepare_image_with(
-            encoded,
-            tower.config(),
+        prepare_for(
+            self.model.vision().map(|tower| tower.config()),
             self.model.config().image_norm,
+            encoded,
         )
-        .map_err(|e| anyhow!(e))
     }
 
     /// The id whose rows an image's features replace, when the tower is loaded.
@@ -2328,6 +2339,39 @@ pub(crate) mod tests {
     /// Resident weights for the plan tests: 3.6 GB, what the plan assumed for every build before
     /// it read them from the checkpoint.
     const TRUNK: u64 = 3_600_000_000;
+
+    /// An image the server cannot take is the client's error either way (no tower to read it with,
+    /// or bytes that are not an image): the server answers 400, and an SDK does not retry a 5xx.
+    #[test]
+    fn an_image_the_server_cannot_take_is_the_clients_error() {
+        use crate::chat_io::UnsupportedRequest;
+        use crate::qwen36_vision::ImageNorm;
+        let config: crate::qwen35_config::NativeQwen36VisionConfig =
+            serde_json::from_value(serde_json::json!({
+                "depth": 1, "hidden_size": 16, "num_heads": 2, "intermediate_size": 32,
+                "in_channels": 3, "patch_size": 16, "temporal_patch_size": 2,
+                "spatial_merge_size": 2, "num_position_embeddings": 16, "out_hidden_size": 8
+            }))
+            .unwrap();
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(96, 96)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let refused = |tower, bytes: &[u8]| -> String {
+            let Err(error) = prepare_for(tower, ImageNorm::CLIP, bytes) else {
+                panic!("the image was taken");
+            };
+            error
+                .downcast_ref::<UnsupportedRequest>()
+                .expect("a client error, not a server one")
+                .0
+                .clone()
+        };
+        assert!(refused(None, &png).contains("LUMEN_VISION=1"));
+        assert!(refused(Some(&config), b"not an image").contains("image cannot be read"));
+        let image = prepare_for(Some(&config), ImageNorm::CLIP, &png).unwrap();
+        assert!(image.num_tokens > 0);
+    }
 
     #[test]
     fn a_copy_changes_the_identity_of_persisted_state_and_no_copy_leaves_it_alone() {

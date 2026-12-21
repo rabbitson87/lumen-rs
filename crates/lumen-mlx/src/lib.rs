@@ -5602,13 +5602,24 @@ impl MlxQwen35Backend {
         effort: Option<crate::chat_io::ReasoningEffort>,
     ) -> Result<(Vec<u32>, Vec<crate::qwen36_vision::PreparedImage>)> {
         let attached = self.attach_image_blocks(messages, images)?;
-        let ids = self.encode_prompt(&format_qwen3_chat(
-            messages,
-            &attached.per_message,
-            thinking,
-            effort,
-            self.preserves_thinking_on_replay,
-        ))?;
+        let prompt = if self.qwen4_chat {
+            qwen4_chat::render_with_images(
+                PromptSource::Flat(messages),
+                &attached.per_message,
+                thinking,
+                &[],
+                effort,
+            )?
+        } else {
+            format_qwen3_chat(
+                messages,
+                &attached.per_message,
+                thinking,
+                effort,
+                self.preserves_thinking_on_replay,
+            )
+        };
+        let ids = self.encode_prompt(&prompt)?;
         let ids = self.expand_image_placeholders(&ids, &attached.counts)?;
         Ok((ids, attached.prepared))
     }
@@ -5796,13 +5807,23 @@ impl MlxQwen35Backend {
             format_qwen3_chat_with_tools_and_images, qwen35_tool_choice_prefill,
         };
         let attached = self.attach_image_blocks(messages, images)?;
-        let prompt_only = format_qwen3_chat_with_tools_and_images(
-            messages,
-            &attached.per_message,
-            thinking,
-            tools,
-            effort,
-        );
+        let prompt_only = if self.qwen4_chat {
+            qwen4_chat::render_with_images(
+                PromptSource::Flat(messages),
+                &attached.per_message,
+                thinking,
+                tools,
+                effort,
+            )?
+        } else {
+            format_qwen3_chat_with_tools_and_images(
+                messages,
+                &attached.per_message,
+                thinking,
+                tools,
+                effort,
+            )
+        };
         let prefill = qwen35_tool_choice_prefill(tool_choice);
         let (ids, prefill_tokens) = self.encode_with_prefill_split(&prompt_only, &prefill)?;
         let ids = self.expand_image_placeholders(&ids, &attached.counts)?;
@@ -5925,10 +5946,10 @@ impl MlxQwen35Backend {
         for (i, turn) in turns.iter().enumerate() {
             let attached = images.get(i).map(Vec::as_slice).unwrap_or(&[]);
             if !attached.is_empty() && !matches!(turn, ChatTurn::User(_)) {
-                return Err(anyhow!(
-                    "images can only be attached to a user message on the Qwen 3.6 \
-                     tool-calling path"
-                ));
+                return Err(anyhow::Error::new(crate::chat_io::UnsupportedRequest(
+                    "images can only be attached to a user message on the tool-calling path"
+                        .to_string(),
+                )));
             }
             for bytes in attached {
                 let p = self.runner.prepare_image(bytes)?;
@@ -5938,9 +5959,19 @@ impl MlxQwen35Backend {
             per_turn.push(attached.len());
         }
 
-        let prompt_only = format_qwen3_chat_with_tools_from_history_and_images(
-            turns, &per_turn, thinking, tools, effort,
-        );
+        let prompt_only = if self.qwen4_chat {
+            qwen4_chat::render_with_images(
+                PromptSource::History(turns),
+                &per_turn,
+                thinking,
+                tools,
+                effort,
+            )?
+        } else {
+            format_qwen3_chat_with_tools_from_history_and_images(
+                turns, &per_turn, thinking, tools, effort,
+            )
+        };
         let prefill = qwen35_tool_choice_prefill(tool_choice);
         let (ids, prefill_tokens) = self.encode_with_prefill_split(&prompt_only, &prefill)?;
         let ids = self.expand_image_placeholders(&ids, &counts)?;
