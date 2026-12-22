@@ -783,6 +783,59 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// The image tower's file sits in the model folder whether or not images are served. The plan
+    /// counts it once, and only while `LUMEN_VISION` is on the way the server reads it.
+    #[test]
+    fn qwen4_plan_counts_the_image_tower_only_while_it_is_on() {
+        let (root, dir) = qwen4_fixture("vision");
+        let mut cfg = PersistentConfig {
+            models_dir: root.clone(),
+            active_model: Some("local-q4".into()),
+            ..Default::default()
+        };
+        cfg.context.default_max_tokens = 0;
+        cfg.advanced.batched_engine = false;
+        let calculate = |c: &PersistentConfig| preview_with_ram(c, Some(12), 36 * GIB).unwrap();
+        let without = calculate(&cfg);
+
+        // A 1 GiB BF16 tower, named as the converter writes it.
+        sparse_safetensors(
+            &dir.join("vision.safetensors"),
+            &json!({
+                "vision_tower.blocks.0.attn.qkv.weight":{"dtype":"BF16","data_offsets":[0,GIB]}
+            }),
+            GIB,
+        );
+        let off = calculate(&cfg);
+        assert_eq!(
+            off.weights_bytes, without.weights_bytes,
+            "the file alone costs nothing"
+        );
+        assert_eq!(off.expert_pool_bytes, without.expert_pool_bytes);
+        assert_eq!(off.resident_experts, Some(true));
+
+        // Only the spellings the server accepts count, and the tower is not widened like the
+        // trunk's BF16 scales.
+        for value in ["0", "off", " 1", "True", ""] {
+            cfg.env_overrides
+                .insert("LUMEN_VISION".into(), value.into());
+            assert_eq!(
+                calculate(&cfg).weights_bytes,
+                without.weights_bytes,
+                "{value:?}"
+            );
+        }
+        for value in ["1", "true", "TRUE", "yes"] {
+            cfg.env_overrides
+                .insert("LUMEN_VISION".into(), value.into());
+            let on = calculate(&cfg);
+            assert_eq!(on.weights_bytes, without.weights_bytes + GIB, "{value}");
+            assert_eq!(on.expert_pool_bytes, without.expert_pool_bytes, "{value}");
+            assert_eq!(on.resident_experts, Some(true), "{value}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn auto_memory_defaults_on_for_existing_profiles_and_preserves_opt_out() {
         let old = "max = 32000\nsliding = 1024\nprefill = 4096\n";

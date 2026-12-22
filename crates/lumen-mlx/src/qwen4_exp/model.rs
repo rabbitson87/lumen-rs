@@ -1435,6 +1435,17 @@ impl Qwen4ExpModel {
                 );
                 None
             }
+            None if crate::vision_splice::tower::vision_enabled() => {
+                let hint = if cfg.qwen4_moe {
+                    " (add the tower to this converted checkpoint with `scripts/convert_qwen4.py --vision-only`)"
+                } else {
+                    ""
+                };
+                eprintln!(
+                    "[qwen4_exp] LUMEN_VISION=1 but config.json has no vision_config: image input stays off{hint}"
+                );
+                None
+            }
             _ => None,
         };
         weights.sanitize()?;

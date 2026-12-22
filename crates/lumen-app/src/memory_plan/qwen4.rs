@@ -12,6 +12,8 @@ use std::time::SystemTime;
 
 /// The draft head's file: the server reads it only when speculation is on.
 const HEAD_FILE: &str = "mtp.safetensors";
+/// The image tower's file: the server reads it only under `LUMEN_VISION=1`.
+const VISION_FILE: &str = "vision.safetensors";
 
 #[derive(Clone, Copy, Default)]
 struct Weights {
@@ -20,6 +22,9 @@ struct Weights {
     /// What the head adds to each, kept apart because it counts only while it is on.
     head_trunk: u64,
     head_experts: u64,
+    /// The image tower, kept apart for the same reason. It is loaded as stored, BF16 and all, so
+    /// unlike the trunk's scales it is not widened.
+    vision: u64,
 }
 
 impl Weights {
@@ -47,6 +52,14 @@ fn draft_head_on(cfg: &PersistentConfig) -> bool {
         .is_some_and(|v| matches!(v.trim(), "auto" | "on" | "1" | "true"))
 }
 
+/// Whether the launch turns the image tower on: `LUMEN_VISION` as the server reads it, exactly (no
+/// trimming, no other spelling), so the plan never counts a tower the server does not load.
+fn vision_on(cfg: &PersistentConfig) -> bool {
+    cfg.env_overrides
+        .get("LUMEN_VISION")
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+}
+
 // Slider updates change the budget, not the checkpoint. Keep just the most
 // recent set of headers' totals and invalidate on replacement of any shard.
 type Shards = Vec<(PathBuf, u64, SystemTime)>;
@@ -68,7 +81,9 @@ fn weights(dir: &Path) -> Option<Weights> {
     }
     let mut total = Weights::default();
     for (path, len, _) in &files {
-        let is_head = path.file_name().is_some_and(|name| name == HEAD_FILE);
+        let file = path.file_name();
+        let is_head = file.is_some_and(|name| name == HEAD_FILE);
+        let is_vision = file.is_some_and(|name| name == VISION_FILE);
         let (header, tensors) = models::safetensors_header(path)?;
         let body = len.checked_sub(header + 8)?;
         for (name, t) in tensors.as_object()? {
@@ -81,7 +96,9 @@ fn weights(dir: &Path) -> Option<Weights> {
             let offsets = &t["data_offsets"];
             let end = offsets[1].as_u64().filter(|&n| n <= body)?;
             let bytes = end.checked_sub(offsets[0].as_u64()?)?;
-            if name.contains(".switch_mlp.") {
+            if is_vision {
+                total.vision = total.vision.checked_add(bytes)?;
+            } else if name.contains(".switch_mlp.") {
                 let sum = if is_head {
                     &mut total.head_experts
                 } else {
@@ -127,6 +144,13 @@ pub(super) fn plan(
     // serves a load with a head from the pool, never with every expert held.
     let head = (draft_head_on(cfg) && w.head() > 0).then(|| w.head());
     let w = if head.is_some() { w.with_head() } else { w };
+    // The tower counts like the trunk while it is on; with it off the file is never read.
+    let w = Weights {
+        trunk: w
+            .trunk
+            .saturating_add(if vision_on(cfg) { w.vision } else { 0 }),
+        ..w
+    };
     let effective = device.cap(cfg).min((budget_gb as u64).saturating_mul(GIB));
     let sessions = sessions(cfg, Family::Qwen4);
     // Each live sequence can also hold one rollback point.

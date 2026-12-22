@@ -7695,6 +7695,214 @@ static DEFECTS: &[Defect] = &[
         )],
         ..PLAIN
     },
+    Defect {
+        name: "qwen4-chat-image-left-out-of-its-message",
+        symptom: "an image attached to a user message never reached the rendered prompt (the official `<|vision_start|><|image_pad|><|vision_end|>` block is what the placeholder expansion looks for), so a valid image request failed with a server error and, with images elsewhere in the conversation, the runs would have gone to the wrong images",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_chat.rs",
+            find: "s.push_str(\"<|im_start|>user\\n\");\n            push_body(s, images, text, Trim::None);",
+            replace: "s.push_str(\"<|im_start|>user\\n\");\n            push_body(s, 0, text, Trim::None); // defect: the images never lead their message",
+        }],
+        guards: &[mlx(
+            "qwen4_chat::tests::images_lead_their_message_as_the_official_template_renders_them",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-chat-image-on-an-assistant-turn-is-dropped",
+        symptom: "an image attached to an assistant turn was silently left out of the prompt while its placeholder run was still counted, so every later image was spliced onto the wrong run of image tokens",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_chat.rs",
+            find: "ChatTurn::Assistant { .. } if images > 0 => {",
+            replace: "ChatTurn::Assistant { .. } if false && images > 0 => { // defect: an image on an assistant turn is dropped",
+        }],
+        guards: &[mlx(
+            "qwen4_chat::tests::an_assistant_message_takes_no_image",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "smart-resize-rounds-a-half-away-from-the-even-multiple",
+        symptom: "the resize followed Rust's rounding, which breaks a tie away from zero, where the processor it follows uses Python's, which breaks it to the even multiple: 1280x720 came out a whole 32-pixel row taller (736) than the reference (704), so the model saw a different grid than it was trained on",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen36_vision.rs",
+            find: "(value / factor as f64).round_ties_even() as usize",
+            replace: "(value / factor as f64).round() as usize /* defect: a tie goes away from zero */",
+        }],
+        guards: &[mlx(
+            "qwen36_vision::tests::smart_resize_breaks_a_tie_to_the_even_multiple",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-image-pixels-normalized-as-the-upstream-file-says",
+        symptom: "the 35B-A3B took its pixel normalization from `preprocessor_config.json` (0.5 / 0.5), under which it read 51 of 96 random five-letter codes exactly against 80 of 96 with CLIP's constants, so a checkpoint that happened to carry the upstream file read text in images far worse",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/config.rs",
+            find: "cfg.image_norm = if cfg.qwen4_moe {",
+            replace: "cfg.image_norm = if false /* defect: the file wins */ {",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::tests::qwen4_moe_image_normalization_ignores_the_preprocessor_config",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-unreadable-image-is-a-server-error",
+        symptom: "bytes that were not an image (or one over the size limits) came back as HTTP 500 \"inference error: read image dimensions\", which an SDK retries, instead of the client's 400",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: ".map_err(|e| client(format!(\"image cannot be read: {e}\")))",
+            replace: ".map_err(|e| anyhow::anyhow!(e)) // defect: the client's file is a server error",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::an_image_the_server_cannot_take_is_the_clients_error",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-image-without-a-tower-is-a-server-error",
+        symptom: "an image sent to a server started without `LUMEN_VISION=1` was refused with HTTP 500, which an SDK retries, instead of a 400 that names the flag",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
+            find: "client(\"image input requires LUMEN_VISION=1 and a checkpoint with a vision tower\".into())",
+            replace: "anyhow::anyhow!(\"image input requires LUMEN_VISION=1 and a checkpoint with a vision tower\") // defect: a 5xx",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::runner::tests::an_image_the_server_cannot_take_is_the_clients_error",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-plan-counts-an-image-tower-that-is-off",
+        symptom: "the app's plan summed every safetensors file in the model folder, so the image tower (0.9 GB, never read without LUMEN_VISION=1) took its bytes out of the expert pool and the context",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "if vision_on(cfg) { w.vision } else { 0 }",
+            replace: "w.vision /* defect: the tower counts while it is off */",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_plan_counts_the_image_tower_only_while_it_is_on",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-plan-ignores-an-image-tower-that-is-on",
+        symptom: "with LUMEN_VISION=1 set, the app's plan left the tower's 0.9 GB out, so the context and the pool were sized on memory the tower then took at load",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "if vision_on(cfg) { w.vision } else { 0 }",
+            replace: "if vision_on(cfg) { 0 } else { 0 } /* defect: the tower's bytes are never counted */",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_plan_counts_the_image_tower_only_while_it_is_on",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-plan-widens-the-image-tower-like-trunk-scales",
+        symptom: "the tower's BF16 tensors fell into the trunk's count, which doubles BF16 because the server widens the trunk's scales; the tower is loaded as stored, so the plan took 0.9 GB more than the server holds",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/memory_plan/qwen4.rs",
+            find: "if is_vision {",
+            replace: "if false && is_vision { // defect: the tower is counted as trunk",
+        }],
+        guards: &[app(
+            "memory_plan::tests::qwen4_plan_counts_the_image_tower_only_while_it_is_on",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-label-calls-a-checkpoint-with-a-tower-text-only",
+        symptom: "a converted Qwen4 that carries its image tower was labeled \"(text)\" in the model list, so a user could not tell which downloaded build reads images",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "if qwen4_has_image_tower(&scan_dir) {",
+            replace: "if false /* defect: the tower is never noticed */ {",
+        }],
+        guards: &[app(
+            "models::tests::only_complete_converted_qwen4_text_models_are_launchable",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-chat-tool-result-image-stays-where-the-result-was",
+        symptom: "a history puts tool results into call order, but the image count of a result stayed at the position the result moved from, so an image attached to one tool result was rendered on another's and the placeholder runs paired with the wrong images",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_chat.rs",
+            find: "push_turn(&mut s, turn, images_on(turn_index))?;",
+            replace: "{ let _ = turn_index; push_turn(&mut s, turn, images_on(at))?; } // defect: the count stays behind",
+        }],
+        guards: &[mlx(
+            "qwen4_chat::tests::a_tool_result_takes_its_images_with_it_when_the_results_are_put_in_order",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-chat-image-on-an-assistant-turn-is-a-server-error",
+        symptom: "an image attached to an assistant message was refused with HTTP 500, which an SDK retries, instead of the client's 400",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_chat.rs",
+            find: "return Err(UnsupportedRequest(\n                \"an image can only be attached to a system, user or tool message\".to_string(),\n            )\n            .into());",
+            replace: "return Err(anyhow::anyhow!(\"an image can only be attached to a system, user or tool message\")); // defect: a 5xx",
+        }],
+        guards: &[mlx(
+            "qwen4_chat::tests::an_assistant_message_takes_no_image",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-image-prompt-built-on-the-qwen3-template",
+        symptom: "a Qwen4 image request without tools was rendered with the Qwen3 chat template, which has no reasoning-effort system block and a different thinking header, so the model saw a prompt it was not trained on around the picture, with no error to say so",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "let prompt = if self.qwen4_chat {\n            qwen4_chat::render_with_images(",
+            replace: "let prompt = if false && self.qwen4_chat { // defect: the Qwen3 template\n            qwen4_chat::render_with_images(",
+        }],
+        guards: &[mlx(
+            "tests::the_image_prompt_builders_use_the_qwen4_template_on_a_qwen4_backend",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-tool-image-prompt-built-on-the-qwen3-template",
+        symptom: "a Qwen4 image request with tools, sent as a flat message list, was rendered with the Qwen3 tool template instead of Qwen4's, so the tools block and the thinking header the model was trained on were both wrong",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "let prompt_only = if self.qwen4_chat {\n            qwen4_chat::render_with_images(\n                PromptSource::Flat(messages),",
+            replace: "let prompt_only = if false && self.qwen4_chat { // defect: the Qwen3 template\n            qwen4_chat::render_with_images(\n                PromptSource::Flat(messages),",
+        }],
+        guards: &[mlx(
+            "tests::the_image_prompt_builders_use_the_qwen4_template_on_a_qwen4_backend",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-history-image-prompt-built-on-the-qwen3-template",
+        symptom: "a Qwen4 image request with tool-call history was rendered with the Qwen3 tool template instead of Qwen4's, so the tools block, the tool-result turns and the thinking header the model was trained on were all wrong",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "let prompt_only = if self.qwen4_chat {\n            qwen4_chat::render_with_images(\n                PromptSource::History(turns),",
+            replace: "let prompt_only = if false && self.qwen4_chat { // defect: the Qwen3 template\n            qwen4_chat::render_with_images(\n                PromptSource::History(turns),",
+        }],
+        guards: &[mlx(
+            "tests::the_image_prompt_builders_use_the_qwen4_template_on_a_qwen4_backend",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-history-image-on-another-turn-is-a-server-error",
+        symptom: "an image on a system or tool turn of a tool-calling request was refused with HTTP 500, which an SDK retries, instead of the client's 400",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "return Err(anyhow::Error::new(crate::chat_io::UnsupportedRequest(",
+            replace: "return Err(anyhow::Error::new(std::io::Error::other( // defect: a 5xx",
+        }],
+        guards: &[mlx(
+            "tests::an_image_on_another_turn_than_the_users_is_a_client_error_on_the_history_path",
+        )],
+        ..PLAIN
+    },
 ];
 
 /// The file a mutation edits.
