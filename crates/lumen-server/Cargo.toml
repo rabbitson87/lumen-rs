@@ -22,6 +22,8 @@ base64 = "0.23.1"
 
 atomic_http = { workspace = true }
 tokio = { workspace = true }
+# getrlimit/setrlimit: the open-file limit (`listener::raise_open_file_limit`).
+libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

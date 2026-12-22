@@ -1833,6 +1833,7 @@ dependencies = [
  "atomic_http",
  "base64 0.23.1",
  "dotenvy",
+ "libc",
  "lumen-core",
  "lumen-mlx",
  "serde",

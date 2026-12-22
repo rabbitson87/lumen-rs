@@ -78,6 +78,15 @@ The supervisor looks for `lumen-server` in this order:
 4. `lumen-server` on `$PATH`
 5. Workspace target dir (`target/{release,debug}/lumen-server`) — dev fallback
 
+## Server exits
+
+When the server ends without being stopped from the app, the status shows how
+(`server exited unexpectedly: killed by SIGKILL (signal 9): …`) and
+`server-exits.log`, beside `config.toml`, gets one record: when, pid, model, how
+long it ran, the exit code or signal, and the last 200 lines it printed on stderr
+(each cut at 400 characters). The log is restarted past 256 KB, the old one kept as
+`server-exits.log.1`. `crates/lumen-app/src/server_exit.rs` holds it.
+
 ## Config file
 
 Lives at `~/Library/Application Support/ai.lumen.app/config.toml`. Edit manually or via

@@ -11,7 +11,7 @@ use lumen_server::embedding::EmbeddingHandle;
 use lumen_server::embedding::EmbeddingService;
 use lumen_server::engine::{EngineHandle, InferenceEngine};
 use lumen_server::types::AnthropicError;
-use lumen_server::{catalog, routes};
+use lumen_server::{catalog, listener, routes};
 use std::sync::Arc;
 
 /// Default image model id surfaced in `/v1/models` and image responses.
@@ -284,6 +284,10 @@ async fn main() -> Result<(), SendableError> {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(DEFAULT_PORT);
+
+    // Every client connection, mapped shard and pack file takes a file descriptor, and the
+    // desktop app starts this process with macOS's default of 256. See `listener`.
+    listener::raise_open_file_limit();
 
     let serve_mode = resolve_serve_mode();
     eprintln!("[serve] mode = {serve_mode:?}");
@@ -619,8 +623,14 @@ async fn main() -> Result<(), SendableError> {
         std::process::exit(code);
     });
 
+    // A failed accept (a client that left before it was accepted, no free file descriptor) is
+    // logged and retried; it used to end `main`, and with it the model. See `listener`.
+    let mut accept_failures = 0u32;
     loop {
-        let accept = server.accept().await?;
+        let Some(accept) = listener::next_connection(server.accept(), &mut accept_failures).await
+        else {
+            continue;
+        };
         let handle = handle.clone();
         let embedding = embedding_handle.clone();
         let diffusion = diffusion_handle.clone();

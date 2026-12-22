@@ -744,6 +744,17 @@ log a warning at load when they are missing).
 [model tables](#models). Flash-Next is the one that runs a very large model in
 little memory.
 
+**The server stopped by itself** — the desktop app writes how it ended, and the
+last lines it printed, to `server-exits.log` beside `config.toml`
+(`~/Library/Application Support/ai.lumen.app/`). *killed by SIGKILL* is macOS
+ending the process, usually for memory, and leaves no other trace; *SIGABRT*
+is an uncaught C++ exception, named in the lines under it; *exited with code 1*
+is an error the server returned, named there too. A failed accept (a client
+that left, no free file descriptor) is logged as `[serve] accept failed` and
+retried, and the server raises its own open-file limit at start, so neither
+ends it. With `LUMEN_DUMP_PROMPT` on, one stderr line can be a whole prompt;
+the file keeps the first 400 characters of each line.
+
 ---
 
 ## Repo layout

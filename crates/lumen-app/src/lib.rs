@@ -12,4 +12,5 @@ pub mod memory_plan;
 pub mod models;
 pub mod pack_build;
 pub mod server;
+pub mod server_exit;
 pub mod sysinfo;
