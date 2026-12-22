@@ -718,7 +718,7 @@ detail.
 | Gemma 4 26B-A4B (NVFP4) | about 60 tok/s decode (Quality-Max), about 78 (Size-Min) | catalog |
 | Qwen 3.6 27B dense, MTP | about 17.5 tok/s decode | catalog |
 | Qwen 3.8 Flash-Next 4-bit | about 8 tok/s with 15 GB of expert cache (36 GB Mac); less with less memory, see [docs/flash-next.md](docs/flash-next.md) | catalog |
-| Qwen4 35B-A3B (local conversion, 4-bit) | 71–73 tok/s decode with every expert in memory, 33–35 from a 12 GB expert pool (greedy, 600 tokens, December 2026) | [docs/flash-next.md](docs/flash-next.md) |
+| Qwen4 35B-A3B (local conversion, 4-bit) | 71–73 tok/s decode with every expert in memory, 42–43 from a 12 GB expert pool (greedy, 600 tokens, December 2026) | [docs/flash-next.md](docs/flash-next.md) |
 | Qwen3-Embedding 0.6B | 2.2 ms/item batched | [bundled example](#run-the-bundled-examples) |
 
 ---
