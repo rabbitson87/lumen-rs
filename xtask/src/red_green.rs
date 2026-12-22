@@ -3642,11 +3642,96 @@ static DEFECTS: &[Defect] = &[
         symptom: "LUMEN_QWEN4_SHARED_AHEAD=0 still submitted every layer's shared expert on its own, so the plain order of the pool path could not be restored",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
-            find: "let shared_early = shared_ahead::get();",
-            replace: "let shared_early = true; // defect: the flag is not read",
+            find: "let shared = if shared_ahead::get() {",
+            replace: "let shared = if true { // defect: the flag is not read",
         }],
         guards: &[mlx(
             "qwen4_exp::tests::the_shared_expert_submitted_ahead_gives_the_plain_paths_logits",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gpu-queue-settles-without-waiting",
+        symptom: "a failed decode step returned while work it had queued was still running, and an error that work ran into was raised in the next request",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/queue_hold.rs",
+            find: "    let last = QueueHold::place()?;\n    let buffer = last.0.clone();\n    drop(last);\n    buffer.waitUntilCompleted();\n",
+            replace: "    return Ok(()); // defect: nothing is waited for\n    #[allow(unreachable_code)]\n",
+        }],
+        guards: &[mlx(
+            "queue_hold::tests::settling_waits_for_everything_submitted",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gpu-queue-hold-takes-no-place-in-the-queue",
+        symptom: "the empty command buffer was never enqueued, so work submitted behind it ran at once and read what the host had not written yet",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/queue_hold.rs",
+            find: "        buffer.enqueue();\n",
+            replace: "        // defect: no place taken\n",
+        }],
+        guards: &[mlx(
+            "queue_hold::tests::work_behind_a_hold_waits_and_reads_what_was_written_meanwhile",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-queued-layer-starts-before-its-experts",
+        symptom: "the GPU was let go when a layer call reached the routing thread instead of when its experts were in memory, so it gathered over the slots of the token before",
+        revert: &[
+            Mutation {
+                path: "crates/lumen-mlx/src/offload/mod.rs",
+                find: "            drop(call.hold);\n            if let Some(p) = &call.predicted {",
+                replace: "            if let Some(p) = &call.predicted {",
+            },
+            Mutation {
+                path: "crates/lumen-mlx/src/offload/mod.rs",
+                find: "            let call = call.into_inner();\n",
+                replace: "            let call = call.into_inner();\n            drop(call.hold); // defect: opened before the routing\n",
+            },
+        ],
+        guards: &[mlx(
+            "qwen4_exp::tests::a_queued_layer_waits_for_reads_slower_than_the_gpu",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-queued-step-hides-a-failed-read",
+        symptom: "a read that failed on the routing thread did not fail the step, whose logits were computed over stale experts and sampled from",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "                (Err(routing), Ok(_)) => routing,\n",
+            replace: "                (Err(_), Ok(out)) => return Ok(out), // defect: the error goes nowhere\n",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::tests::a_call_that_fails_behind_a_finished_step_fails_the_step",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-queued-step-loses-the-cause-of-a-failure",
+        symptom: "a step that failed because a read failed said only that the routing thread had stopped, and one that failed on the GPU could lose Metal's own text the same way",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "                (Err(routing), Err(step)) => routing.context(format!(\"{step:#}\")),\n",
+            replace: "                (Err(_), Err(step)) => step, // defect: one of the two is dropped\n",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::tests::a_failed_read_fails_the_queued_step_and_leaves_the_model_working",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-queue-ahead-ignores-its-flag",
+        symptom: "LUMEN_QWEN4_QUEUE_AHEAD=0 still queued every layer behind a hold, so the order it replaced could not be restored or measured against",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen4_exp/model.rs",
+            find: "            if queue_ahead::get() {",
+            replace: "            if true { // defect: the flag is not read",
+        }],
+        guards: &[mlx(
+            "qwen4_exp::tests::layers_queued_before_their_routing_give_the_resident_logits",
         )],
         ..PLAIN
     },

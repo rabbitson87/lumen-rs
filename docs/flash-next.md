@@ -147,8 +147,8 @@ holding the experts resident is +81% over the pool with the slices and +62% with
 A straight line through the two cuts (2.85 ms + 0.353 ms a layer without the slices, 3.01 ms + 0.297 ms
 with them) put the full 40 layers at about 59 tok/s without and 67 tok/s with the slices. The full
 model, every one of its 18.12 GB of experts resident, measured **71.2 and 73.0 tok/s** (600 greedy tokens
-after three warm-up rounds at 68.8-72.5), against 33.2-35.1 tok/s for a 12 GB pool: about 2.1 times as
-fast, and the greedy text is the same as the pool's (same md5). That run needed the plan's room: about
+after three warm-up rounds at 68.8-72.5), against 33.2-35.1 tok/s for a 12 GB pool at the time (42-43 now,
+see `LUMEN_QWEN4_QUEUE_AHEAD` below), and the greedy text is the same as the pool's (same md5). That run needed the plan's room: about
 22.5 GB at the default prompt reserve. On the 36 GB M3 Max with other apps open (about 17 GB held),
 making that room first pushes the other apps' pages to swap: three loads were stopped after 2.4, 4.8 and
 4.8 GB of swap growth (the stop was a guard of the measurement, not of the server), and the fourth, with
@@ -172,6 +172,41 @@ to `0` restores the plain order. `LUMEN_MOE_OVERLAP`, which hides an SSD read be
 not reached by a one-row step in this order; set `LUMEN_QWEN4_BUILD_AHEAD=0` to use it. These
 figures are the 35B-A3B checkpoint's. The 125B Flash-Next shares the runner, so it runs this order too,
 and was not measured with it; `=0` brings back the order it had.
+
+### Giving the GPU the next layer before the experts are there (`LUMEN_QWEN4_QUEUE_AHEAD`, on by default)
+
+In that order the GPU still stood idle for more than half of a token's time, and most of that was not the
+SSD: once a layer's experts were in memory, the host submitted the work that reads them, and the GPU started
+0.2 ms later, forty times a token. Now that work, and the whole next layer behind it, is in the GPU's queue
+before the routing is even known. An empty command buffer in front of it holds it back, and a thread of its
+own lets it go once the experts are in the pool and their slot numbers are written. The main thread goes on
+building meanwhile. The graph and the kernels are the same, so the output is **identical to the bit**.
+
+Qwen4-35B-A3B on a 36 GB M3 Max, through the server, against the order before it, the same replies in every
+run (8 prompts, another topic before each; a reply now and then takes much longer in both orders, so each
+prompt counts with its best run of two or three):
+
+| Pool | Server just started | Server that has been serving |
+|---|---:|---:|
+| 12 GB (3 prompts, up to 600 tokens each) | 27.9 → 23.6 ms a token, +18% | |
+| 8 GB | 34.0 → 30.4 ms a token, +12% | 32.4 → 28.6 ms a token, +13% |
+| 4.63 GB | 44.9 → 43.6 ms a token, +4% | +9% to +12% |
+
+Where an 8 GB token's time goes (GPU idle, ms a token, four of the prompts):
+
+| | Before | Now |
+|---|---:|---:|
+| Experts there, until the GPU runs | 9.1 | 5.1 |
+| SSD, and settling the reads ahead | 7.4 | 7.7 |
+| Routing done, until the host has it | 1.4 | 1.0 |
+| Between two tokens | 0.8 | 0.6 |
+| **GPU idle, of the token's time** | **18.7 of 33.6 (56%)** | **14.4 of 29.1 (50%)** |
+
+What is left is the SSD and about 0.1 ms a layer that the driver takes to start a command buffer. The price is
+about one more CPU core while a reply is generated (59 → 82 ms of CPU time a token at 8 GB): the thread looks
+for the routing instead of sleeping, since waking it costs 20 us a layer. On a battery that may matter more
+than the speed; `LUMEN_QWEN4_QUEUE_AHEAD=0` brings the order above back. Not measured: Flash-Next, which shares
+the runner, and other Macs.
 
 ### Smaller command buffers (`LUMEN_QWEN4_SMALL_COMMAND_BUFFERS`, on by default)
 
