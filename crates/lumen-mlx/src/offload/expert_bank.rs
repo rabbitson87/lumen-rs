@@ -245,6 +245,12 @@ impl ExpertBank {
         self.copied
     }
 
+    /// Hold the reads to `gbps` GB/s from here on (`None` lets them go).
+    #[cfg(test)]
+    pub(crate) fn slow_reads(&self, gbps: Option<f64>) {
+        self.io.set_throttle(gbps);
+    }
+
     pub(crate) fn io_profile(&self) -> &IoProfile {
         self.io.profile()
     }

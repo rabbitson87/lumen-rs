@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 
 use anyhow::{Context, Result, anyhow, bail};
 use mlx_rs::ops::indexing::{TryIndexOp, put_along_axis, take_along_axis};
@@ -16,6 +18,7 @@ use super::config::{LayerKind, Qwen4ExpConfig, TOKEN_EMBEDDING, kv_bf16};
 use super::ngram::NgramHasher;
 use super::ngram_table::{DEFAULT_ROW_CACHE, FileTable, NgramTable, ResidentTable, ShardArrays};
 use crate::decode_probe::{self as probe, Stage};
+use crate::handoff::Handoff;
 use crate::kv_disk::{ArrayRecord, LayerKindTag, LayerMeta, RecordArray, array_at, push_record};
 use crate::native_attention::{sdpa, sdpa_with_mask};
 use crate::native_cache::NativeKvCache;
@@ -31,7 +34,8 @@ use crate::native_rope::rope;
 use crate::native_ssm::{compute_g, gated_delta_step_kernel};
 use crate::offload::lowbit::LowbitSpec;
 use crate::offload::trace::PREDICT_TOP;
-use crate::offload::{IoMode, IoTuning, MoeOffload, Prediction};
+use crate::offload::{IoMode, IoTuning, MoeOffload, Prediction, QueuedCall, SlotIndices};
+use crate::queue_hold::QueueHold;
 use crate::qwen3_5_moe::{NativeWeights, ResolvedLinear};
 
 mod gdn;
@@ -467,13 +471,14 @@ const EARLY_EVERY: usize = 4;
 #[cfg(test)]
 thread_local! {
     /// How often each early hand-over ran on this thread: slices of a resident step, shared
-    /// experts submitted ahead. A test's proof that a flag it turns on reached its code.
-    static REACHED: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+    /// experts submitted ahead, layers queued behind a hold. A test's proof that a flag it turns
+    /// on reached its code.
+    static REACHED: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
-/// `[slices, shared experts]` handed over early on this thread so far.
+/// `[slices, shared experts, held layers]` handed over early on this thread so far.
 #[cfg(test)]
-pub(super) fn reached() -> [usize; 2] {
+pub(super) fn reached() -> [usize; 3] {
     REACHED.with(|c| c.get())
 }
 
@@ -509,6 +514,29 @@ lumen_flags::flag! {
         kind: Optimization,
     }
 }
+
+lumen_flags::flag! {
+    /// In the pipelined decode ([`build_ahead`]), give the GPU each layer's routed experts and the
+    /// whole next layer before the routing is known, held back in its queue ([`QueueHold`]) until
+    /// the experts are in memory and their slot numbers written, which a thread of its own sees
+    /// to while this one goes on building. The GPU then starts as soon as the experts are there,
+    /// where it used to idle through the submission as well. The same graph and kernels, so the
+    /// output is bit-identical. Qwen4 35B-A3B on an M3 Max, greedy text equal in every run: 12 GB
+    /// pool +18% (35.9 -> 42.4 tok/s); 8 GB pool +12% on a server just started (34.0 -> 30.4 ms
+    /// a token), +13% on one that has been serving; 4.63 GB pool +4% and +9 to +12%. It costs
+    /// about one more CPU core while a reply is generated (59 -> 82 ms of CPU time a token at
+    /// 8 GB), as that thread looks for the routing instead of sleeping until it is there. `0`
+    /// submits each segment after its experts have been placed, and sleeps.
+    pub(crate) queue_ahead {
+        env: "LUMEN_QWEN4_QUEUE_AHEAD",
+        default: true,
+        kind: Optimization,
+    }
+}
+
+/// Layer calls built and submitted before the call being routed is done, beyond the next one.
+/// 0, 1 and 2 ran at the same speed.
+const QUEUED_CALLS: usize = 1;
 
 lumen_flags::flag! {
     /// Read the token embedding's rows from the checkpoint's files instead of holding the table
@@ -900,6 +928,20 @@ struct Layer {
     moe: MoeLayer,
     /// Index into [`Qwen4ExpCache::ple_conv`] when this layer injects n-grams.
     ple: Option<(usize, Ple)>,
+}
+
+/// A layer call whose routing has been submitted ([`Qwen4ExpModel::submit_routing`]): what the
+/// rest of the layer's graph is built from, and what its expert offload call needs.
+struct SubmittedCall {
+    /// The routing's `[.., k]` shape, its scores, and its ids flattened.
+    shape: Vec<i32>,
+    scores: Array,
+    flat: Array,
+    k: usize,
+    /// The next layer's ranking, submitted with the routing.
+    predicted: Option<Prediction>,
+    /// The shared expert's output, when it went ahead ([`shared_ahead`]).
+    shared: Option<Array>,
 }
 
 /// What a layer's graph holds when it reaches the MoE block.
@@ -2132,9 +2174,6 @@ impl Qwen4ExpModel {
         if cache.layers.len() != self.layers.len() {
             bail!("qwen4_exp forward: cache has {} layers", cache.layers.len());
         }
-        let cfg = &self.cfg;
-        let l = ids.len() as i32;
-
         // Tokens the n-gram hashes see: the carried tail, then this call's tokens.
         let mut history = cache.ngram_tail.clone();
         history.extend_from_slice(ids);
@@ -2157,6 +2196,12 @@ impl Qwen4ExpModel {
             _ => None,
         };
         if let Some(off) = ahead {
+            if queue_ahead::get() {
+                return self.routed_beside(off, |calls| {
+                    let h = self.layers_queued(off, calls, h, ids.len(), &history, cache)?;
+                    self.finish_step(h, ids, last_only, &history, cache)
+                });
+            }
             h = self.layers_ahead(off, h, ids.len(), &history, cache)?;
         } else {
             let slices = early_eval::get()
@@ -2189,7 +2234,20 @@ impl Qwen4ExpModel {
                 }
             }
         }
+        self.finish_step(h, ids, last_only, &history, cache)
+    }
 
+    /// The end of [`Self::forward`], from the streams `h` after the last layer: feed the draft
+    /// head's cache, compute the logits, and evaluate them with the sequence's new state.
+    fn finish_step(
+        &self,
+        h: Array,
+        ids: &[u32],
+        last_only: bool,
+        history: &[u32],
+        cache: &mut Qwen4ExpCache,
+    ) -> Result<Array> {
+        let l = ids.len() as i32;
         let first = cache.tokens == 0;
         if let Some(st) = cache.mtp.as_mut() {
             self.mtp_consume(st, ids, &h, first)
@@ -2207,7 +2265,7 @@ impl Qwen4ExpModel {
         };
 
         cache.tokens += ids.len();
-        let keep = cfg.ngram_size - 1;
+        let keep = self.cfg.ngram_size - 1;
         cache.ngram_tail = history[history.len() - keep..].to_vec();
         let logits = to_f32(logits)?;
         let mut pending = cache.arrays();
@@ -2920,7 +2978,7 @@ impl Qwen4ExpModel {
     }
 
     /// Where this pass reads the routed experts from, when they are offloaded.
-    fn expert_source(&self) -> Option<&MoeOffload> {
+    pub(super) fn expert_source(&self) -> Option<&MoeOffload> {
         match self.low_in_use() {
             Some(low) => Some(&low.offload),
             None => self.offload.as_ref(),
@@ -3062,48 +3120,20 @@ impl Qwen4ExpModel {
         cache: &mut Qwen4ExpCache,
     ) -> Result<Array> {
         let n = self.layers.len();
-        let shared_early = shared_ahead::get();
+        let pool = off.pool_handles();
         let mut front = self.front_at(0, &h, rows, history, cache)?;
         for i in 0..n {
-            let layer = &self.layers[i];
-            let view = self.expert_view(&layer.moe);
-            let (inds, scores) =
-                moe_router(&front.x, &view).with_context(|| format!("layer {i}"))?;
-            let k = inds.shape().last().copied().unwrap_or(1).max(1) as usize;
-            let flat = mlx_rs::ops::reshape(&inds, &[-1])?;
-            let predicted =
-                self.next_layer_ranked(off, self.layers.get(i + 1), &front.h_mid, rows)?;
-            let mut submit = vec![&flat];
-            submit.extend(predicted.iter().map(|p| &p.ranked));
-            mlx_rs::transforms::async_eval(submit).with_context(|| format!("layer {i}: submit"))?;
-            // Its own submission, after the routing's: the readback waits for the routing's
-            // command buffer, not for this.
-            let shared = if shared_early {
-                let s = shared_graph(&front.x, &view)
-                    .with_context(|| format!("layer {i}: shared expert"))?;
-                mlx_rs::transforms::async_eval([&s])
-                    .with_context(|| format!("layer {i}: submit the shared expert"))?;
-                #[cfg(test)]
-                reach(1);
-                Some(s)
-            } else {
-                None
-            };
-            let (routed, slots) = off.routed_ahead(layer.moe.layer, inds.shape())?;
-            let moe_out = match &shared {
-                Some(s) => moe_after_routing_with_shared(&front.x, &view, &routed, &scores, s),
-                None => moe_after_routing(&front.x, &view, &routed, &scores),
-            }
-            .with_context(|| format!("layer {i}: moe block"))?;
+            let call = self.submit_routing(off, i, &front, rows)?;
+            let (moe_out, slots) = self.moe_ahead(off, i, &front, &call, &pool)?;
             h = self.layer_back(&front.h_mid, &moe_out, &front.inject)?;
             let next = if i + 1 < n {
                 Some(self.front_at(i + 1, &h, rows, history, cache)?)
             } else {
                 None
             };
-            off.route_ahead(layer.moe.layer, &flat, k, &slots)
+            off.route_ahead(self.layers[i].moe.layer, &call.flat, call.k, &slots)
                 .with_context(|| format!("layer {i}: expert offload routing failed"))?;
-            if let Some(p) = &predicted {
+            if let Some(p) = &call.predicted {
                 off.predicted(p)
                     .with_context(|| format!("layer {i}: read ahead"))?;
             }
@@ -3113,6 +3143,138 @@ impl Qwen4ExpModel {
             }
         }
         Ok(h)
+    }
+
+    /// Run `step` with a thread beside it that routes the layer calls it queues
+    /// ([`MoeOffload::route_queued`]). A failed call fails the step, whatever `step` made of the
+    /// stale experts it then computed with. A failed step leaves nothing of its own on the GPU.
+    pub(super) fn routed_beside<T>(
+        &self,
+        off: &MoeOffload,
+        step: impl FnOnce(SyncSender<Handoff<QueuedCall>>) -> Result<T>,
+    ) -> Result<T> {
+        std::thread::scope(|s| {
+            let (calls, queued) = sync_channel(QUEUED_CALLS);
+            let routing = std::thread::Builder::new()
+                .name("moe-route".into())
+                .spawn_scoped(s, move || off.route_queued(queued))
+                .context("start the routing thread")?;
+            let out = step(calls);
+            let routed = routing
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            let error = match (routed, out) {
+                (Ok(()), Ok(out)) => return Ok(out),
+                (Ok(()), Err(step)) => step,
+                (Err(routing), Ok(_)) => routing,
+                // Either can be the cause of the other: a GPU error is raised here and leaves
+                // the routing unreadable there.
+                (Err(routing), Err(step)) => routing.context(format!("{step:#}")),
+            };
+            Err(match crate::queue_hold::settle() {
+                Ok(()) => error,
+                Err(gpu) => error.context(format!("{gpu:#}")),
+            })
+        })
+    }
+
+    /// [`Self::layers_ahead`] with every segment submitted before the experts it reads are known
+    /// ([`queue_ahead`]). Per layer: submit the segment that ends in its routing, put a hold
+    /// behind it, hand both to the routing thread, and go on building; what is submitted next
+    /// (the rest of this layer and the next up to its routing) waits in the GPU's queue for that
+    /// thread to open the hold. The streams it returns are still to be evaluated, behind the last
+    /// layer's hold.
+    fn layers_queued(
+        &self,
+        off: &MoeOffload,
+        calls: SyncSender<Handoff<QueuedCall>>,
+        mut h: Array,
+        rows: usize,
+        history: &[u32],
+        cache: &mut Qwen4ExpCache,
+    ) -> Result<Array> {
+        let pool = off.pool_handles();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let front = self.front_at(i, &h, rows, history, cache)?;
+            let call = self.submit_routing(off, i, &front, rows)?;
+            let hold = QueueHold::place().with_context(|| format!("layer {i}"))?;
+            #[cfg(test)]
+            reach(2);
+            let (moe_out, slots) = self.moe_ahead(off, i, &front, &call, &pool)?;
+            let queued = QueuedCall {
+                layer: layer.moe.layer,
+                flat: call.flat,
+                k: call.k,
+                slots,
+                predicted: call.predicted,
+                hold,
+            };
+            if calls.send(Handoff::new(queued)).is_err() {
+                bail!("layer {i}: the routing thread has stopped");
+            }
+            h = self.layer_back(&front.h_mid, &moe_out, &front.inject)?;
+        }
+        Ok(h)
+    }
+
+    /// Submit what layer `i`'s routing needs, from its MoE input in `front`: the routing with the
+    /// next layer's ranking and, on its own after them, the shared expert ([`shared_ahead`]).
+    fn submit_routing(
+        &self,
+        off: &MoeOffload,
+        i: usize,
+        front: &LayerFront,
+        rows: usize,
+    ) -> Result<SubmittedCall> {
+        let view = self.expert_view(&self.layers[i].moe);
+        let (inds, scores) = moe_router(&front.x, &view).with_context(|| format!("layer {i}"))?;
+        let k = inds.shape().last().copied().unwrap_or(1).max(1) as usize;
+        let flat = mlx_rs::ops::reshape(&inds, &[-1])?;
+        let predicted = self.next_layer_ranked(off, self.layers.get(i + 1), &front.h_mid, rows)?;
+        let mut submit = vec![&flat];
+        submit.extend(predicted.iter().map(|p| &p.ranked));
+        mlx_rs::transforms::async_eval(submit).with_context(|| format!("layer {i}: submit"))?;
+        // Its own submission, after the routing's: the readback waits for the routing's
+        // command buffer, not for this.
+        let shared = if shared_ahead::get() {
+            let s = shared_graph(&front.x, &view)
+                .with_context(|| format!("layer {i}: shared expert"))?;
+            mlx_rs::transforms::async_eval([&s])
+                .with_context(|| format!("layer {i}: submit the shared expert"))?;
+            #[cfg(test)]
+            reach(1);
+            Some(s)
+        } else {
+            None
+        };
+        Ok(SubmittedCall {
+            shape: inds.shape().to_vec(),
+            scores,
+            flat,
+            k,
+            predicted,
+            shared,
+        })
+    }
+
+    /// Layer `i`'s MoE output, built over the slot numbers its call is still to write.
+    fn moe_ahead(
+        &self,
+        off: &MoeOffload,
+        i: usize,
+        front: &LayerFront,
+        call: &SubmittedCall,
+        pool: &[(String, Array)],
+    ) -> Result<(Array, Arc<SlotIndices>)> {
+        let moe = &self.layers[i].moe;
+        let view = self.expert_view(moe);
+        let (routed, slots) = off.routed_ahead(moe.layer, &call.shape, pool)?;
+        let out = match &call.shared {
+            Some(s) => moe_after_routing_with_shared(&front.x, &view, &routed, &call.scores, s),
+            None => moe_after_routing(&front.x, &view, &routed, &call.scores),
+        }
+        .with_context(|| format!("layer {i}: moe block"))?;
+        Ok((out, slots))
     }
 
     /// For the read ahead and the routing trace, when the offload wants one after a call of
@@ -3126,7 +3288,7 @@ impl Qwen4ExpModel {
         h_mid: &Array,
         rows: usize,
     ) -> Result<Option<Prediction>> {
-        let Some(next) = next.filter(|_| off.wants_prediction(rows)) else {
+        let (Some(next), Some(wanted)) = (next, off.wants_prediction(rows)) else {
             return Ok(None);
         };
         let (x, _) = self.hyper_mix(&next.mlp_hc, h_mid)?;
@@ -3136,6 +3298,7 @@ impl Qwen4ExpModel {
             layer: next.moe.layer,
             ranked: mlx_rs::ops::reshape(&ranked, &[-1])?,
             per_row,
+            wanted,
         }))
     }
 

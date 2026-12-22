@@ -408,6 +408,198 @@ fn the_shared_expert_submitted_ahead_gives_the_plain_paths_logits() {
     }
 }
 
+/// `LUMEN_QWEN4_QUEUE_AHEAD` gives the GPU every layer's experts and the next layer before the
+/// routing is known, held back in its queue while another thread routes. The logits are the
+/// resident model's bit for bit at every pool size, from every call evicting to every expert
+/// resident, and each layer of each single-token step is held exactly when the flag is on.
+#[test]
+fn layers_queued_before_their_routing_give_the_resident_logits() {
+    use super::model::{build_ahead, queue_ahead, reached};
+
+    let dir = fixture_dir();
+    let ids = fixture_ids(&dir);
+    let resident = Qwen4ExpModel::load(&dir, None).expect("load tiny replica");
+    let layers = resident.config().num_hidden_layers;
+    let baseline = steps_after_a_prefill(&resident, &ids);
+    drop(resident);
+    for budget in [1u64, 20 * 9_900, 34 * 9_900, 100 * 9_900, u64::MAX / 2] {
+        let model = Qwen4ExpModel::load(&dir, Some(budget)).expect("load with offload");
+        for queued in [true, false] {
+            let before = reached()[2];
+            let got = build_ahead::with(true, || {
+                queue_ahead::with(queued, || steps_after_a_prefill(&model, &ids))
+            });
+            assert!(
+                got == baseline,
+                "budget {budget}, queued {queued}: the logits changed"
+            );
+            let held = if queued { layers * (ids.len() - 40) } else { 0 };
+            assert_eq!(reached()[2] - before, held, "budget {budget}: held layers");
+        }
+    }
+}
+
+/// The GPU starts a layer's experts once they are in memory, not once the call is routed: with
+/// every expert milliseconds away and the GPU a tenth of one, starting early reads the experts the
+/// slots held before. (At full speed the tiny replica's reads win that race, and hide it.)
+#[test]
+fn a_queued_layer_waits_for_reads_slower_than_the_gpu() {
+    use super::model::{build_ahead, queue_ahead};
+
+    let dir = fixture_dir();
+    let ids = fixture_ids(&dir);
+    // The smallest pool: every layer call reads.
+    let model = Qwen4ExpModel::load(&dir, Some(1)).expect("load with offload");
+    let steps = |gbps: Option<f64>| {
+        let mut cache = model.make_cache();
+        model.forward(&ids[..40], &mut cache, false).unwrap();
+        let experts = model.expert_source().expect("the experts are offloaded");
+        experts.slow_reads(gbps);
+        let logits: Vec<Vec<f32>> = build_ahead::with(true, || {
+            queue_ahead::with(gbps.is_some(), || {
+                let step = |id: &u32| host_f32(&model.forward(&[*id], &mut cache, false).unwrap());
+                ids[40..44].iter().map(step).collect()
+            })
+        });
+        experts.slow_reads(None);
+        logits
+    };
+    // 2 ms for an expert's 9.9 KB.
+    assert!(steps(Some(0.005)) == steps(None), "the logits changed");
+}
+
+/// MLX blocks whoever submits work while memory is over its limit, until submitted work finishes.
+/// Work behind a hold cannot, so a step that opened its own holds would wait for itself for ever.
+#[test]
+fn a_queued_step_finishes_with_memory_over_the_limit() {
+    use super::model::{build_ahead, queue_ahead};
+
+    /// The process-wide limit, put back even when the test fails.
+    struct Limit(usize);
+    impl Drop for Limit {
+        fn drop(&mut self) {
+            let _ = crate::metal_memory::set_memory_limit(self.0);
+        }
+    }
+
+    let dir = fixture_dir();
+    let ids = fixture_ids(&dir);
+    let model = Qwen4ExpModel::load(&dir, Some(34 * 9_900)).expect("load with offload");
+    let steps = |queued, limit: Option<usize>| {
+        let mut cache = model.make_cache();
+        model.forward(&ids[..40], &mut cache, false).unwrap();
+        let _limit =
+            limit.map(|l| Limit(crate::metal_memory::set_memory_limit(l).expect("set the limit")));
+        let counted = || mlx_rs::metal::scheduler_stats().unwrap().0;
+        let before = counted();
+        let logits: Vec<Vec<f32>> = build_ahead::with(true, || {
+            queue_ahead::with(queued, || {
+                let step = |id: &u32| host_f32(&model.forward(&[*id], &mut cache, false).unwrap());
+                ids[40..].iter().map(step).collect()
+            })
+        });
+        (logits, counted() - before)
+    };
+    let (baseline, _) = steps(false, None);
+    let (logits, counted) = steps(true, Some(1));
+    assert!(logits == baseline, "the logits changed");
+    // The buffers MLX counts, and so can wait for: with none, this would show nothing.
+    assert!(counted > 0, "the steps gave MLX nothing to wait for");
+}
+
+/// A read that fails while later layers are already in the GPU's queue fails the step with the
+/// read's error. Nothing is left waiting: the same model decodes on once the file is whole.
+#[test]
+fn a_failed_read_fails_the_queued_step_and_leaves_the_model_working() {
+    use super::model::{build_ahead, queue_ahead};
+
+    let dir = tempfile::tempdir().unwrap();
+    for f in std::fs::read_dir(fixture_dir()).unwrap() {
+        let f = f.unwrap();
+        if f.file_type().unwrap().is_file() {
+            std::fs::copy(f.path(), dir.path().join(f.file_name())).unwrap();
+        }
+    }
+    let ids = fixture_ids(&fixture_dir());
+    // The smallest pool: every layer call reads.
+    let model = Qwen4ExpModel::load(dir.path(), Some(1)).expect("load with offload");
+    build_ahead::with(true, || {
+        queue_ahead::with(true, || {
+            let baseline = steps_after_a_prefill(&model, &ids);
+            // The step's token and n-gram rows are cached by now, so only its experts are read.
+            let mut cache = model.make_cache();
+            model.forward(&ids[..40], &mut cache, false).unwrap();
+            let shards: Vec<(PathBuf, Vec<u8>)> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
+                .map(|p| (p.clone(), std::fs::read(&p).unwrap()))
+                .collect();
+            assert!(!shards.is_empty());
+            for (path, _) in &shards {
+                let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                file.set_len(0).unwrap();
+            }
+            let failed = model.forward(&ids[40..41], &mut cache, false);
+            for (path, bytes) in &shards {
+                std::fs::write(path, bytes).unwrap();
+            }
+            let error = format!("{:#}", failed.expect_err("the reads had nothing to read"));
+            assert!(
+                error.contains("expert offload routing failed") && error.contains("short read"),
+                "{error}"
+            );
+            assert!(
+                steps_after_a_prefill(&model, &ids) == baseline,
+                "the logits changed after the failure"
+            );
+        })
+    });
+}
+
+/// The last layer's call can fail when the step has already been built over it, with nothing wrong
+/// on the thread that built it. Its logits read stale experts, so the step fails all the same.
+#[test]
+fn a_call_that_fails_behind_a_finished_step_fails_the_step() {
+    use crate::handoff::Handoff;
+    use crate::offload::QueuedCall;
+    use crate::queue_hold::QueueHold;
+
+    let model = Qwen4ExpModel::load(&fixture_dir(), Some(1)).expect("load with offload");
+    let experts = model.expert_source().expect("the experts are offloaded");
+    let out = model.routed_beside(experts, |calls| {
+        let (_, slots) = experts.routed_ahead(0, &[1, 2], &experts.pool_handles())?;
+        let call = QueuedCall {
+            layer: 0,
+            // No layer has that many experts.
+            flat: Array::from_slice(&[0u32, 60_000], &[2]),
+            k: 2,
+            slots,
+            predicted: None,
+            hold: QueueHold::place()?,
+        };
+        assert!(calls.send(Handoff::new(call)).is_ok());
+        Ok(())
+    });
+    let error = format!(
+        "{:#}",
+        out.expect_err("the call named an expert there is not")
+    );
+    assert!(error.contains("expert offload routing failed"), "{error}");
+}
+
+/// The logits of a 40-token prefill and of every later token as a step of its own.
+fn steps_after_a_prefill(model: &Qwen4ExpModel, ids: &[u32]) -> Vec<f32> {
+    let mut cache = model.make_cache();
+    let mut out = host_f32(&model.forward(&ids[..40], &mut cache, false).unwrap());
+    for t in 40..ids.len() {
+        out.extend(host_f32(
+            &model.forward(&ids[t..t + 1], &mut cache, false).unwrap(),
+        ));
+    }
+    out
+}
+
 /// `LUMEN_QWEN4_EARLY_EVAL` hands a resident step to the GPU in slices as it is built. Every slice
 /// evaluates the same graph the whole-step `eval` does, so the logits are the same bit for bit; the
 /// counter shows the slices happened for decode steps and not for the prefill piece.

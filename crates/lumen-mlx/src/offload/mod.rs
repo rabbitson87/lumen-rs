@@ -39,6 +39,7 @@ mod exactness_tests;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -49,6 +50,9 @@ pub(crate) use expert_store::MTP_LAYER;
 pub(crate) use expert_store::read_header;
 pub(crate) use io::{IoMode, IoPool, ReadJob};
 pub(crate) use pack::PackMode;
+
+use crate::handoff::Handoff;
+use crate::queue_hold::QueueHold;
 
 lumen_flags::flag! {
     /// Keep the GPU busy while a decode step's missing experts are read from the SSD: as soon as
@@ -115,6 +119,16 @@ pub(crate) struct Prediction {
     /// `moe_ranked`, flattened: every row's `per_row` experts, best last.
     pub ranked: Array,
     pub per_row: usize,
+    pub wanted: Wanted,
+}
+
+/// What a prediction is for: decided where the step is built, as the flags stand there.
+#[derive(Clone, Copy)]
+pub(crate) struct Wanted {
+    /// Read the best of them ahead ([`read_ahead`]).
+    read: bool,
+    /// Record them in the routing trace.
+    record: bool,
 }
 
 /// The experts a ranking of `per_row` per row names, best first: every row's best, then every
@@ -134,6 +148,39 @@ fn best_first(ids: &[u32], per_row: usize, top: usize) -> Result<Vec<u16>> {
         }
     }
     Ok(out)
+}
+
+/// One layer call of a decode step whose graph is built and submitted before the call is routed,
+/// for [`MoeOffload::route_queued`] on another thread.
+pub(crate) struct QueuedCall {
+    pub layer: u16,
+    /// The flattened `[.., k]` expert ids, submitted.
+    pub flat: Array,
+    pub k: usize,
+    /// What the layer's gather reads ([`MoeOffload::routed_ahead`]).
+    pub slots: Arc<SlotIndices>,
+    pub predicted: Option<Prediction>,
+    /// Holds the gather, and everything after it, back.
+    pub hold: QueueHold,
+}
+
+/// How long [`await_awake`] looks before it leaves the wait to `eval`, which sleeps. A layer's
+/// segment takes about 0.3 ms; what takes this long is waiting for something else.
+const AWAKE_FOR: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// Wait for a submitted `array` without sleeping: waking a thread takes about 20 us, forty times
+/// a token. An error of the GPU's goes unnoticed here: MLX keeps it, and raises it from the
+/// step's next submission or its final `eval`.
+fn await_awake(array: &Array) {
+    let started = std::time::Instant::now();
+    let mut there = false;
+    while !there && started.elapsed() < AWAKE_FOR {
+        // SAFETY: a live array, owned by this thread, and a valid out pointer.
+        if unsafe { mlx_sys::_mlx_array_is_available(&mut there, array.as_ptr()) } != 0 {
+            return;
+        }
+        std::hint::spin_loop();
+    }
 }
 
 /// One expert being read ahead: planned into a slot (pinned and reserved, so nothing reads it or
@@ -458,12 +505,16 @@ struct Pinned {
     /// so that readback completes it too; holding it makes the release wait for it explicitly,
     /// including on the error paths where no readback follows. The plain path has none: its
     /// gather is submitted with the next routing, whose readback completes it.
-    gpu: Vec<Array>,
+    ///
+    /// A handoff, because the call that releases the pins may run on another thread than the one
+    /// that took them. Whoever takes them out of [`MoeOffload::pending`] owns the arrays and only
+    /// waits for them.
+    gpu: Handoff<Vec<Array>>,
 }
 
 impl Pinned {
     fn release(self, bank: &mut ExpertBank) {
-        wait_for(&self.gpu);
+        wait_for(self.gpu.get());
         bank.release(self.acquired);
     }
 }
@@ -630,6 +681,9 @@ struct Timing {
     last_return: Option<std::time::Instant>,
 }
 
+/// The line's "host build" runs from one call's return to the next call: with
+/// [`MoeOffload::route_queued`], how long the call waited to be built, on a thread that builds
+/// nothing itself.
 impl Timing {
     fn line(&self, expert_bytes: u64, st: &slot_map::Stats) -> String {
         let per = |ns: u64| ns as f64 / self.calls.max(1) as f64 / 1e3;
@@ -1165,11 +1219,14 @@ impl MoeOffload {
     /// The slot-index array a layer's gather reads when its graph is built before the routing
     /// is known, and the pool arrays to gather over. The graph holds the array; the CPU fills
     /// it in with [`Self::route_ahead`] once the routing has been read back, before the
-    /// graph is evaluated. One array per layer and call shape, made on first use.
+    /// graph runs. One array per layer and call shape, made on first use. `pool` is
+    /// [`Self::pool_handles`], taken once for the step: this must not wait for the bank, which
+    /// another layer's call may hold through its reads.
     pub(crate) fn routed_ahead(
         &self,
         layer: u16,
         shape: &[i32],
+        pool: &[(String, Array)],
     ) -> Result<(Routed, Arc<SlotIndices>)> {
         let len = shape.iter().map(|&d| d.max(0) as usize).product::<usize>();
         let slots = {
@@ -1183,12 +1240,26 @@ impl MoeOffload {
                 }
             }
         };
-        let bank = self.bank.lock().unwrap_or_else(|p| p.into_inner());
         let routed = Routed {
             slot_inds: slots.array().clone(),
-            arrays: Self::pool_arrays(&bank),
+            arrays: pool.to_vec(),
         };
         Ok((routed, slots))
+    }
+
+    /// Hold the expert reads to `gbps` GB/s from here on (`None` lets them go).
+    #[cfg(test)]
+    pub(crate) fn slow_reads(&self, gbps: Option<f64>) {
+        self.bank
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .slow_reads(gbps);
+    }
+
+    /// The pool arrays by role, for a whole step: they are the same arrays for as long as the
+    /// offload lives, only the bytes in their slots change.
+    pub(crate) fn pool_handles(&self) -> Vec<(String, Array)> {
+        Self::pool_arrays(&self.bank.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// The second half of [`Self::route`] for a graph built ahead (see [`Self::routed_ahead`]):
@@ -1236,8 +1307,30 @@ impl MoeOffload {
         };
         // SAFETY: the readback above returned, so the segment that ended in this routing has
         // finished, and with it the previous gather over these slot numbers; the next graph
-        // that reads them is submitted after this returns.
+        // that reads them starts after this returns: it is submitted then, or behind a
+        // [`QueueHold`] opened then.
         unsafe { slots.write(&slot_ids) }
+    }
+
+    /// Route a decode step's layer calls in order, as another thread builds and submits its graph
+    /// ([`QueuedCall`]): each call's experts made resident, its slots written, the GPU work that
+    /// reads them let go, and the next layer's likely experts queued to be read. Returns when
+    /// the step has no more calls, or at the first that fails; the holds of that one and of every
+    /// call after it open as they are dropped, over slot numbers that are stale but in range, and
+    /// the step's result must not be used.
+    pub(crate) fn route_queued(&self, calls: Receiver<Handoff<QueuedCall>>) -> Result<()> {
+        for call in calls {
+            let call = call.into_inner();
+            await_awake(&call.flat);
+            self.route_ahead(call.layer, &call.flat, call.k, &call.slots)
+                .with_context(|| format!("layer {}: expert offload routing failed", call.layer))?;
+            drop(call.hold);
+            if let Some(p) = &call.predicted {
+                self.predicted(p)
+                    .with_context(|| format!("layer {}: read ahead", call.layer))?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether the routing trace records what each layer's gate predicts for the next.
@@ -1245,12 +1338,15 @@ impl MoeOffload {
         self.trace.is_some() && trace::moe_trace_predict::get()
     }
 
-    /// Whether the model should rank the next layer's experts after a layer call of `rows` rows:
-    /// for the read ahead (decode steps and speculative verifies), or for the routing trace
-    /// (single-row steps).
-    pub(crate) fn wants_prediction(&self, rows: usize) -> bool {
-        rows <= trace::DECODE_ROWS as usize
-            && (read_ahead::get() || (rows == 1 && self.traces_predictions()))
+    /// What the next layer's experts should be ranked for after a layer call of `rows` rows: the
+    /// read ahead (decode steps and speculative verifies), the routing trace (single-row steps),
+    /// or `None` for neither.
+    pub(crate) fn wants_prediction(&self, rows: usize) -> Option<Wanted> {
+        let wanted = Wanted {
+            read: rows <= trace::DECODE_ROWS as usize && read_ahead::get(),
+            record: rows == 1 && self.traces_predictions(),
+        };
+        (wanted.read || wanted.record).then_some(wanted)
     }
 
     /// Take the prediction for the next layer call: record it in the routing trace (single-row
@@ -1265,14 +1361,12 @@ impl MoeOffload {
             .eval()
             .context("offload route: evaluate prediction")?;
         let ids = Self::read_ids(&p.ranked)?;
-        let rows = ids.len() / p.per_row.max(1);
-        if rows == 1
-            && self.traces_predictions()
+        if p.wanted.record
             && let Some(trace) = &self.trace
         {
             trace.predicted(p.layer, &best_first(&ids, p.per_row, p.per_row)?);
         }
-        if read_ahead::get() {
+        if p.wanted.read {
             self.read_ahead(p.layer, &best_first(&ids, p.per_row, READ_AHEAD)?)?;
         }
         Ok(())
@@ -1481,7 +1575,10 @@ impl MoeOffload {
                 parts,
             },
         };
-        *pending = Some(Pinned { acquired, gpu });
+        *pending = Some(Pinned {
+            acquired,
+            gpu: Handoff::new(gpu),
+        });
         {
             let now = std::time::Instant::now();
             let mut t = self.timing.lock().unwrap_or_else(|p| p.into_inner());
@@ -1527,7 +1624,7 @@ impl MoeOffload {
             Ok(_) => {
                 *pending = Some(Pinned {
                     acquired: bank.commit(acquiring),
-                    gpu,
+                    gpu: Handoff::new(gpu),
                 })
             }
             Err(_) => {

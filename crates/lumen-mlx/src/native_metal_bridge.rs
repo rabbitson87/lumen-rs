@@ -16,8 +16,8 @@
 //! per-call overhead. The mlx-c bridge extensions (`_mlx_array_metal_buffer`,
 //! `_mlx_metal_allocator_*`, `_mlx_array_new_from_metal_buffer`,
 //! `_mlx_metal_current_command_buffer`) are kept in mlx-rs/mlx-sys for any
-//! future kernel that genuinely needs them, but no lumen-rs production
-//! path uses them today.
+//! future kernel that genuinely needs them; of that family lumen-rs uses only
+//! `_mlx_metal_default_command_queue`, in `queue_hold`.
 
 #![cfg(feature = "mlx-native")]
 

@@ -97,6 +97,7 @@ value → on.
 | `LUMEN_QWEN4_KV_BF16` | on | Behavior | `lumen_mlx::qwen4_exp::config::kv_bf16` |
 | `LUMEN_QWEN4_MEM_LOG` | off | Diagnostic | `lumen_mlx::qwen4_exp::runner::mem_log` |
 | `LUMEN_QWEN4_MTP_HEAD_RESIDENT` | on | Optimization | `lumen_mlx::qwen4_exp::model::mtp_head_resident` |
+| `LUMEN_QWEN4_QUEUE_AHEAD` | on | Optimization | `lumen_mlx::qwen4_exp::model::queue_ahead` |
 | `LUMEN_QWEN4_RESIDENT_EXPERTS` | on | Optimization | `lumen_mlx::qwen4_exp::runner::resident_experts` |
 | `LUMEN_QWEN4_ROUTER_KERNELS` | on | Optimization | `lumen_mlx::qwen4_exp::model::router_kernels` |
 | `LUMEN_QWEN4_SHARED_AHEAD` | on | Optimization | `lumen_mlx::qwen4_exp::model::shared_ahead` |
@@ -1397,6 +1398,22 @@ Hold the draft head's 256 experts in memory beside an expert pool instead of ser
  the pool (a 0.45 GB head beside a 12 GB pool; a 1.4 GB one needs 22 GB), so that the
  trunk's share of a small pool stays; a low-bit expert copy keeps serving the head from the
  pool too. `0` serves the head from the pool.
+
+### `LUMEN_QWEN4_QUEUE_AHEAD`
+
+*Optimization, default on.*
+
+In the pipelined decode ([`build_ahead`]), give the GPU each layer's routed experts and the
+ whole next layer before the routing is known, held back in its queue ([`QueueHold`]) until
+ the experts are in memory and their slot numbers written, which a thread of its own sees
+ to while this one goes on building. The GPU then starts as soon as the experts are there,
+ where it used to idle through the submission as well. The same graph and kernels, so the
+ output is bit-identical. Qwen4 35B-A3B on an M3 Max, greedy text equal in every run: 12 GB
+ pool +18% (35.9 -> 42.4 tok/s); 8 GB pool +12% on a server just started (34.0 -> 30.4 ms
+ a token), +13% on one that has been serving; 4.63 GB pool +4% and +9 to +12%. It costs
+ about one more CPU core while a reply is generated (59 -> 82 ms of CPU time a token at
+ 8 GB), as that thread looks for the routing instead of sleeping until it is there. `0`
+ submits each segment after its experts have been placed, and sleeps.
 
 ### `LUMEN_QWEN4_RESIDENT_EXPERTS`
 
