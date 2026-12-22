@@ -280,9 +280,9 @@ pub(super) fn replay(trace: &Trace, setup: &Setup) -> Run {
     run
 }
 
-/// Read the prediction for call `c` as a call of its own, as `LUMEN_MOE_READ_AHEAD` does: an
-/// `Ahead` call, so `bias` does not learn a transition from experts nobody routed to (its decay
-/// clock still ticks once more, in the engine too).
+/// Read the prediction for call `c` as a call of its own, much as `LUMEN_MOE_READ_AHEAD` does: an
+/// `Ahead` call, so `bias` does not learn a transition from experts nobody routed to. The engine
+/// makes one such call per expert and drops guesses it had no time to read; here all are read.
 fn read_ahead(
     d: &mut Driver,
     c: &Call,
@@ -353,7 +353,15 @@ fn read_ahead_report(trace: &Trace, n_slots: usize) -> Vec<String> {
         100.0 * base.decode_hit_rate(),
         per_token(base.decode_misses, &base),
     )];
-    for (top, cap) in [(10, 3), (12, 3), (16, 3), (12, 5), (16, 5), (24, 10)] {
+    for (top, cap) in [
+        (8, 8),
+        (10, 3),
+        (12, 3),
+        (16, 3),
+        (12, 5),
+        (16, 5),
+        (24, 10),
+    ] {
         let r = run(Some(ReadAhead { top, cap }));
         out.push(format!(
             "  top {top} cap {cap}: hit {:.2}%, {:.2} misses + {:.2} ahead = {:.2} reads per token,              {:.0}% of ahead reads used",

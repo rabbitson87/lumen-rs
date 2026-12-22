@@ -104,7 +104,8 @@ pub(crate) enum CallKind {
     /// the previous token, so it is not learned from.
     Prefill,
     /// Experts read ahead of the call that may want them (`LUMEN_MOE_READ_AHEAD`): a guess, not
-    /// a routing, so it is neither learned from nor counted as hits and misses.
+    /// a routing, so it is neither learned from nor counted as hits and misses, and it does not
+    /// move the decay clock.
     Ahead,
 }
 
@@ -398,7 +399,8 @@ pub(super) struct Bias {
     /// Decayed hit count at the time `seen_at` says, per slot; 0 for an empty slot.
     score: Vec<f64>,
     seen_at: Vec<f64>,
-    /// The decay clock, in decode tokens: it advances `1 / layers_per_pass` per layer call.
+    /// The decay clock, in decode tokens: it advances `1 / layers_per_pass` per layer call, and
+    /// not for a guess.
     tau: f64,
     tau_step: f64,
     /// `ln 2 / half_life`.
@@ -452,7 +454,9 @@ impl Bias {
     }
 
     fn begin_call(&mut self, kind: CallKind, needed: &[ExpertKey]) {
-        self.tau += self.tau_step;
+        if kind != CallKind::Ahead {
+            self.tau += self.tau_step;
+        }
         self.sample_now = if needed.len() > self.large_call {
             self.large_sample
         } else {
@@ -892,6 +896,20 @@ mod tests {
             "decayed count alone evicts 2"
         );
         assert!(plain.peek(k(0, 0)).is_some() && plain.peek(k(0, 1)).is_some());
+    }
+
+    /// Experts read ahead, one call each, take no time off the resident ones.
+    #[test]
+    fn a_guess_does_not_move_the_decay_clock() {
+        let mut map = bias_map(8, 4, 2, 128.0);
+        let slot = decode(&mut map, &[k(0, 0)]).slots[0];
+        let before = map.policy().worth(slot);
+        for e in 0..3 {
+            let plan = map.plan_as(&[k(1, e)], CallKind::Ahead).unwrap();
+            map.commit(&plan);
+            map.release(&plan);
+        }
+        assert_eq!(map.policy().worth(slot), before);
     }
 
     #[test]

@@ -18,12 +18,12 @@
 //! (or even panics) still counts its batch as finished, so the caller can
 //! never be left waiting.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -259,12 +259,160 @@ struct Batch {
     sent: Instant,
 }
 
+/// The batches waiting for a lane. Reads a layer call waits for go first. Guesses (experts read
+/// ahead of the call that may want them) take the lanes left over, one guess's reads at a time:
+/// on a Mac's SSD a call's reads slow down with every other read in flight, and a guess still
+/// waiting when its call arrives can be moved up or taken back for free.
+#[derive(Default)]
+struct Queue {
+    waiting: Mutex<Waiting>,
+    cv: Condvar,
+    #[cfg(test)]
+    held: Mutex<bool>,
+    #[cfg(test)]
+    let_go: Condvar,
+}
+
+/// Every lane that has taken a batch stands still before reading it until this is dropped, so a
+/// test can look at reads that are under way. After [`HELD_AT_MOST`] the lanes go anyway: a call
+/// that wrongly waits for held reads then fails its test instead of hanging it.
+#[cfg(test)]
+pub(crate) struct Held(Arc<Queue>);
+
+#[cfg(test)]
+const HELD_AT_MOST: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        *self.0.held.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        self.0.let_go.notify_all();
+    }
+}
+
+#[derive(Default)]
+struct Waiting {
+    asked: VecDeque<Batch>,
+    guessed: VecDeque<Batch>,
+    /// Guess batches the lanes are reading now.
+    guesses_running: usize,
+    closed: bool,
+}
+
+impl Waiting {
+    /// What a free lane should read now, if anything, and whether it is a guess's.
+    fn take(&mut self) -> Option<(Batch, bool)> {
+        if let Some(b) = self.asked.pop_front() {
+            return Some((b, false));
+        }
+        if self.guesses_running >= self.guessed.front()?.done.shards {
+            return None;
+        }
+        self.guesses_running += 1;
+        Some((self.guessed.pop_front()?, true))
+    }
+}
+
+impl Queue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn push(&self, batches: impl ExactSizeIterator<Item = Batch>, guess: bool) {
+        let n = batches.len();
+        {
+            let mut w = self.lock();
+            let to = if guess { &mut w.guessed } else { &mut w.asked };
+            to.extend(batches);
+        }
+        self.wake(n);
+    }
+
+    fn wake(&self, lanes: usize) {
+        for _ in 0..lanes {
+            self.cv.notify_one();
+        }
+    }
+
+    /// The next batch for a lane and whether it is a guess's, which the lane reports back with
+    /// [`Self::guess_read`]. `None` once the queue is closed and nothing is left to read.
+    fn next(&self) -> Option<(Batch, bool)> {
+        let mut w = self.lock();
+        loop {
+            let next = w.take();
+            if next.is_some() || (w.closed && w.guessed.is_empty()) {
+                return next;
+            }
+            w = self.cv.wait(w).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn guess_read(&self) {
+        let closed = {
+            let mut w = self.lock();
+            w.guesses_running -= 1;
+            w.closed
+        };
+        if closed {
+            // Every lane kept waiting by the limit on guesses has to see the queue run empty.
+            self.cv.notify_all();
+        } else {
+            self.wake(1);
+        }
+    }
+
+    #[cfg(test)]
+    fn stand_still_while_held(&self) {
+        let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        drop(
+            self.let_go
+                .wait_timeout_while(held, HELD_AT_MOST, |held| *held),
+        );
+    }
+
+    /// Move what still waits of `done` up to the reads a call waits for.
+    fn move_up(&self, done: &Arc<Done>) {
+        let moved = {
+            let mut w = self.lock();
+            let (up, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut w.guessed)
+                .into_iter()
+                .partition(|b| Arc::ptr_eq(&b.done, done));
+            w.guessed = rest;
+            let (n, sent) = (up.len(), Instant::now());
+            w.asked.extend(up.into_iter().map(|b| Batch { sent, ..b }));
+            n
+        };
+        self.wake(moved);
+    }
+
+    /// Drop every batch of `done` if no lane has started one, and say whether it was so.
+    fn take_back(&self, done: &Arc<Done>) -> bool {
+        let mut w = self.lock();
+        let ours = |b: &Batch| Arc::ptr_eq(&b.done, done);
+        if w.guessed.iter().filter(|b| ours(b)).count() < done.shards {
+            return false;
+        }
+        w.guessed.retain(|b| !ours(b));
+        drop(w);
+        for _ in 0..done.shards {
+            done.finish_one(None);
+        }
+        true
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.cv.notify_all();
+    }
+}
+
 /// Where the workers' time goes, summed over every job since the pool opened.
 /// Relaxed counters: they are read for a log line, never to decide anything.
 #[derive(Default)]
 pub(crate) struct IoProfile {
     /// Shards handed to workers, and the time from handing one over until a
-    /// worker picked it up (a sleeping worker has to be woken first).
+    /// worker picked it up (a sleeping worker has to be woken first). Guesses are
+    /// left out: they wait for their turn, not for a worker to wake.
     pub shards: AtomicU64,
     pub wake_ns: AtomicU64,
     /// Reads, bytes, and the time inside `pread` / copying into the slot.
@@ -301,6 +449,8 @@ const SPIN_LIMIT: Duration = Duration::from_millis(4);
 
 /// Completion latch for one `run`.
 struct Done {
+    /// How many batches the reads were split into.
+    shards: usize,
     remaining: AtomicUsize,
     /// Held while checking `remaining` before sleeping, and by the last finisher
     /// while notifying, so a wakeup can never be lost.
@@ -315,6 +465,7 @@ struct Done {
 impl Done {
     fn new(shards: usize) -> Self {
         Self {
+            shards,
             remaining: AtomicUsize::new(shards),
             sleep: Mutex::new(()),
             cv: Condvar::new(),
@@ -372,7 +523,7 @@ pub(crate) struct IoPool {
     files: Arc<Vec<File>>,
     auto: Option<AutoMode>,
     throttle: Arc<Throttle>,
-    tx: Option<Sender<Batch>>,
+    queue: Arc<Queue>,
     workers: Vec<JoinHandle<()>>,
     lanes: usize,
 }
@@ -407,39 +558,52 @@ impl IoPool {
             files.push(f);
         }
         let files = Arc::new(files);
-        let (tx, rx) = channel::<Batch>();
-        let rx: Arc<Mutex<Receiver<Batch>>> = Arc::new(Mutex::new(rx));
+        let queue = Arc::new(Queue::default());
         let profile = Arc::new(IoProfile::default());
         let throttle = Arc::new(Throttle::new());
-        let mut workers = Vec::with_capacity(lanes);
-        for i in 0..lanes {
-            let (files, rx, profile) = (Arc::clone(&files), Arc::clone(&rx), Arc::clone(&profile));
-            let throttle = Arc::clone(&throttle);
-            workers.push(
-                std::thread::Builder::new()
-                    .name(format!("lumen-expert-io-{i}"))
-                    .spawn(move || worker(files, rx, profile, throttle))
-                    .context("io pool: spawn worker")?,
-            );
-        }
         let auto = (mode == IoMode::Auto).then(|| AutoMode {
             direct: AtomicBool::new(true),
             last_sample: Mutex::new(Instant::now() - SAMPLE_EVERY),
             last_free: AtomicU64::new(0),
         });
-        Ok(Self {
+        // The pool exists before its lanes, so when one cannot be started, dropping the pool ends
+        // those that were.
+        let mut pool = Self {
             profile,
-            files: Arc::clone(&files),
+            files,
             auto,
             throttle,
-            tx: Some(tx),
-            workers,
+            queue,
+            workers: Vec::with_capacity(lanes),
             lanes,
-        })
+        };
+        for i in 0..lanes {
+            let (files, queue) = (Arc::clone(&pool.files), Arc::clone(&pool.queue));
+            let (profile, throttle) = (Arc::clone(&pool.profile), Arc::clone(&pool.throttle));
+            pool.workers.push(
+                std::thread::Builder::new()
+                    .name(format!("lumen-expert-io-{i}"))
+                    .spawn(move || worker(files, queue, profile, throttle))
+                    .context("io pool: spawn worker")?,
+            );
+        }
+        Ok(pool)
     }
 
     pub(crate) fn profile(&self) -> &IoProfile {
         &self.profile
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> Held {
+        *self.queue.held.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        Held(Arc::clone(&self.queue))
+    }
+
+    /// Whether a lane has taken a guess and not finished it.
+    #[cfg(test)]
+    pub(crate) fn guess_running(&self) -> bool {
+        self.queue.lock().guesses_running > 0
     }
 
     /// The rate reads are paced to, if any.
@@ -514,24 +678,52 @@ impl IoPool {
     /// As [`Self::run`], but the destinations must stay valid and untouched until the
     /// ticket has been waited on (dropping it waits).
     pub(crate) unsafe fn submit(&self, jobs: Vec<ReadJob>) -> Result<IoTicket> {
+        // SAFETY: the caller's contract is the same.
+        unsafe { self.start(jobs, false) }
+    }
+
+    /// [`Self::submit`] for a guess: its reads give way to every submitted read, and until they
+    /// start, [`Self::move_up`] ends that and [`Self::take_back`] cancels them.
+    ///
+    /// # Safety
+    /// As [`Self::submit`].
+    pub(crate) unsafe fn submit_guess(&self, jobs: Vec<ReadJob>) -> Result<IoTicket> {
+        // SAFETY: the caller's contract is the same.
+        unsafe { self.start(jobs, true) }
+    }
+
+    /// A call now waits for the guess behind `ticket`: stop giving way.
+    pub(crate) fn move_up(&self, ticket: &IoTicket) {
+        if let Some(done) = &ticket.done {
+            self.queue.move_up(done);
+        }
+    }
+
+    /// Cancel the guess behind `ticket` if none of its reads has started. When this returns true
+    /// nothing was and nothing will be written to its destinations.
+    pub(crate) fn take_back(&self, ticket: &IoTicket) -> bool {
+        ticket
+            .done
+            .as_ref()
+            .is_some_and(|d| self.queue.take_back(d))
+    }
+
+    /// # Safety
+    /// As [`Self::submit`].
+    unsafe fn start(&self, jobs: Vec<ReadJob>, guess: bool) -> Result<IoTicket> {
         if jobs.is_empty() {
             return Ok(IoTicket { done: None });
         }
         self.retune();
         let shards = shard(coalesce(jobs), self.lanes);
         let done = Arc::new(Done::new(shards.len()));
-        let tx = self
-            .tx
-            .as_ref()
-            .ok_or_else(|| anyhow!("io pool is shut down"))?;
-        for jobs in shards {
-            tx.send(Batch {
-                jobs,
-                done: Arc::clone(&done),
-                sent: Instant::now(),
-            })
-            .map_err(|_| anyhow!("io pool workers are gone"))?;
-        }
+        let sent = Instant::now();
+        let batch = |jobs| Batch {
+            jobs,
+            done: Arc::clone(&done),
+            sent,
+        };
+        self.queue.push(shards.into_iter().map(batch), guess);
         Ok(IoTicket { done: Some(done) })
     }
 }
@@ -543,6 +735,13 @@ pub(crate) struct IoTicket {
 }
 
 impl IoTicket {
+    /// Whether every read has finished or failed, so that waiting would return at once.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.done
+            .as_ref()
+            .is_none_or(|d| d.remaining.load(Ordering::Acquire) == 0)
+    }
+
     /// Block until every read has finished and report the first error.
     pub(crate) fn wait(mut self) -> Result<()> {
         self.collect().map(|_| ())
@@ -581,7 +780,7 @@ impl Drop for IoTicket {
 
 impl Drop for IoPool {
     fn drop(&mut self) {
-        drop(self.tx.take()); // workers see the channel close and exit
+        self.queue.close(); // the lanes finish what is queued and exit
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
@@ -654,25 +853,21 @@ impl Drop for Scratch {
 
 fn worker(
     files: Arc<Vec<File>>,
-    rx: Arc<Mutex<Receiver<Batch>>>,
+    queue: Arc<Queue>,
     profile: Arc<IoProfile>,
     throttle: Arc<Throttle>,
 ) {
     let mut scratch = Scratch::new();
-    loop {
-        // Hold the lock only while waiting for the next batch.
-        let batch = {
-            let guard = rx.lock().unwrap_or_else(|p| p.into_inner());
-            match guard.recv() {
-                Ok(b) => b,
-                Err(_) => return,
-            }
-        };
+    while let Some((batch, guess)) = queue.next() {
+        #[cfg(test)]
+        queue.stand_still_while_held();
         let Batch { jobs, done, sent } = batch;
-        profile.shards.fetch_add(1, Ordering::Relaxed);
-        profile
-            .wake_ns
-            .fetch_add(sent.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if !guess {
+            profile.shards.fetch_add(1, Ordering::Relaxed);
+            profile
+                .wake_ns
+                .fetch_add(sent.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for job in &jobs {
                 let window = throttle.reserve(job.len);
@@ -692,6 +887,9 @@ fn worker(
             Err(_) => Some("an IO worker panicked".to_string()),
         };
         done.finish_one(error);
+        if guess {
+            queue.guess_read();
+        }
     }
 }
 
@@ -859,6 +1057,109 @@ mod tests {
         // SAFETY: `b` outlives the call.
         let err = unsafe { pool.run(vec![job(5, 0, &mut b)]) }.expect_err("bad file index");
         assert!(format!("{err:#}").contains("file 5"), "got: {err:#}");
+    }
+
+    fn batches(n: usize) -> (Arc<Done>, Vec<Batch>) {
+        let done = Arc::new(Done::new(n));
+        let batch = |_| Batch {
+            jobs: Vec::new(),
+            done: Arc::clone(&done),
+            sent: Instant::now(),
+        };
+        let all = (0..n).map(batch).collect();
+        (done, all)
+    }
+
+    /// A lane takes a call's reads before any guess, however late they came, and the lanes read
+    /// one guess at a time: the next one starts as the reads before it finish.
+    #[test]
+    fn guesses_wait_for_the_reads_of_calls_and_for_each_other() {
+        let q = Queue::default();
+        let (g1, b1) = batches(2);
+        let (g2, b2) = batches(2);
+        let (call, bc) = batches(1);
+        q.push(b1.into_iter(), true);
+        q.push(b2.into_iter(), true);
+        q.push(bc.into_iter(), false);
+        let take = || q.lock().take().map(|(b, guess)| (b.done, guess));
+        let is = |got: Option<(Arc<Done>, bool)>, want: &Arc<Done>, guess: bool| {
+            got.is_some_and(|(d, g)| Arc::ptr_eq(&d, want) && g == guess)
+        };
+        assert!(is(take(), &call, false), "the call's read first");
+        assert!(is(take(), &g1, true));
+        assert!(is(take(), &g1, true));
+        assert!(take().is_none(), "the second guess waits for the first");
+        q.guess_read();
+        assert!(is(take(), &g2, true));
+        assert!(take().is_none());
+    }
+
+    /// A guess no lane has started can be taken back, and then counts as finished; one that has
+    /// started cannot. A guess moved up is read as a call's, past the limit on guesses.
+    #[test]
+    fn a_waiting_guess_can_be_taken_back_or_moved_up() {
+        let q = Queue::default();
+        let (g1, b1) = batches(2);
+        let (g2, b2) = batches(2);
+        let (g3, b3) = batches(2);
+        for b in [b1, b2, b3] {
+            q.push(b.into_iter(), true);
+        }
+        assert!(q.lock().take().is_some(), "a lane starts the first guess");
+        assert!(!q.take_back(&g1), "started");
+        assert!(q.take_back(&g2));
+        assert_eq!(
+            g2.remaining.load(Ordering::Acquire),
+            0,
+            "nobody waits on it"
+        );
+        assert!(!q.take_back(&g2), "only once");
+        assert!(q.lock().take().is_some(), "the rest of the first guess");
+        assert!(q.lock().take().is_none(), "the third waits for the first");
+        q.move_up(&g3);
+        for _ in 0..2 {
+            let (b, guess) = q.lock().take().expect("moved up");
+            assert!(Arc::ptr_eq(&b.done, &g3) && !guess);
+        }
+        assert!(q.lock().take().is_none(), "nothing is left");
+    }
+
+    /// Guesses are read like any other reads. A pool closed while one is being read and others
+    /// wait finishes them all, and then every lane ends.
+    #[test]
+    fn a_pool_closed_with_guesses_waiting_reads_them_and_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, data) = file_with(dir.path(), "a", 1 << 20, 5);
+        let mut bufs = vec![vec![0u8; 64 << 10]; 6];
+        let pool = IoPool::new(&[p], 8, IoMode::Direct).unwrap();
+        let held = pool.hold();
+        let tickets: Vec<IoTicket> = bufs
+            .iter_mut()
+            .enumerate()
+            // SAFETY: distinct buffers that outlive the tickets.
+            .map(|(i, b)| unsafe { pool.submit_guess(vec![job(0, (i as u64) << 17, b)]) }.unwrap())
+            .collect();
+        while !pool.guess_running() {
+            std::thread::yield_now();
+        }
+        let queue = Arc::clone(&pool.queue);
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(pool);
+            let _ = ended.send(());
+        });
+        while !queue.lock().closed {
+            std::thread::yield_now();
+        }
+        drop(held);
+        for t in tickets {
+            t.wait().unwrap();
+        }
+        end.recv_timeout(Duration::from_secs(20))
+            .expect("a lane never ended");
+        for (i, b) in bufs.iter().enumerate() {
+            assert_eq!(b[..], data[i << 17..(i << 17) + b.len()]);
+        }
     }
 
     #[test]

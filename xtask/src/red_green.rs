@@ -3545,6 +3545,99 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "moe-read-ahead-waits-for-wrong-guesses",
+        symptom: "a layer call waited for every expert read ahead, though it asks for about 40% of them: a quarter to a third of a millisecond per layer, a full one on a 3 GB/s SSD",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/offload/mod.rs",
+            find: "} else if every_slot || a.acquiring.reads_finished() {",
+            replace: "} else if every_slot || !a.acquiring.reads_finished() { // defect: waits for it",
+        }],
+        guards: &[mlx(
+            "offload::read_ahead_tests::a_call_neither_waits_for_nor_reads_the_wrong_guesses",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "moe-read-ahead-leaves-slots-taken-from-a-prompt-chunk",
+        symptom: "a guess still being read kept its slot through a prompt chunk on the pool path, which may ask for every slot the smallest pool has and then fails the request",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/offload/mod.rs",
+            find: "&distinct, staged || !few_rows)?;",
+            replace: "&distinct, staged || (few_rows && false))?; // defect: rows do not count",
+        }],
+        guards: &[mlx(
+            "offload::read_ahead_tests::a_call_of_many_rows_waits_for_every_guess",
+        )],
+        occurrences: 2,
+        ..PLAIN
+    },
+    Defect {
+        name: "moe-read-ahead-leaves-a-slot-taken-from-a-staged-call",
+        symptom: "a prompt pass borrowed the pool's last blocks while a guess was still being read into one of their slots, so a reader thread could write over a staged expert",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/offload/mod.rs",
+            find: "&distinct, staged || !few_rows)?;",
+            replace: "&distinct, !few_rows)?; // defect: a staged call does not count",
+        }],
+        guards: &[mlx(
+            "offload::read_ahead_tests::a_staged_call_lands_the_read_ahead_before_borrowing_its_slots",
+        )],
+        occurrences: 2,
+        ..PLAIN
+    },
+    Defect {
+        name: "moe-io-pool-never-ends-with-guesses-waiting",
+        symptom: "a pool of four or more lanes closed while guesses waited left lanes asleep, and dropping it hung",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/offload/io.rs",
+            find: "        if closed {\n            // Every lane kept waiting",
+            replace: "        if closed && false {\n            // defect: only one lane is woken",
+        }],
+        guards: &[mlx(
+            "offload::io::tests::a_pool_closed_with_guesses_waiting_reads_them_and_ends",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "moe-read-ahead-ages-the-resident-experts",
+        symptom: "every expert read ahead moved the eviction policy's decay clock by a layer call, so its half-life of eight tokens fell to about one",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/offload/slot_policy.rs",
+            find: "        if kind != CallKind::Ahead {\n            self.tau",
+            replace: "        if true { // defect: a guess is a call\n            self.tau",
+        }],
+        guards: &[mlx(
+            "offload::slot_policy::tests::a_guess_does_not_move_the_decay_clock",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "moe-read-ahead-crowds-out-the-reads-calls-wait-for",
+        symptom: "guesses took every lane at once, so the reads a layer call was waiting for shared the SSD with up to three experts nobody had asked for yet",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/offload/io.rs",
+            find: "if self.guesses_running >= self.guessed.front()?.done.shards {",
+            replace: "if self.guessed.is_empty() { // defect: no limit on guesses",
+        }],
+        guards: &[mlx(
+            "offload::io::tests::guesses_wait_for_the_reads_of_calls_and_for_each_other",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "moe-read-ahead-leaves-an-asked-guess-in-the-queue",
+        symptom: "a guess the layer call did ask for stayed behind the other guesses, so the call waited for experts it did not want before its own",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/offload/io.rs",
+            find: ".partition(|b| Arc::ptr_eq(&b.done, done));",
+            replace: ".partition(|_| false); // defect: nothing moves up",
+        }],
+        guards: &[mlx(
+            "offload::io::tests::a_waiting_guess_can_be_taken_back_or_moved_up",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "qwen4-shared-expert-ahead-ignores-its-flag",
         symptom: "LUMEN_QWEN4_SHARED_AHEAD=0 still submitted every layer's shared expert on its own, so the plain order of the pool path could not be restored",
         revert: &[Mutation {
