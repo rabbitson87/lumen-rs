@@ -247,6 +247,16 @@ pub fn qwen4_layout(dir: &Path) -> Option<Qwen4Layout> {
     qwen4_config_layout(&config)
 }
 
+/// Whether a converted Qwen4 checkpoint carries its image tower (`vision.safetensors` and the
+/// config that describes it). The server loads it only under `LUMEN_VISION=1`.
+fn qwen4_has_image_tower(dir: &Path) -> bool {
+    dir.join("vision.safetensors").is_file()
+        && std::fs::read(dir.join("config.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|config| config["vision_config"].is_object())
+}
+
 pub(crate) fn qwen4_config_layout(config: &serde_json::Value) -> Option<Qwen4Layout> {
     if config["model_type"] != "qwen4_moe" {
         return None;
@@ -383,7 +393,14 @@ pub fn scan_local(models_dir: &Path, catalog: &Catalog) -> Result<Vec<ModelEntry
             ready: config_present && weight_present && shards_complete && assets_ready,
             supported,
             label: if converted {
-                Some("Qwen4 MoE · Lumen 4-bit (text)".into())
+                Some(
+                    if qwen4_has_image_tower(&scan_dir) {
+                        "Qwen4 MoE · Lumen 4-bit (text + image)"
+                    } else {
+                        "Qwen4 MoE · Lumen 4-bit (text)"
+                    }
+                    .into(),
+                )
             } else {
                 rec.map(|r| r.label.clone())
             },
@@ -2654,6 +2671,28 @@ mod tests {
         );
         assert!(!env.contains_key("LUMEN_MAX_PROMPT_TOKENS"));
         assert_eq!(env["LUMEN_PREFILL_CHUNK"], "2048");
+        assert_eq!(
+            entry.label.as_deref(),
+            Some("Qwen4 MoE · Lumen 4-bit (text)")
+        );
+        // The tower counts once both its file and the config that describes it are there; either
+        // alone is a text model, and the size the card shows takes the file in with the weights.
+        let text_only = entry.size_bytes;
+        write_safetensors(&dir.join("vision.safetensors"), 2048);
+        let file_only = scan();
+        assert_eq!(file_only.label, entry.label);
+        let tower_bytes = std::fs::metadata(dir.join("vision.safetensors"))
+            .unwrap()
+            .len();
+        assert_eq!(file_only.size_bytes, text_only + tower_bytes);
+        config["vision_config"] = serde_json::json!({"model_type": "qwen4_moe_vision"});
+        save(&config);
+        let with_tower = scan();
+        assert!(with_tower.supported && with_tower.ready);
+        assert_eq!(
+            with_tower.label.as_deref(),
+            Some("Qwen4 MoE · Lumen 4-bit (text + image)")
+        );
         std::fs::remove_file(dir.join("model.safetensors")).unwrap();
         assert!(!scan().ready);
         std::fs::remove_dir_all(models).unwrap();

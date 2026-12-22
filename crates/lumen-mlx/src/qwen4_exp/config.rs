@@ -201,7 +201,8 @@ pub struct Qwen4ExpConfig {
     /// The vision tower's `vision_config`, for a checkpoint that ships one.
     pub vision: Option<crate::qwen35_config::NativeQwen36VisionConfig>,
     /// How an image's pixels are normalized: `preprocessor_config.json`'s `image_mean` /
-    /// `image_std` (0.5 / 0.5 for Flash-Next), CLIP's when it gives none.
+    /// `image_std` (0.5 / 0.5 for Flash-Next), CLIP's when it gives none and always for the
+    /// 35B-A3B (`qwen4_moe`).
     pub image_norm: crate::qwen36_vision::ImageNorm,
 }
 
@@ -231,7 +232,16 @@ impl Qwen4ExpConfig {
         let json: Value =
             serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
         let mut cfg = Self::from_json(&json)?;
-        cfg.image_norm = crate::qwen36_vision::ImageNorm::of_checkpoint(model_dir);
+        // The 35B-A3B reads text in images far better with CLIP's constants than with the
+        // 0.5 / 0.5 its upstream `preprocessor_config.json` names (80 of 96 against 51 of 96
+        // exact reads of random five-letter codes, both runs the same tower and weights), as
+        // Qwen 3.6 does; so it keeps CLIP and the converter ships no such file. Flash-Next
+        // reads its checkpoint's file.
+        cfg.image_norm = if cfg.qwen4_moe {
+            crate::qwen36_vision::ImageNorm::CLIP
+        } else {
+            crate::qwen36_vision::ImageNorm::of_checkpoint(model_dir)
+        };
         // The chat model stops on `<|im_end|>`, which only the generation config and the
         // tokenizer name; the text config lists just `<|endoftext|>`.
         let mut more = Vec::new();

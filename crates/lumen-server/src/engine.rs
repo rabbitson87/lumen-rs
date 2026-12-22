@@ -336,7 +336,7 @@ impl ModelBackend {
 
     /// [`Self::chat`] with inline images (`images[i]` belongs to `messages[i]`).
     /// Empty `images` is [`Self::chat`] itself. An attached image requires a
-    /// vision-capable model (Gemma 4 or Qwen 3.6, with `LUMEN_VISION=1`); the
+    /// vision-capable model (Gemma 4, Qwen 3.6 or Qwen4, with `LUMEN_VISION=1`); the
     /// backend rejects the request rather than silently answering without it.
     #[allow(clippy::too_many_arguments)]
     fn chat_with_images(
@@ -373,7 +373,7 @@ impl ModelBackend {
     /// Structured-history dispatch — used when the request contains
     /// `assistant.tool_calls` or `role:"tool"` entries — with images attached
     /// to `User` turns. Empty `images` is the text-only history path; only a
-    /// vision-capable MLX backend (Gemma 4 or Qwen 3.6) can consume them.
+    /// vision-capable MLX backend (Gemma 4, Qwen 3.6 or Qwen4) can consume them.
     #[allow(clippy::too_many_arguments)]
     fn chat_from_history_with_images(
         &mut self,

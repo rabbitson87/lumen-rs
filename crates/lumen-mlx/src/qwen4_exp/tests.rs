@@ -1737,6 +1737,89 @@ fn the_runner_writes_its_greedy_tokens() {
     std::fs::write(out, serde_json::to_string(&tokens).unwrap()).unwrap();
 }
 
+/// The 35B-A3B reads an image through the server's own path: the official template's rendering,
+/// the runner's tower and splice, the 3-D positions, and a decode that carries them on.
+///
+/// A tower fails silently (a wrong rotary split, norm or token order gives confident nonsense, not
+/// an error), so the gate is behavioural: the probe is bright rectangles scattered on black, and
+/// the reply must name at least two of the things in it.
+///
+/// ```sh
+/// LUMEN_VISION=1 LUMEN_QWEN4_MODEL_DIR=~/models/Qwen4-35B-A3B-Lumen-4bit \
+///   cargo test -p lumen-mlx --features mlx-native --release \
+///   the_runner_describes_a_known_image -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "needs LUMEN_VISION=1 and LUMEN_QWEN4_MODEL_DIR: a converted Qwen4-35B-A3B with its image tower"]
+fn the_runner_describes_a_known_image() {
+    use crate::chat_io::PromptSource;
+    use crate::{Runner, qwen4_chat, qwen36_vision};
+    let Ok(dir) = std::env::var("LUMEN_QWEN4_MODEL_DIR") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let (mut runner, _) = super::runner::Qwen4ExpRunner::load(dir).unwrap();
+    let image_token = runner
+        .image_token_id()
+        .expect("the tower is not loaded: set LUMEN_VISION=1 and use a checkpoint that carries it");
+    let tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+    let probe = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/gemma4_vision_probe.png"
+    );
+    let prepared = runner
+        .prepare_image(&std::fs::read(probe).unwrap())
+        .unwrap();
+    let messages = [(
+        "user".to_string(),
+        "Describe this image in one sentence.".to_string(),
+    )];
+    let text =
+        qwen4_chat::render_with_images(PromptSource::Flat(&messages), &[1], false, &[], None)
+            .unwrap();
+    let ids = tokenizer
+        .encode(text.as_str(), true)
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    assert!(
+        ids.contains(&image_token),
+        "<|image_pad|> did not resolve to {image_token}"
+    );
+    let prompt =
+        qwen36_vision::expand_image_placeholders(&ids, image_token, &[prepared.num_tokens])
+            .unwrap();
+    let (first, _) = runner
+        .prefill_with_images(1, &prompt, std::slice::from_ref(&prepared))
+        .unwrap();
+    let eos = Qwen4ExpConfig::load(dir).unwrap().eos_tokens;
+    let mut reply = vec![first];
+    while reply.len() < 48 && !eos.contains(reply.last().unwrap()) {
+        let (next, _) = runner.decode_step(1, *reply.last().unwrap(), 0).unwrap();
+        reply.push(next);
+    }
+    let reply = tokenizer.decode(&reply, true).unwrap();
+    println!("--- reply ---\n{reply}\n-------------");
+    let lower = reply.to_lowercase();
+    let hits = [
+        "black",
+        "dark",
+        "color",
+        "colour",
+        "rectangle",
+        "square",
+        "shape",
+        "block",
+    ]
+    .iter()
+    .filter(|word| lower.contains(*word))
+    .count();
+    assert!(
+        hits >= 2,
+        "the reply does not describe the probe ({hits} cue words): {reply:?}"
+    );
+}
+
 /// Run `f` with every stage's output captured (see `decode_probe::tap`).
 fn tapped<R>(f: impl FnOnce() -> R) -> (R, Vec<crate::decode_probe::tap::Tapped>) {
     crate::decode_probe::tap::start();
@@ -2235,6 +2318,30 @@ fn image_normalization_comes_from_the_preprocessor_config() {
             std: [0.5; 3]
         }
     );
+}
+
+/// The 35B-A3B keeps CLIP's constants whatever `preprocessor_config.json` says: it reads text in
+/// images far better with them (80 of 96 exact reads of random codes against 51 of 96 with the
+/// file's 0.5 / 0.5), and a checkpoint that happens to carry the upstream file must not flip it.
+#[test]
+fn qwen4_moe_image_normalization_ignores_the_preprocessor_config() {
+    use crate::qwen36_vision::ImageNorm;
+    let dir = replica_copy();
+    let path = dir.path().join("config.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    cfg["model_type"] = "qwen4_moe".into();
+    cfg["text_config"]["model_type"] = "qwen4_moe_text".into();
+    cfg["lumen_layout"] = "qwen4_moe_affine_v1".into();
+    std::fs::write(&path, cfg.to_string()).unwrap();
+    std::fs::write(
+        dir.path().join("preprocessor_config.json"),
+        r#"{"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}"#,
+    )
+    .unwrap();
+    let moe = Qwen4ExpConfig::load(dir.path()).unwrap();
+    assert!(moe.qwen4_moe);
+    assert_eq!(moe.image_norm, ImageNorm::CLIP);
 }
 
 // ---- low-bit experts ---------------------------------------------------------------------

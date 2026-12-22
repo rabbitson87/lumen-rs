@@ -918,6 +918,11 @@ pub(crate) struct TokenScriptRunner {
     /// Every masked step: the token the script had next, and the token the
     /// mask left the step to choose.
     masked: Vec<(u32, u32)>,
+    /// The placeholder token id and the number of rows each image takes, for tests that build a
+    /// prompt with images: the one thing a runner has to say about an image before the prompt
+    /// is encoded. `None`, the default, is a runner with no tower.
+    #[cfg(feature = "mlx-native")]
+    image: Option<(u32, usize)>,
 }
 
 /// One prompt-side call a [`TokenScriptRunner`] saw, with the token count fed
@@ -945,7 +950,28 @@ impl TokenScriptRunner {
             marks: std::collections::HashMap::new(),
             vocab: 0,
             masked: Vec::new(),
+            #[cfg(feature = "mlx-native")]
+            image: None,
         }
+    }
+
+    /// Take images: each becomes `rows` placeholder rows of `token_id`, whatever its bytes.
+    #[cfg(feature = "mlx-native")]
+    pub(crate) fn with_image(&mut self, token_id: u32, rows: usize) -> &mut Self {
+        self.image = Some((token_id, rows));
+        self
+    }
+
+    #[cfg(feature = "mlx-native")]
+    fn prepare_image(&self, _encoded: &[u8]) -> Result<crate::qwen36_vision::PreparedImage> {
+        let (_, rows) = self
+            .image
+            .ok_or_else(|| anyhow!("token-script: no image tower"))?;
+        Ok(crate::qwen36_vision::PreparedImage {
+            patches: Vec::new(),
+            grid: (1, rows),
+            num_tokens: rows,
+        })
     }
 
     /// Answer masked steps over a vocabulary of `vocab` ids.
@@ -1167,6 +1193,10 @@ impl RunnerImpl {
         if let Self::Qwen4Exp(r) = self {
             return r.prepare_image(encoded);
         }
+        #[cfg(test)]
+        if let Self::Scripted(r) = self {
+            return r.prepare_image(encoded);
+        }
         self.native()
             .ok_or_else(|| anyhow!("image input requires the native MLX runner"))?
             .prepare_image(encoded)
@@ -1177,6 +1207,10 @@ impl RunnerImpl {
     fn image_token_id(&self) -> Option<u32> {
         if let Self::Qwen4Exp(r) = self {
             return r.image_token_id();
+        }
+        #[cfg(test)]
+        if let Self::Scripted(r) = self {
+            return r.image.map(|(token_id, _)| token_id);
         }
         self.native()?.image_token_id()
     }
@@ -5602,13 +5636,24 @@ impl MlxQwen35Backend {
         effort: Option<crate::chat_io::ReasoningEffort>,
     ) -> Result<(Vec<u32>, Vec<crate::qwen36_vision::PreparedImage>)> {
         let attached = self.attach_image_blocks(messages, images)?;
-        let ids = self.encode_prompt(&format_qwen3_chat(
-            messages,
-            &attached.per_message,
-            thinking,
-            effort,
-            self.preserves_thinking_on_replay,
-        ))?;
+        let prompt = if self.qwen4_chat {
+            qwen4_chat::render_with_images(
+                PromptSource::Flat(messages),
+                &attached.per_message,
+                thinking,
+                &[],
+                effort,
+            )?
+        } else {
+            format_qwen3_chat(
+                messages,
+                &attached.per_message,
+                thinking,
+                effort,
+                self.preserves_thinking_on_replay,
+            )
+        };
+        let ids = self.encode_prompt(&prompt)?;
         let ids = self.expand_image_placeholders(&ids, &attached.counts)?;
         Ok((ids, attached.prepared))
     }
@@ -5796,13 +5841,23 @@ impl MlxQwen35Backend {
             format_qwen3_chat_with_tools_and_images, qwen35_tool_choice_prefill,
         };
         let attached = self.attach_image_blocks(messages, images)?;
-        let prompt_only = format_qwen3_chat_with_tools_and_images(
-            messages,
-            &attached.per_message,
-            thinking,
-            tools,
-            effort,
-        );
+        let prompt_only = if self.qwen4_chat {
+            qwen4_chat::render_with_images(
+                PromptSource::Flat(messages),
+                &attached.per_message,
+                thinking,
+                tools,
+                effort,
+            )?
+        } else {
+            format_qwen3_chat_with_tools_and_images(
+                messages,
+                &attached.per_message,
+                thinking,
+                tools,
+                effort,
+            )
+        };
         let prefill = qwen35_tool_choice_prefill(tool_choice);
         let (ids, prefill_tokens) = self.encode_with_prefill_split(&prompt_only, &prefill)?;
         let ids = self.expand_image_placeholders(&ids, &attached.counts)?;
@@ -5925,10 +5980,10 @@ impl MlxQwen35Backend {
         for (i, turn) in turns.iter().enumerate() {
             let attached = images.get(i).map(Vec::as_slice).unwrap_or(&[]);
             if !attached.is_empty() && !matches!(turn, ChatTurn::User(_)) {
-                return Err(anyhow!(
-                    "images can only be attached to a user message on the Qwen 3.6 \
-                     tool-calling path"
-                ));
+                return Err(anyhow::Error::new(crate::chat_io::UnsupportedRequest(
+                    "images can only be attached to a user message on the tool-calling path"
+                        .to_string(),
+                )));
             }
             for bytes in attached {
                 let p = self.runner.prepare_image(bytes)?;
@@ -5938,9 +5993,19 @@ impl MlxQwen35Backend {
             per_turn.push(attached.len());
         }
 
-        let prompt_only = format_qwen3_chat_with_tools_from_history_and_images(
-            turns, &per_turn, thinking, tools, effort,
-        );
+        let prompt_only = if self.qwen4_chat {
+            qwen4_chat::render_with_images(
+                PromptSource::History(turns),
+                &per_turn,
+                thinking,
+                tools,
+                effort,
+            )?
+        } else {
+            format_qwen3_chat_with_tools_from_history_and_images(
+                turns, &per_turn, thinking, tools, effort,
+            )
+        };
         let prefill = qwen35_tool_choice_prefill(tool_choice);
         let (ids, prefill_tokens) = self.encode_with_prefill_split(&prompt_only, &prefill)?;
         let ids = self.expand_image_placeholders(&ids, &counts)?;
@@ -9370,6 +9435,137 @@ mod tests {
             .unwrap();
         assert_eq!(counted, fed);
         assert_eq!(fed.iter().filter(|&&id| id == CHAT_IM_END).count(), 5);
+    }
+
+    #[cfg(feature = "mlx-native")]
+    const IMAGE_PAD: u32 = 12;
+    #[cfg(feature = "mlx-native")]
+    const IMAGE_ROWS: usize = 3;
+
+    /// [`chat_backend`]'s vocabulary plus the three vision specials, over a runner that sizes
+    /// every image at [`IMAGE_ROWS`] rows whatever its bytes: all the image-prompt builders ask of
+    /// a backend before the prompt is encoded.
+    #[cfg(feature = "mlx-native")]
+    fn image_chat_backend(qwen4: bool) -> MlxQwen35Backend {
+        let mut spec: serde_json::Value = serde_json::from_str(CHAT_TOKENIZER).unwrap();
+        for (id, content) in [
+            (IMAGE_PAD, "<|image_pad|>"),
+            (13, "<|vision_start|>"),
+            (14, "<|vision_end|>"),
+        ] {
+            spec["added_tokens"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": id, "content": content, "single_word": false, "lstrip": false,
+                    "rstrip": false, "normalized": false, "special": true
+                }));
+            spec["model"]["vocab"][content] = id.into();
+        }
+        let tokenizer = <Tokenizer as std::str::FromStr>::from_str(&spec.to_string())
+            .expect("image chat tokenizer");
+        let mut b = auto_session_enabled::with(true, || {
+            MlxQwen35Backend::with_token_script(vec![CHAT_IM_END; 8], CHAT_IM_END, tokenizer, 15)
+        });
+        b.qwen4_chat = qwen4;
+        b.script_runner().with_image(IMAGE_PAD, IMAGE_ROWS);
+        b
+    }
+
+    /// The official Qwen4 template's prompt for one user message of `user` holding one image
+    /// (thinking on, no tools), as ids with the image's run grown to [`IMAGE_ROWS`] rows. The text
+    /// is the one `qwen4_chat`'s own tests pin against Jinja, written out here so the builders
+    /// are held to it and not to whatever the renderer returns.
+    #[cfg(feature = "mlx-native")]
+    fn qwen4_image_prompt_ids(b: &MlxQwen35Backend, user: &str) -> Vec<u32> {
+        let text = format!(
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+             <|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>{user}<|im_end|>\n\
+             <|im_start|>assistant\n<think>"
+        );
+        b.encode(&text)
+            .unwrap()
+            .into_iter()
+            .flat_map(|id| std::iter::repeat_n(id, if id == IMAGE_PAD { IMAGE_ROWS } else { 1 }))
+            .collect()
+    }
+
+    /// Each of the three builders that put an image into a prompt picks the Qwen4 template on a
+    /// Qwen4 backend. The rendering itself is `qwen4_chat`'s to get right; what is held here is
+    /// the switch in front of it, which a Qwen4 request reaches only through these three (the
+    /// end-to-end run needs the real checkpoint) and whose reversal renders the Qwen3 prompt, with
+    /// no system block, around the image without any error.
+    #[test]
+    #[cfg(feature = "mlx-native")]
+    fn the_image_prompt_builders_use_the_qwen4_template_on_a_qwen4_backend() {
+        use crate::chat_io::{ChatTurn, ResolvedToolChoice};
+        let messages = [("user".to_string(), "U1".to_string())];
+        let turns = [ChatTurn::User("U1")];
+        let images = vec![vec![vec![0u8]]];
+        let choice = ResolvedToolChoice::Auto;
+        let run = |qwen4: bool| {
+            let b = image_chat_backend(qwen4);
+            let flat = b
+                .build_chat_input_with_images(&messages, &images, true, None)
+                .unwrap();
+            let flat_tools = b
+                .build_chat_input_with_tools_and_images_split(
+                    &messages,
+                    &images,
+                    true,
+                    &[],
+                    &choice,
+                    None,
+                )
+                .unwrap();
+            let history = b
+                .build_chat_input_with_tools_and_images_from_history_split(
+                    &turns,
+                    &images,
+                    true,
+                    &[],
+                    &choice,
+                    None,
+                )
+                .unwrap();
+            (b, flat, flat_tools, history)
+        };
+        let (b, flat, flat_tools, history) = run(true);
+        let expected = qwen4_image_prompt_ids(&b, "U1");
+        assert_eq!(flat.0, expected, "build_chat_input_with_images");
+        assert_eq!(flat_tools.0, expected, "..._with_tools_and_images_split");
+        assert_eq!(history.0, expected, "..._and_images_from_history_split");
+        for prepared in [&flat.1, &flat_tools.3, &history.3] {
+            assert_eq!(prepared.len(), 1);
+            assert_eq!(prepared[0].num_tokens, IMAGE_ROWS);
+        }
+        // The same request on a backend that is not Qwen4 renders another prompt, so the
+        // comparison above tells the two templates apart.
+        let (_, flat, flat_tools, history) = run(false);
+        for other in [flat.0, flat_tools.0, history.0] {
+            assert_ne!(other, expected);
+        }
+    }
+
+    /// On the tool-calling path an image can ride only a user turn: refused as the client's
+    /// mistake (a 400) rather than dropped, which would move every later image to another run.
+    #[test]
+    #[cfg(feature = "mlx-native")]
+    fn an_image_on_another_turn_than_the_users_is_a_client_error_on_the_history_path() {
+        use crate::chat_io::{ChatTurn, ResolvedToolChoice, UnsupportedRequest};
+        let b = image_chat_backend(true);
+        let turns = [ChatTurn::System("S"), ChatTurn::User("U1")];
+        let images = vec![vec![vec![0u8]], vec![]];
+        let refused = b.build_chat_input_with_tools_and_images_from_history_split(
+            &turns,
+            &images,
+            true,
+            &[],
+            &ResolvedToolChoice::Auto,
+            None,
+        );
+        let err = refused.err().expect("an image on a system turn is refused");
+        assert!(err.downcast_ref::<UnsupportedRequest>().is_some(), "{err}");
     }
 
     #[test]
