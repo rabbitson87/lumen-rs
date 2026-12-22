@@ -465,11 +465,27 @@ the same for every pool size and policy. The check is `cargo xtask offload-check
 ## Reading the next layer's experts ahead (`LUMEN_MOE_READ_AHEAD`, on by default)
 
 While a layer's experts compute, the next layer's router is asked which experts it will want, from the streams
-this layer already has, and up to 3 of its 10 favourites that are not in the pool are read into it. The next layer
-usually finds them there. It guesses right about two times in three; a wrong guess costs a read and nothing else.
-Prompt chunks are not read ahead: they stream whole layers through the staging regions already.
+this layer already has, and those of its 8 favourites that are not in the pool are queued to be read into it, best
+first. The next layer usually finds them there. The guesses are read one at a time, behind every read a layer is
+waiting for, and the next layer waits only for the ones it asks for: a wrong guess that has not started is dropped
+unread, and one that has finishes behind the layer's back. Prompt chunks are not read ahead: they stream whole
+layers through the staging regions already.
 
-Measured on a 36 GB M3 Max through the server: off, on, on, off, each with the four setups forward and back, warm
+Up to v0.23.0 the next layer waited for every guess, right or wrong, and the first 3 missing of its 10 favourites
+were read at once. The change is worth, on Qwen4-35B-A3B (36 GB M3 Max, through the server, direct reads, the same
+replies in each case):
+
+| Pool | SSD | v0.23.0 | Now | Change |
+|---|---|---:|---:|---:|
+| 4 GB | held to 3 GB/s | 10.4 | 13.9 | +33% |
+| 4.6 GB | 6.5 GB/s | 20.1 | 22.7 | +13% |
+| 8 GB | 6.5 GB/s | 27.3 | 30.1 | +10% |
+
+(tok/s, mean over 6 prompts of 96 tokens in the first row and 8 of 128 in the others, each prompt the median of 3, 6
+and 4 server launches a side.) About half of what is read ahead is used now, 40% before.
+
+The table below is Flash-Next's own, against no read-ahead at all, and was measured with the earlier behaviour; the
+new one has not been measured on that checkpoint. On a 36 GB M3 Max through the server: off, on, on, off, each with the four setups forward and back, warm
 rounds of three prompts × 160 tokens, the pool exactly as asked. 15 GB is 4 runs per side (3 for the checkpoint +
 draft head off, one run left out for swapping), 6.7 GB is 8.
 
@@ -615,7 +631,7 @@ too; each setting repeats itself exactly), so an image reply is not word for wor
 | `LUMEN_MEMORY_LIMIT_GB` | 32 | Cap on MLX's memory in GiB; the pool is planned within it. |
 | `LUMEN_MEMORY_PLAN_RECLAIMABLE` | on | Plan the pool within what is free at load: this process, free, file-backed and purgeable pages, less 2 GB or 5% of RAM (see What other apps hold). MLX's memory limit is lowered to the same figure. `0` plans from the working set alone, and the system makes room by compressing and swapping other apps. A load that holds every expert resident (above) plans that way whatever this says. |
 | `LUMEN_MOE_EVICTION` | `bias` | Which expert leaves the pool when it is full: `bias` (learned, see below), `gclock` or `clock`. Never changes the output. |
-| `LUMEN_MOE_READ_AHEAD` | on | Read up to 3 of the next layer's likely experts into the pool while a layer computes. +7% to +18% decode, never changes the output. See above. |
+| `LUMEN_MOE_READ_AHEAD` | on | Read up to 8 of the next layer's likely experts into the pool while a layer computes, one at a time and behind the reads a layer waits for. Never changes the output. See above. |
 | `LUMEN_MOE_IO_MODE` | `auto` | `direct` bypasses the page cache for expert reads, `buffered` uses it, `auto` uses it while the machine has more than 12 GB of memory to spare. |
 | `LUMEN_MOE_IO_LANES` | 32 | Reader threads (1–64). |
 | `LUMEN_MOE_PACK` | `auto` | The contiguous expert pack: `auto` uses `experts.lpack` when it is next to the weights, `off` never does, `build` makes it first. See below. |

@@ -64,6 +64,11 @@ impl Acquiring {
         self.plan.loads.iter().map(|&(key, _)| key.expert)
     }
 
+    /// Whether [`Self::wait_reads`] would return at once.
+    pub(crate) fn reads_finished(&self) -> bool {
+        self.ticket.as_ref().is_none_or(IoTicket::is_finished)
+    }
+
     /// Wait for the reads and return how long they ran (submission to the last one finishing;
     /// zero when nothing was read). Call once; an error leaves the acquire to be aborted.
     pub(crate) fn wait_reads(&mut self) -> Result<std::time::Duration> {
@@ -242,6 +247,16 @@ impl ExpertBank {
 
     pub(crate) fn io_profile(&self) -> &IoProfile {
         self.io.profile()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_reads(&self) -> super::io::Held {
+        self.io.hold()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn guess_running(&self) -> bool {
+        self.io.guess_running()
     }
 
     /// The rate `LUMEN_MOE_IO_THROTTLE_GBPS` paces the reads to, if set.
@@ -459,7 +474,13 @@ impl ExpertBank {
         // commit), and the caller guarantees no queued GPU work reads it. The ticket lives in
         // the returned `Acquiring`, which waits for it before the slots are published or given
         // back (and dropping a ticket waits).
-        match unsafe { self.io.submit(jobs) } {
+        let started = unsafe {
+            match kind {
+                CallKind::Ahead => self.io.submit_guess(jobs),
+                CallKind::Decode | CallKind::Prefill => self.io.submit(jobs),
+            }
+        };
+        match started {
             Ok(ticket) => Ok(Acquiring {
                 plan,
                 ticket: Some(ticket),
@@ -473,6 +494,19 @@ impl ExpertBank {
                 )))
             }
         }
+    }
+
+    /// A call now waits for `guess`, an [`CallKind::Ahead`] acquire: its reads stop giving way to
+    /// other calls' reads.
+    pub(crate) fn move_up(&self, guess: &Acquiring) {
+        if let Some(ticket) = &guess.ticket {
+            self.io.move_up(ticket);
+        }
+    }
+
+    /// Cancel the reads of `guess` if none has started, and say whether they were: abort it then.
+    pub(crate) fn take_back(&self, guess: &Acquiring) -> bool {
+        guess.ticket.as_ref().is_some_and(|t| self.io.take_back(t))
     }
 
     /// Publish an acquire whose reads all succeeded ([`Acquiring::wait_reads`] returned `Ok`);

@@ -779,17 +779,20 @@ Task 023 Phase 0 probe: read the routed expert ids back to the CPU at
 Read the next layer's likely experts into the pool while the GPU works. After each layer
  call of a decode step or a speculative verify, the next layer's gate is asked about this
  layer's streams, mixed the way the next layer mixes its MoE input (the ranking is computed
- with the routing it follows), and up to 3 of its 10 best-ranked experts per row that are
- not resident are read into slots on an async ticket. The next layer call waits for those
- reads, usually landed by then, and finds them resident. Only which experts are resident
- when changes, never the output (with `LUMEN_QWEN4_MTP`, the draft governor picks rounds
+ with the routing it follows), and those of its 8 best-ranked experts per row that are not
+ resident, 8 at most, are queued to be read into slots, one after the other, behind every
+ read a layer call waits for. The next layer call waits only for the guesses it asks for:
+ those not started yet move to the front, and the wrong ones are dropped unread or, once
+ started, left to finish behind the call. Only which experts are resident when changes,
+ never the output (with `LUMEN_QWEN4_MTP`, the draft governor picks rounds
  by measured speed, so a faster step changes which rounds run; the text is the same, since a
  verify pass computes what the decode steps it stands in for would). Only Flash-Next
  (`qwen4_exp`) asks; other models are
- unaffected. Measured on the real checkpoint (M3 Max, server, ABBA, warm tok/s, pools
- exact): at 15 GB, +14.6% plain, +17.3% with drafts, +7.1% on the `3,64,top` copy, +18.5%
- on the copy with drafts; at 6.7 GB, +10.7%, +13.8%, +14.2%, +15.9%. The hit rate rises
- 5-15 points, 57-72% of what is read ahead is used, and the reads in all grow about 20%.
+ unaffected. Against no read ahead, measured on the 125B checkpoint while a call still waited
+ for every guess (M3 Max, server, ABBA, warm tok/s, pools exact): at 15 GB, +14.6% plain,
+ +17.3% with drafts, +7.1% on the `3,64,top` copy, +18.5% on the copy with drafts; at 6.7 GB,
+ +10.7%, +13.8%, +14.2%, +15.9%. Waiting only for the right ones added, on Qwen4 35B-A3B,
+ +13% at 4.6 GB, +10% at 8 GB, and +33% at 4 GB with the SSD held to 3 GB/s.
 
 ### `LUMEN_MOE_TRACE`
 

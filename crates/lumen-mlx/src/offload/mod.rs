@@ -19,7 +19,7 @@
 //! [`MoeOffload`] is what the model holds: every MoE layer calls
 //! [`MoeOffload::route`] between computing its routing and gathering. Flash-Next then hands
 //! [`MoeOffload::predicted`] the next layer's ranking (`LUMEN_MOE_READ_AHEAD`, on by default),
-//! and the next call finds the experts that ranking put first already read.
+//! and the experts that ranking put first are read while this layer computes.
 
 pub(crate) mod expert_bank;
 pub(crate) mod expert_store;
@@ -75,17 +75,20 @@ lumen_flags::flag! {
     /// Read the next layer's likely experts into the pool while the GPU works. After each layer
     /// call of a decode step or a speculative verify, the next layer's gate is asked about this
     /// layer's streams, mixed the way the next layer mixes its MoE input (the ranking is computed
-    /// with the routing it follows), and up to 3 of its 10 best-ranked experts per row that are
-    /// not resident are read into slots on an async ticket. The next layer call waits for those
-    /// reads, usually landed by then, and finds them resident. Only which experts are resident
-    /// when changes, never the output (with `LUMEN_QWEN4_MTP`, the draft governor picks rounds
+    /// with the routing it follows), and those of its 8 best-ranked experts per row that are not
+    /// resident, 8 at most, are queued to be read into slots, one after the other, behind every
+    /// read a layer call waits for. The next layer call waits only for the guesses it asks for:
+    /// those not started yet move to the front, and the wrong ones are dropped unread or, once
+    /// started, left to finish behind the call. Only which experts are resident when changes,
+    /// never the output (with `LUMEN_QWEN4_MTP`, the draft governor picks rounds
     /// by measured speed, so a faster step changes which rounds run; the text is the same, since a
     /// verify pass computes what the decode steps it stands in for would). Only Flash-Next
     /// (`qwen4_exp`) asks; other models are
-    /// unaffected. Measured on the real checkpoint (M3 Max, server, ABBA, warm tok/s, pools
-    /// exact): at 15 GB, +14.6% plain, +17.3% with drafts, +7.1% on the `3,64,top` copy, +18.5%
-    /// on the copy with drafts; at 6.7 GB, +10.7%, +13.8%, +14.2%, +15.9%. The hit rate rises
-    /// 5-15 points, 57-72% of what is read ahead is used, and the reads in all grow about 20%.
+    /// unaffected. Against no read ahead, measured on the 125B checkpoint while a call still waited
+    /// for every guess (M3 Max, server, ABBA, warm tok/s, pools exact): at 15 GB, +14.6% plain,
+    /// +17.3% with drafts, +7.1% on the `3,64,top` copy, +18.5% on the copy with drafts; at 6.7 GB,
+    /// +10.7%, +13.8%, +14.2%, +15.9%. Waiting only for the right ones added, on Qwen4 35B-A3B,
+    /// +13% at 4.6 GB, +10% at 8 GB, and +33% at 4 GB with the SSD held to 3 GB/s.
     pub(crate) read_ahead {
         env: "LUMEN_MOE_READ_AHEAD",
         default: true,
@@ -93,11 +96,15 @@ lumen_flags::flag! {
     }
 }
 
-/// How deep into each row's ranking a read ahead looks, and how many experts it reads at most
-/// per layer call. Chosen on the replay: of 10/3, 12/3, 16/3, 12/5, 16/5 and 24/10, 10/3 used the
-/// largest share of what it read (59-73% by pool size) for most of the gain in waited reads.
-const READ_AHEAD_TOP: usize = 10;
-const READ_AHEAD_CAP: usize = 3;
+/// How deep into each row's ranking a read ahead looks, and how many experts it queues at most per
+/// layer call: as many as a row of Qwen4 35B-A3B routes to (Flash-Next routes to ten). The queue
+/// is what limits the reading: guesses are read best first while the layer before computes, and
+/// what has not started by then is dropped.
+/// The rank alone decides. A chance learned per layer from the gate's scores while serving was
+/// built and measured on Qwen4 35B-A3B (M3 Max, server, rules switched prompt by prompt): reading
+/// what is at least 15% or 20% likely is within noise of this at 4.6 GB, 8 GB, and 4 GB with the
+/// SSD held to 3 GB/s (-1.7% to +0.6%, standard errors 0.8 to 2.9).
+const READ_AHEAD: usize = 8;
 
 /// What a layer's gate ranks highest for the streams before the previous layer's experts: what
 /// a read ahead and the routing trace know about a layer call before it happens. Built by the
@@ -129,12 +136,13 @@ fn best_first(ids: &[u32], per_row: usize, top: usize) -> Result<Vec<u16>> {
     Ok(out)
 }
 
-/// A read ahead in flight: experts of `layer` planned into slots (pinned and reserved) and being
-/// read. The next layer call lands it before planning.
+/// One expert being read ahead: planned into a slot (pinned and reserved, so nothing reads it or
+/// takes it) with its reads queued or running. Each expert is an acquire of its own, so a layer
+/// call can wait for the guesses it asks for and for no other.
 struct Ahead {
     acquiring: Acquiring,
     layer: u16,
-    experts: Vec<u16>,
+    expert: u16,
 }
 
 /// An overlapped call runs one more GPU submission and gathers in two parts, which costs a few
@@ -544,9 +552,9 @@ enum Decision {
 /// Held by the model; every MoE layer calls [`Self::route`] between computing
 /// its routing and gathering. See the module docs for how the pieces fit.
 pub(crate) struct MoeOffload {
-    /// `LUMEN_MOE_READ_AHEAD`: the read ahead in flight, landed by the next layer call. First, so
-    /// dropping the offload waits for its reads before the pool they write into goes.
-    ahead: Mutex<Option<Ahead>>,
+    /// `LUMEN_MOE_READ_AHEAD`: the guesses in flight, for the next layer call to settle. First, so
+    /// dropping the offload waits for their reads before the pool they write into goes.
+    ahead: Mutex<Vec<Ahead>>,
     bank: Mutex<ExpertBank>,
     /// The slots of the previous layer call, still pinned: that call's gather
     /// is only known to be finished once the next routing readback returns (and
@@ -616,6 +624,7 @@ struct Timing {
     ahead_calls: u64,
     ahead_reads: u64,
     ahead_used: u64,
+    ahead_dropped: u64,
     ahead_wait_ns: u64,
     /// When the previous call returned.
     last_return: Option<std::time::Instant>,
@@ -656,11 +665,13 @@ impl Timing {
         } else {
             format!(
                 "; read ahead {} experts on {} calls, {:.0}% of them used, waited {:.0} us per \
-                 call for them",
-                self.ahead_reads,
+                 call for them, {} more guesses dropped unread",
+                self.ahead_reads.saturating_sub(self.ahead_dropped),
                 self.ahead_calls,
-                100.0 * self.ahead_used as f64 / self.ahead_reads.max(1) as f64,
+                100.0 * self.ahead_used as f64
+                    / self.ahead_reads.saturating_sub(self.ahead_dropped).max(1) as f64,
                 self.ahead_wait_ns as f64 / self.ahead_calls as f64 / 1e3,
+                self.ahead_dropped,
             )
         };
         format!(
@@ -851,7 +862,7 @@ impl MoeOffload {
             io.mode,
         );
         Ok(Self {
-            ahead: Mutex::new(None),
+            ahead: Mutex::new(Vec::new()),
             bank: Mutex::new(bank),
             pending: Mutex::new(None),
             read_ns_per_expert: AtomicU64::new(0),
@@ -1087,11 +1098,12 @@ impl MoeOffload {
         if let Some(prev) = pending.take() {
             prev.release(&mut bank);
         }
-        let landed = self.land_ahead(&mut bank)?;
         let (distinct, index_of) = distinct_in_order(&ids)?;
-        self.note_ahead_used(landed, layer, &distinct);
         let hinted = self.bulk_hint.load(Ordering::Relaxed);
-        if takes_staging_path(hinted, distinct.len(), ids.len(), bank.experts_in(layer)) {
+        let staged = takes_staging_path(hinted, distinct.len(), ids.len(), bank.experts_in(layer));
+        let few_rows = ids.len() <= k * trace::DECODE_ROWS as usize;
+        self.settle_ahead(&mut bank, layer, &distinct, staged || !few_rows)?;
+        if staged {
             let routed = self.route_bulk(&mut bank, layer, inds, entered, evaluated)?;
             if let Some(trace) = &self.trace {
                 // The call changed nothing in the pool map beyond borrowing the staging blocks
@@ -1200,11 +1212,12 @@ impl MoeOffload {
         if let Some(prev) = pending.take() {
             prev.release(&mut bank);
         }
-        let landed = self.land_ahead(&mut bank)?;
         let (distinct, index_of) = distinct_in_order(&ids)?;
-        self.note_ahead_used(landed, layer, &distinct);
         let hinted = self.bulk_hint.load(Ordering::Relaxed);
-        if takes_staging_path(hinted, distinct.len(), ids.len(), bank.experts_in(layer)) {
+        let staged = takes_staging_path(hinted, distinct.len(), ids.len(), bank.experts_in(layer));
+        let few_rows = ids.len() <= k * trace::DECODE_ROWS as usize;
+        self.settle_ahead(&mut bank, layer, &distinct, staged || !few_rows)?;
+        if staged {
             bail!("offload route: a call built ahead cannot take the staging path");
         }
         let call = PoolCall {
@@ -1260,13 +1273,13 @@ impl MoeOffload {
             trace.predicted(p.layer, &best_first(&ids, p.per_row, p.per_row)?);
         }
         if read_ahead::get() {
-            self.read_ahead(p.layer, &best_first(&ids, p.per_row, READ_AHEAD_TOP)?)?;
+            self.read_ahead(p.layer, &best_first(&ids, p.per_row, READ_AHEAD)?)?;
         }
         Ok(())
     }
 
-    /// Start reading the first `READ_AHEAD_CAP` of `candidates` (experts of `layer`, best first)
-    /// that are not resident into slots of the pool. The next layer call lands them.
+    /// Queue the first [`READ_AHEAD`] of `candidates` (experts of `layer`, best first) that are
+    /// not resident to be read into slots of the pool. The next layer call settles them.
     fn read_ahead(&self, layer: u16, candidates: &[u16]) -> Result<()> {
         let mut bank = self.bank.lock().unwrap_or_else(|p| p.into_inner());
         // The staging blocks are lent out until a pool-path call takes them back: the call just
@@ -1274,64 +1287,89 @@ impl MoeOffload {
         if bank.in_staging() {
             return Ok(());
         }
-        // Only if no layer call came between two predictions, which the model never does.
-        self.land_ahead(&mut bank)?;
-        let experts: Vec<u16> = candidates
-            .iter()
-            .copied()
-            .filter(|&e| !bank.is_resident(layer, e))
-            .take(READ_AHEAD_CAP)
-            .collect();
-        if experts.is_empty() {
-            return Ok(());
+        let mut ahead = self.ahead.lock().unwrap_or_else(|p| p.into_inner());
+        let mut queued = 0;
+        for &expert in candidates {
+            if queued == READ_AHEAD {
+                break;
+            }
+            let in_flight = |a: &Ahead| (a.layer, a.expert) == (layer, expert);
+            if bank.is_resident(layer, expert) || ahead.iter().any(in_flight) {
+                continue;
+            }
+            ahead.push(Ahead {
+                acquiring: bank.begin_acquire(layer, &[expert], slot_map::CallKind::Ahead)?,
+                layer,
+                expert,
+            });
+            queued += 1;
         }
-        let acquiring = bank.begin_acquire(layer, &experts, slot_map::CallKind::Ahead)?;
-        {
+        if queued > 0 {
             let mut t = self.timing.lock().unwrap_or_else(|p| p.into_inner());
             t.ahead_calls += 1;
-            t.ahead_reads += experts.len() as u64;
+            t.ahead_reads += queued as u64;
         }
-        *self.ahead.lock().unwrap_or_else(|p| p.into_inner()) = Some(Ahead {
-            acquiring,
-            layer,
-            experts,
-        });
         Ok(())
     }
 
-    /// Wait for the read ahead in flight, if any, and publish what it read as ordinary resident
-    /// experts, unpinned, before a call plans. Returns its layer and experts. A failed read
-    /// gives its slots back and fails the call: the SSD is the same one the call reads from.
-    fn land_ahead(&self, bank: &mut ExpertBank) -> Result<Option<(u16, Vec<u16>)>> {
-        let Some(mut ahead) = self.ahead.lock().unwrap_or_else(|p| p.into_inner()).take() else {
-            return Ok(None);
-        };
-        let t = std::time::Instant::now();
-        let read = ahead.acquiring.wait_reads();
-        let waited = t.elapsed().as_nanos() as u64;
-        if let Err(e) = read {
-            bank.abort(ahead.acquiring);
-            return Err(e.context("offload: reading ahead"));
+    /// Settle the guesses in flight before a call of `layer` for `distinct` plans. Those the call
+    /// asks for are waited for and become ordinary resident experts, unpinned. Of the others,
+    /// those not started are dropped, those already read become resident, and the rest keep their
+    /// slots for a later call to settle, unless this call may need every slot there is (a staged
+    /// call borrows blocks of them, a prompt chunk can ask for a layer's worth): then they are
+    /// waited for too. A failed read gives its slot back and fails the call: the SSD is the same
+    /// one the call reads from.
+    fn settle_ahead(
+        &self,
+        bank: &mut ExpertBank,
+        layer: u16,
+        distinct: &[u16],
+        every_slot: bool,
+    ) -> Result<()> {
+        let mut ahead = self.ahead.lock().unwrap_or_else(|p| p.into_inner());
+        if ahead.is_empty() {
+            return Ok(());
         }
-        let acquired = bank.commit(ahead.acquiring);
-        bank.release(acquired);
-        self.timing
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .ahead_wait_ns += waited;
-        Ok(Some((ahead.layer, ahead.experts)))
-    }
-
-    /// Count the experts a landed read ahead got right: those the call of `layer` asks for.
-    fn note_ahead_used(&self, landed: Option<(u16, Vec<u16>)>, layer: u16, distinct: &[u16]) {
-        let Some((_, experts)) = landed.filter(|(l, _)| *l == layer) else {
-            return;
-        };
-        let used = experts.iter().filter(|e| distinct.contains(e)).count();
-        self.timing
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .ahead_used += used as u64;
+        let (mut used, mut dropped) = (0, 0);
+        let mut landing = Vec::with_capacity(ahead.len());
+        for a in std::mem::take(&mut *ahead) {
+            if a.layer == layer && distinct.contains(&a.expert) {
+                bank.move_up(&a.acquiring);
+                used += 1;
+                landing.push(a.acquiring);
+            } else if bank.take_back(&a.acquiring) {
+                bank.abort(a.acquiring);
+                dropped += 1;
+            } else if every_slot || a.acquiring.reads_finished() {
+                landing.push(a.acquiring);
+            } else {
+                ahead.push(a);
+            }
+        }
+        let started = std::time::Instant::now();
+        let mut failed = None;
+        for mut acquiring in landing {
+            match acquiring.wait_reads() {
+                Ok(_) => {
+                    let acquired = bank.commit(acquiring);
+                    bank.release(acquired);
+                }
+                Err(e) => {
+                    bank.abort(acquiring);
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        {
+            let mut t = self.timing.lock().unwrap_or_else(|p| p.into_inner());
+            t.ahead_used += used;
+            t.ahead_dropped += dropped;
+            t.ahead_wait_ns += started.elapsed().as_nanos() as u64;
+        }
+        match failed {
+            Some(e) => Err(e.context("offload: reading ahead")),
+            None => Ok(()),
+        }
     }
 
     /// The pool path of a layer call: leave staging, make the call's distinct experts resident
@@ -1844,9 +1882,36 @@ mod read_ahead_tests {
         assert!(best_first(&[70_000], 1, 1).is_err(), "not an expert id");
     }
 
-    /// A read ahead reads at most its cap of the experts that are not resident. The next call
-    /// finds them resident; the guess itself counts as neither hit nor miss, and once that call
-    /// is done every slot but its own can be taken again: the read ahead keeps no pin.
+    /// Wait until every guess in flight has been read.
+    fn arrived(off: &MoeOffload) {
+        let ahead = off.ahead.lock().unwrap();
+        while !ahead.iter().all(|a| a.acquiring.reads_finished()) {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Queue `experts` of `layer` as guesses with the lanes held: when this returns the first is
+    /// being read, the others wait, and nothing moves until the guard goes.
+    fn guess_held(off: &MoeOffload, layer: u16, experts: &[u16]) -> io::Held {
+        let held = off.bank.lock().unwrap().hold_reads();
+        off.read_ahead(layer, experts).expect("read ahead");
+        while !off.bank.lock().unwrap().guess_running() {
+            std::thread::yield_now();
+        }
+        held
+    }
+
+    /// Let the lanes go a while after the caller has gone on to make its layer call.
+    fn let_go_later(held: io::Held) {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+    }
+
+    /// Experts read ahead that have arrived are resident for the next call, asked for or not. The
+    /// guess itself counts as neither hit nor miss, and once that call is done every slot but its
+    /// own can be taken again: the read ahead keeps no pin.
     #[test]
     fn experts_read_ahead_are_resident_for_the_next_call_and_hold_no_pin() {
         let (off, layers) = tiny_offload();
@@ -1860,20 +1925,20 @@ mod read_ahead_tests {
             slot_map::Stats { hits: 0, misses: 4 },
             "a guess is not a call"
         );
+        arrived(&off);
         drop(off.route(l1, &routing(&[5, 6, 9, 10])).expect("next call"));
         assert_eq!(off.stats(), slot_map::Stats { hits: 2, misses: 6 });
         let report = off.report();
         assert!(
-            report.contains("read ahead 3 experts on 1 calls, 67% of them used"),
+            report.contains("read ahead 4 experts on 1 calls, 50% of them used"),
             "{report}"
         );
 
         let mut bank = off.bank.lock().unwrap();
         assert!(
-            bank.is_resident(l1, 7),
+            bank.is_resident(l1, 7) && bank.is_resident(l1, 8),
             "read ahead and not asked for, still resident"
         );
-        assert!(!bank.is_resident(l1, 8), "past the cap");
         // 32 slots, 4 pinned by the last call: the other 28 are free to take, and no more.
         let a = bank
             .acquire(l2, &(0..16).collect::<Vec<u16>>())
@@ -1888,17 +1953,73 @@ mod read_ahead_tests {
 
     /// What is resident is not read again, so the cap goes to the next experts in the ranking.
     #[test]
-    fn a_read_ahead_passes_over_resident_experts() {
+    fn a_read_ahead_passes_over_resident_experts_and_stops_at_its_cap() {
         let (off, layers) = tiny_offload();
         let l0 = layers[0];
         drop(off.route(l0, &routing(&[0, 1, 2, 3])).expect("first call"));
-        off.read_ahead(l0, &[0, 1, 4, 5, 6, 7]).expect("read ahead");
+        let ranking: Vec<u16> = (0..16).collect();
+        off.read_ahead(l0, &ranking).expect("read ahead");
+        off.read_ahead(l0, &ranking[..12]).expect("the same again");
+        let queued: Vec<u16> = off.ahead.lock().unwrap().iter().map(|a| a.expert).collect();
+        assert_eq!(queued, (4..12).collect::<Vec<u16>>());
         drop(off.route(l0, &routing(&[4, 5, 6, 7])).expect("next call"));
-        assert_eq!(off.stats(), slot_map::Stats { hits: 3, misses: 5 });
+        assert_eq!(off.stats(), slot_map::Stats { hits: 4, misses: 4 });
+    }
+
+    /// A call waits for no guess it does not ask for: the one being read goes on behind it, those
+    /// not started are dropped, and their slots can be taken.
+    #[test]
+    fn a_call_neither_waits_for_nor_reads_the_wrong_guesses() {
+        let (off, layers) = tiny_offload();
+        let (l0, l1) = (layers[0], layers[1]);
+        drop(off.route(l0, &routing(&[0, 1, 2, 3])).expect("first call"));
+        let held = guess_held(&off, l1, &[5, 6, 7]);
+        drop(off.route(l0, &routing(&[0, 1, 2, 3])).expect("next call"));
+        let in_flight: Vec<u16> = off.ahead.lock().unwrap().iter().map(|a| a.expert).collect();
+        assert_eq!(in_flight, [5], "still being read");
+        let report = off.report();
         assert!(
-            off.report()
-                .contains("read ahead 3 experts on 1 calls, 100% of them used")
+            report.contains("read ahead 1 experts on 1 calls"),
+            "{report}"
         );
+        assert!(report.contains("2 more guesses dropped unread"), "{report}");
+
+        drop(held);
+        arrived(&off);
+        drop(
+            off.route(l0, &routing(&[0, 1, 2, 3]))
+                .expect("a later call"),
+        );
+        assert!(off.ahead.lock().unwrap().is_empty());
+        let bank = off.bank.lock().unwrap();
+        assert!(bank.is_resident(l1, 5), "published once it had arrived");
+        assert!(!bank.is_resident(l1, 6) && !bank.is_resident(l1, 7));
+    }
+
+    /// A guess the call asks for is waited for even when no lane had started it, and it counts as
+    /// a hit: the call reads nothing twice.
+    #[test]
+    fn a_call_gets_the_guess_it_asks_for_from_the_back_of_the_queue() {
+        let (off, layers) = tiny_offload();
+        let (l0, l1) = (layers[0], layers[1]);
+        drop(off.route(l0, &routing(&[0, 1, 2, 3])).expect("first call"));
+        let_go_later(guess_held(&off, l1, &[5, 6, 7]));
+        drop(off.route(l1, &routing(&[7, 7, 7, 7])).expect("next call"));
+        assert_eq!(off.stats(), slot_map::Stats { hits: 1, misses: 4 });
+        assert!(off.bank.lock().unwrap().is_resident(l1, 7));
+    }
+
+    /// A prompt chunk on the pool path may need every slot, so it leaves no guess in flight.
+    #[test]
+    fn a_call_of_many_rows_waits_for_every_guess() {
+        let (off, layers) = tiny_offload();
+        let (l0, l1) = (layers[0], layers[1]);
+        drop(off.route(l0, &routing(&[0, 1, 2, 3])).expect("first call"));
+        let_go_later(guess_held(&off, l1, &[5]));
+        let rows = Array::from_slice(&[0u32, 1, 2, 3].repeat(5), &[1, 5, 4]);
+        drop(off.route(l0, &rows).expect("five rows"));
+        assert!(off.ahead.lock().unwrap().is_empty());
+        assert!(off.bank.lock().unwrap().is_resident(l1, 5));
     }
 
     /// A staged call borrows the pool's last block. Experts read ahead into it must have landed
@@ -1912,16 +2033,17 @@ mod read_ahead_tests {
         for &l in &layers[..4] {
             drop(off.route(l, &routing(&[0, 1, 2, 3])).expect("fill"));
         }
-        off.read_ahead(layers[0], &[8, 9, 10]).expect("read ahead");
+        let_go_later(guess_held(&off, layers[0], &[8, 9, 10]));
         off.set_bulk_hint(true);
         drop(
             off.route(layers[1], &routing(&[4, 5, 6, 7]))
                 .expect("staged call"),
         );
         assert!(off.bank.lock().unwrap().in_staging());
+        assert!(off.ahead.lock().unwrap().is_empty(), "every guess settled");
         off.read_ahead(layers[2], &[8, 9, 10]).expect("skipped");
         assert!(
-            off.ahead.lock().unwrap().is_none(),
+            off.ahead.lock().unwrap().is_empty(),
             "nothing read ahead while staging"
         );
         off.set_bulk_hint(false);
