@@ -11,7 +11,7 @@
 //! operator with a truncated answer and no recourse, and one that is off when
 //! it should be on lets a repetition loop run to `max_tokens`.
 
-use lumen_core::runaway::RunawayDetector;
+use lumen_core::runaway::{ExactLoopDetector, LOOP_ROUNDS, RunawayDetector};
 
 const VARS: &[&str] = &[
     "LUMEN_RUNAWAY_DETECT",
@@ -49,6 +49,13 @@ fn tripping_input() -> Vec<u32> {
     std::iter::repeat_n(7u32, 200).collect()
 }
 
+/// The exact-loop detector on a reply it must end when it is on.
+fn exact_loop_trips() -> bool {
+    ExactLoopDetector::from_env()
+        .stuck_on(&[7; LOOP_ROUNDS])
+        .is_some()
+}
+
 #[test]
 fn every_threshold_can_be_switched_off_individually() {
     let _r = Restore;
@@ -62,14 +69,19 @@ fn every_threshold_can_be_switched_off_individually() {
             .is_some(),
         "the fixture must trip at default thresholds"
     );
+    assert!(
+        exact_loop_trips(),
+        "the exact-loop detector is on by default"
+    );
 
-    // The master switch.
+    // The master switch, which both detectors obey.
     for off in ["0", "false", "FALSE", "off", " off "] {
         clear_all();
         set("LUMEN_RUNAWAY_DETECT", off);
         let d = RunawayDetector::from_env();
         assert!(!d.enabled(), "LUMEN_RUNAWAY_DETECT={off:?} must disable");
         assert_eq!(d.check(&tripping_input()), None);
+        assert!(!exact_loop_trips(), "LUMEN_RUNAWAY_DETECT={off:?}");
     }
 
     // Anything else keeps it on — it is opt-OUT, so a typo must not silently
@@ -81,6 +93,7 @@ fn every_threshold_can_be_switched_off_individually() {
             RunawayDetector::from_env().enabled(),
             "LUMEN_RUNAWAY_DETECT={on:?} is not an off-value"
         );
+        assert!(exact_loop_trips(), "LUMEN_RUNAWAY_DETECT={on:?}");
     }
 
     // Rule 1 off, rule 2 still on: a single-token run is also an n-gram cycle,
@@ -115,6 +128,10 @@ fn every_threshold_can_be_switched_off_individually() {
         RunawayDetector::from_env().check(&tripping_input()),
         None,
         "with every rule off the detector must be inert"
+    );
+    assert!(
+        exact_loop_trips(),
+        "the n-gram thresholds are not the exact-loop detector's"
     );
 
     // ── A window shorter than the n-gram ──

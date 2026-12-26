@@ -1168,6 +1168,112 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "qwen4-reply-stuck-in-a-loop-runs-to-the-limit",
+        symptom: "Qwen4 had no runaway guard. Four of 1,374 kept replies fell into one word or \
+                  character (`유혈 유혈`, `江山`) and said nothing else up to the token limit: \
+                  1,325 tokens of one block after 294 good ones. One helper asks the detector for \
+                  the four sequential decode loops a Qwen4 request can take and, through the \
+                  driver trait, for the batched one; the guard drives the four over a scripted \
+                  token stream and asks the trait",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: r#"        let Some(block) = self.loop_guard.stuck_on(generated) else {"#,
+            replace: r#"        // defect: the detector never sees the reply
+        let Some(block) = self.loop_guard.stuck_on(&generated[..0]) else {"#,
+        }],
+        guards: &[
+            core_mlx_lib("tests::a_qwen4_reply_stuck_in_a_loop_ends_in_every_loop_that_serves_it"),
+            core_mlx_lib("tests::a_qwen4_tool_call_stuck_in_a_loop_is_a_cut_call"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-loop-inside-a-call-reports-a-finished-turn",
+        symptom: "the guard above ends a turn early, which every other early end reports as a \
+                  finished turn. Inside an open tool call that is wrong: the start of its \
+                  arguments is on the stream already, and the client takes them for a whole call",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: r#"        let stop = if stuck && (parsed.cut_call || no_answer) {"#,
+            replace: r#"        // defect: a loop inside a call ends the turn like any other
+        let stop = if stuck && no_answer && !parsed.cut_call {"#,
+        }],
+        guards: &[core_mlx_lib(
+            "tests::a_qwen4_tool_call_stuck_in_a_loop_is_a_cut_call",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-loop-of-whole-calls-is-a-turn-to-act-on",
+        symptom: "a reply that says one whole call over and over is ended right after a call, never \
+                  inside one, so it reported `tool_calls` and gave the agent the same call 513 \
+                  times. A budget nearly always ran out inside a call and said `length`. Found in \
+                  review of the guard",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: r#"        parsed.cut_call |= stuck && parsed.tool_calls.len() >= lumen_core::runaway::LOOP_ROUNDS;"#,
+            replace: r#"        // defect: the run of calls is the model's turn
+        parsed.cut_call |= false;"#,
+        }],
+        guards: &[core_mlx_lib(
+            "tests::a_qwen4_tool_call_stuck_in_a_loop_is_a_cut_call",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen4-loop-inside-the-reasoning-reports-an-empty-finished-turn",
+        symptom: "a reply that gets stuck while it is still thinking has no answer. It used to run \
+                  to the token limit and say `length`; ended early it said `stop`, and an agent \
+                  took the empty answer for a finished turn. Found in review of the guard",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: r#"        if strip_unbalanced_think_close(answer).trim().is_empty() {"#,
+            replace: r#"        // defect: whatever the reply holds, its end is a finished turn
+        if strip_unbalanced_think_close(answer).trim().is_empty() && generated.is_empty() {"#,
+        }],
+        guards: &[core_mlx_lib(
+            "tests::a_qwen4_reply_stuck_in_its_reasoning_is_a_cut_one",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "batched-reply-stuck-in-a-loop-decodes-on",
+        symptom: "the batched scheduler (`LUMEN_MLX_BATCH_DECODE`) has its own loop and its own \
+                  account of when a reply is over, so a guard in the backend's loops leaves it \
+                  out: the stuck reply holds its slot up to the token limit",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/engine.rs",
+            find: r#"        stuck || self.eos_tokens.contains(&token) || self.generated.len() >= self.max_new"#,
+            replace: r#"        // defect: only the model and the budget end a batched reply
+        let _ = stuck;
+        self.eos_tokens.contains(&token) || self.generated.len() >= self.max_new"#,
+        }],
+        guards: &[srv(
+            "engine::finish_reason_mapping::a_batched_reply_ends_with_its_turn_its_budget_or_a_loop",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "loop-guard-cuts-a-reply-that-was-asked-to-repeat",
+        symptom: "a limit in tokens looked safe on the kept replies and is not. 512 tokens of one \
+                  block cut a 16 x 16 matrix of zeros, which Qwen4 writes in 801 tokens of one \
+                  row. 2,048 cut a line that was asked for two hundred times, and only \
+                  `/v1/chat/completions` keeps a reply below that by itself. The code or the file \
+                  is then half written and the reply says `stop`",
+        revert: &[Mutation {
+            path: "crates/lumen-core/src/runaway.rs",
+            find: r#"        (1..=reply.len() / LOOP_ROUNDS).find(|&block| {
+            let tail = &reply[reply.len() - LOOP_ROUNDS * block..];"#,
+            replace: r#"        // defect: 2,048 tokens of one block are a loop too, however few the rounds
+        (1..=reply.len() / 4).find(|&block| {
+            let tail = &reply[reply.len().saturating_sub((LOOP_ROUNDS * block).min(2048))..];"#,
+        }],
+        guards: &[core(
+            "runaway::tests::a_reply_that_repeats_because_it_was_asked_to_passes",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "qwen-parallel-tool-calls-inert",
         symptom: "the fix above covered Gemma 4 only. `must_stop_after_call_closer` \
                   compares against a Gemma special-token id, and Qwen frames a call \

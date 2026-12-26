@@ -571,9 +571,9 @@ async fn handle_streaming(
                     && n_reasoning_chunks > 0
                 {
                     eprintln!(
-                        "[chat-stream] ⚠ runaway-CoT detected: hit max_tokens with reasoning only \
-                         (no visible output). Lower LUMEN_MAX_TOKENS_CAP or pick a model with \
-                         stronger CoT termination."
+                        "[chat-stream] ⚠ runaway-CoT detected: hit max_tokens or the loop guard with \
+                         reasoning only (no visible output). Lower LUMEN_MAX_TOKENS_CAP or pick a \
+                         model with stronger CoT termination."
                     );
                 }
                 // Close any unclosed `<think>` envelope so the Ayla UI's

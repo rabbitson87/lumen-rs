@@ -13,6 +13,9 @@
 //! Default thresholds are loose enough that legitimate uses (poetry,
 //! bulleted lists, tabular output) pass cleanly; they trip only on
 //! degenerate loops. Tune via env vars at server start.
+//!
+//! [`ExactLoopDetector`] is the strict one, for a model whose good replies the
+//! n-gram count would cut: it ends a reply only when nothing in the loop changes.
 
 /// Detect repetition patterns in the recent decode trail.
 ///
@@ -37,14 +40,8 @@ impl RunawayDetector {
     /// Construct from env. Returns a disabled detector when
     /// `LUMEN_RUNAWAY_DETECT=0` (default is enabled).
     pub fn from_env() -> Self {
-        let enabled = std::env::var("LUMEN_RUNAWAY_DETECT")
-            .map(|v| {
-                let t = v.trim();
-                !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
-            })
-            .unwrap_or(true);
         Self {
-            enabled,
+            enabled: detection_enabled(),
             max_single_repeat: env_usize("LUMEN_RUNAWAY_MAX_SINGLE_REPEAT", 64),
             ngram_window: env_usize("LUMEN_RUNAWAY_NGRAM_WINDOW", 128),
             ngram_size: env_usize("LUMEN_RUNAWAY_NGRAM", 4),
@@ -90,6 +87,65 @@ impl RunawayDetector {
         }
         None
     }
+}
+
+/// A block that comes this often in a row is a loop. One more than 512, since tables of 256 or 512
+/// equal entries are what people ask for.
+pub const LOOP_ROUNDS: usize = 513;
+
+/// Detects a reply that is stuck: its tail is one block said over and over, token for token.
+///
+/// [`RunawayDetector`] counts a 4-gram inside a window, whatever stands between two uses of it.
+/// Eight in 128 tokens is also a product of decimals, a price list or a run of percentages, and
+/// for Qwen4 35B-A3B it cut good replies. In a real loop nothing changes: of 1,374 kept replies
+/// of that model, the loops that never ended held 445 to 1,325 tokens of one block, the three
+/// that ended by themselves 98 at most, and no other text more than 27.
+///
+/// The limit counts rounds and not tokens: a line that was asked for two hundred times, or a page
+/// of equal cards, is any number of tokens long.
+pub struct ExactLoopDetector {
+    enabled: bool,
+}
+
+impl Default for ExactLoopDetector {
+    /// On, whatever the environment says.
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl ExactLoopDetector {
+    /// On unless `LUMEN_RUNAWAY_DETECT` switches both detectors off. The n-gram thresholds are
+    /// [`RunawayDetector`]'s alone.
+    pub fn from_env() -> Self {
+        Self {
+            enabled: detection_enabled(),
+        }
+    }
+
+    /// The length of the block `reply` is stuck on, `None` while it is not.
+    ///
+    /// Asked after every token: a block that does not fit is dropped at its first token that
+    /// differs, nearly always the first one compared.
+    pub fn stuck_on(&self, reply: &[u32]) -> Option<usize> {
+        if !self.enabled {
+            return None;
+        }
+        (1..=reply.len() / LOOP_ROUNDS).find(|&block| {
+            let tail = &reply[reply.len() - LOOP_ROUNDS * block..];
+            tail[block..] == tail[..tail.len() - block]
+        })
+    }
+}
+
+/// `LUMEN_RUNAWAY_DETECT`: on unless it says `0`, `false` or `off`.
+fn detection_enabled() -> bool {
+    std::env::var("LUMEN_RUNAWAY_DETECT")
+        .map(|v| {
+            let t = v.trim();
+            !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
+        })
+        .unwrap_or(true)
 }
 
 fn env_usize(key: &str, default: usize) -> usize {
@@ -148,6 +204,79 @@ mod tests {
         d.enabled = false;
         let tokens = vec![7u32; 10];
         assert_eq!(d.check(&tokens), None);
+    }
+
+    /// The start of a reply, which none of the blocks below share a token with.
+    fn opening() -> Vec<u32> {
+        (10_000..10_300).collect()
+    }
+
+    /// `n` tokens of one block of `block` tokens, after an [`opening`].
+    fn stuck(block: usize, n: usize) -> Vec<u32> {
+        let mut reply = opening();
+        reply.extend((0..n).map(|i| (i % block) as u32));
+        reply
+    }
+
+    /// The limit from both sides, for blocks of a word, a short line and a paragraph.
+    #[test]
+    fn a_stuck_reply_trips_at_its_limit_and_not_a_token_before() {
+        let d = ExactLoopDetector::default();
+        for block in [1, 2, 3, 23, 60] {
+            let limit = 513 * block;
+            assert_eq!(d.stuck_on(&stuck(block, limit - 1)), None, "block {block}");
+            assert_eq!(d.stuck_on(&stuck(block, limit)), Some(block));
+            assert_eq!(d.stuck_on(&stuck(block, limit + 1)), Some(block));
+        }
+        // A reply that is nothing but the loop, and one of no tokens.
+        assert_eq!(d.stuck_on(&[7; 513]), Some(1));
+        assert_eq!(d.stuck_on(&[]), None);
+    }
+
+    /// Replies that repeat because they were asked to, in the rows Qwen4 writes them in. The
+    /// n-gram count cuts every one of them.
+    #[test]
+    fn a_reply_that_repeats_because_it_was_asked_to_passes() {
+        let (exact, ngram) = (ExactLoopDetector::default(), detector(64, 128, 4, 8));
+        let row = |cell: &[u32], cells: usize| [cell.repeat(cells), vec![90, 91]].concat();
+        for (what, block, rounds) in [
+            ("a 32 x 32 matrix of zeros", row(&[1, 2, 3], 32), 32),
+            ("256 zero bytes in C", row(&[1, 4, 1, 1, 2, 3], 8), 32),
+            ("512 zeros, a line each", vec![1, 2], 512),
+            ("512 times 0.0 on one line", vec![1, 5, 1, 2, 3], 512),
+            (
+                "a line of 11 tokens five hundred times",
+                (10..21).collect(),
+                500,
+            ),
+        ] {
+            let reply = [opening(), block.repeat(rounds)].concat();
+            let mut so_far = (1..=reply.len()).map(|n| &reply[..n]);
+            assert!(
+                so_far.clone().all(|r| exact.stuck_on(r).is_none()),
+                "{what}"
+            );
+            assert!(so_far.any(|r| ngram.check(r).is_some()), "{what}");
+        }
+    }
+
+    /// One token that differs anywhere in the stretch, and it is not a loop.
+    #[test]
+    fn a_change_inside_the_stretch_clears_it() {
+        let d = ExactLoopDetector::default();
+        let whole = stuck(2, 1026);
+        assert_eq!(d.stuck_on(&whole), Some(2));
+        for at in [whole.len() - 1026, whole.len() - 300, whole.len() - 1] {
+            let mut reply = whole.clone();
+            reply[at] = 20_000;
+            assert_eq!(d.stuck_on(&reply), None, "a change at {at}");
+        }
+    }
+
+    #[test]
+    fn a_switched_off_exact_detector_never_trips() {
+        let d = ExactLoopDetector { enabled: false };
+        assert_eq!(d.stuck_on(&stuck(1, 4096)), None);
     }
 
     #[test]

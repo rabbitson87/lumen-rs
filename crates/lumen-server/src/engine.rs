@@ -4116,17 +4116,15 @@ impl InferenceEngine {
             let mut to_remove: Vec<u64> = Vec::new();
             for (row, &id) in ids.iter().enumerate() {
                 let (next_tok, new_pos) = results[row];
-                let channels = self.mlx_batched_driver().and_then(|qb| {
+                let read = self.mlx_batched_driver().and_then(|qb| {
                     let (seq, _) = active.get(&id)?;
                     let mut g = seq.generated.clone();
                     g.push(next_tok);
-                    qb.stream_channels(&g).ok()
+                    Some((qb.stream_channels(&g).ok(), qb.stuck_in_a_loop(id, &g)))
                 });
+                let (channels, stuck) = read.unwrap_or_default();
                 let (seq, _) = active.get_mut(&id).unwrap();
-                seq.generated.push(next_tok);
-                seq.last_token = next_tok;
-                seq.position = new_pos;
-                let last = seq.eos_tokens.contains(&next_tok) || seq.generated.len() >= seq.max_new;
+                let last = seq.take(next_tok, new_pos, stuck);
                 let open = match channels {
                     Some((visible, reasoning)) => emit_channel_delta(seq, visible, reasoning, last),
                     None => true,
@@ -4470,6 +4468,15 @@ pub(crate) struct ActiveSeqState {
 
 #[cfg(feature = "mlx-native")]
 impl ActiveSeqState {
+    /// Adds a decoded token and says whether the reply ends with it: the model or the budget ended
+    /// the turn, or the backend found the reply `stuck` in a loop.
+    fn take(&mut self, token: u32, position: usize, stuck: bool) -> bool {
+        self.generated.push(token);
+        self.last_token = token;
+        self.position = position;
+        stuck || self.eos_tokens.contains(&token) || self.generated.len() >= self.max_new
+    }
+
     /// End-to-end throughput includes this stream's prefill and time sharing
     /// the scheduler. Only a delivered terminal event counts as a completion.
     fn finish(&self, stats: &ServerLoadStats) {
@@ -5746,10 +5753,10 @@ mod finish_reason_mapping {
         assert_eq!(reason(&[5, 2]), "stop");
     }
 
+    /// A batched reply that has generated these tokens of the 3 it may, with 2 as its EOS.
     #[cfg(feature = "mlx-native")]
-    #[test]
-    fn the_batched_scheduler_reports_a_budget_cut() {
-        let seq = |generated: Vec<u32>| super::ActiveSeqState {
+    fn batched(generated: Vec<u32>) -> super::ActiveSeqState {
+        super::ActiveSeqState {
             started_at: std::time::Instant::now(),
             token_tx: crate::engine::stream_channel().0,
             generated,
@@ -5760,10 +5767,34 @@ mod finish_reason_mapping {
             reasoning: lumen_mlx::stream_detok::StreamDetok::whole(),
             prompt_tokens: 0,
             eos_tokens: vec![2],
-        };
+        }
+    }
+
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    fn the_batched_scheduler_reports_a_budget_cut() {
+        let seq = batched;
         assert_eq!(seq(vec![5, 6, 7]).finish_reason(), FinishReason::Length);
         assert_eq!(seq(vec![5, 6, 2]).finish_reason(), FinishReason::Stop);
         assert_eq!(seq(vec![2]).finish_reason(), FinishReason::Stop);
+    }
+
+    /// The scheduler retires a reply at its EOS, at its budget and where the backend calls it
+    /// stuck in a loop. That is a finished turn: a batched reply has no reasoning, call or JSON
+    /// value to get stuck in.
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    fn a_batched_reply_ends_with_its_turn_its_budget_or_a_loop() {
+        let ends = |so_far: Vec<u32>, token: u32, stuck: bool| {
+            let mut seq = batched(so_far);
+            let ends = seq.take(token, 9, stuck);
+            assert_eq!((seq.last_token, seq.position), (token, 9));
+            ends.then(|| seq.finish_reason())
+        };
+        assert_eq!(ends(vec![5], 5, false), None);
+        assert_eq!(ends(vec![5], 5, true), Some(FinishReason::Stop));
+        assert_eq!(ends(vec![5], 2, false), Some(FinishReason::Stop));
+        assert_eq!(ends(vec![5, 5], 5, false), Some(FinishReason::Length));
     }
 
     #[cfg(feature = "mlx-native")]
