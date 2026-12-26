@@ -401,6 +401,14 @@ name; give it to the server as a local directory.
   the memory free at launch and reads the rest from the SSD: about half the speed,
   other apps left alone, more room for a long prompt. A Mac whose share is
   smaller than the plan's need serves from the pool on its own.
+- **A reply stuck in a loop is ended.** Now and then the 4-bit weights fall into
+  one word or character and say nothing else up to the token limit. The server
+  ends such a reply once the same block of tokens has come more than 512 times in
+  a row with nothing changed, and logs `[runaway] ... aborted`. Repetition you ask
+  for passes up to that count, such as a line two hundred times or a table of 512
+  zeros. The reply reports `stop`, or `length` when it holds nothing whole yet: a
+  loop inside the reasoning, a tool call or a `response_format` value.
+  `LUMEN_RUNAWAY_DETECT=0` turns this off.
 - No draft head ships with it. An `mtp.safetensors` next to the weights is read,
   and the greedy text with it is the plain text; but with every expert resident it
   does not pay, so a load with a head is served from the pool. Numbers and the
