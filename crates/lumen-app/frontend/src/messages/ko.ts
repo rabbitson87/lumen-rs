@@ -471,15 +471,15 @@ export const ko: Record<string, string> = {
   "env.entry.LUMEN_MAX_FORCE_CLOSE_ATTEMPTS.help":
     "턴 종료 전 채널 종료 토큰을 강제하는 횟수. 기본 1.",
 
-  "env.entry.LUMEN_RUNAWAY_DETECT.label": "N-gram 폭주 감지기",
+  "env.entry.LUMEN_RUNAWAY_DETECT.label": "폭주 감지기 (Gemma 4 · Qwen4)",
   "env.entry.LUMEN_RUNAWAY_DETECT.help":
-    "n-gram 사이클 감지 시 응답 자동 절단. 기본 ON.",
+    "같은 말만 반복하는 응답을 자동으로 끝냅니다. Gemma 4는 같은 토큰이 64번 이어지거나 같은 n-gram이 너무 자주 나올 때(아래 두 값) 끝냅니다. Qwen4는 같은 토큰 묶음이 바뀌지 않고 512번 넘게 이어질 때 끝냅니다. 기본 ON.",
 
-  "env.entry.LUMEN_RUNAWAY_NGRAM.label": "폭주 n-gram 크기",
+  "env.entry.LUMEN_RUNAWAY_NGRAM.label": "폭주 n-gram 크기 (Gemma 4)",
   "env.entry.LUMEN_RUNAWAY_NGRAM.help":
     "감지기가 반복 검사하는 n-gram 길이. 기본 4.",
 
-  "env.entry.LUMEN_RUNAWAY_NGRAM_MAX_REPEATS.label": "폭주 최대 반복",
+  "env.entry.LUMEN_RUNAWAY_NGRAM_MAX_REPEATS.label": "폭주 최대 반복 (Gemma 4)",
   "env.entry.LUMEN_RUNAWAY_NGRAM_MAX_REPEATS.help":
     "절단 전 허용되는 동일 n-gram 반복 횟수. 기본 8.",
 

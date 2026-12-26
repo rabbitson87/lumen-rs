@@ -36,7 +36,8 @@ pub struct ParsedResponse {
     /// [`Self::stopped`].
     pub stop: StopCause,
     /// A tool call was still open when decoding stopped: it is not in
-    /// `tool_calls`, though its start may already be on the stream.
+    /// `tool_calls`, though its start may already be on the stream. Set too for
+    /// a run of the same call that a runaway guard ended.
     pub cut_call: bool,
 }
 
@@ -80,7 +81,10 @@ pub enum StopCause {
     EndOfTurn,
     /// The loop used its whole `max_new_tokens` budget and the model never
     /// ended its turn. Reasoning tokens count against the same budget, so a cut
-    /// inside the thinking block is this too.
+    /// inside the thinking block is this too. So is a Qwen4 reply that a runaway
+    /// guard ends before its answer began, inside a tool call or inside a
+    /// `response_format` value: the client must not take any of these for a
+    /// whole one.
     MaxTokens,
 }
 

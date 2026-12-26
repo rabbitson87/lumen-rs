@@ -481,15 +481,15 @@ export const en: Record<string, string> = {
   "env.entry.LUMEN_MAX_FORCE_CLOSE_ATTEMPTS.help":
     "Number of times to force the channel-close token before terminating the turn. Default 1.",
 
-  "env.entry.LUMEN_RUNAWAY_DETECT.label": "N-gram runaway detector",
+  "env.entry.LUMEN_RUNAWAY_DETECT.label": "Runaway detector (Gemma 4, Qwen4)",
   "env.entry.LUMEN_RUNAWAY_DETECT.help":
-    "Automatically truncate the response when an n-gram cycle is detected. Default ON.",
+    "End a response that only repeats itself. Gemma 4: one token 64 times in a row, or the same n-gram too often (the two values below). Qwen4: the same block of tokens more than 512 times in a row with nothing changed. Default ON.",
 
-  "env.entry.LUMEN_RUNAWAY_NGRAM.label": "Runaway n-gram size",
+  "env.entry.LUMEN_RUNAWAY_NGRAM.label": "Runaway n-gram size (Gemma 4)",
   "env.entry.LUMEN_RUNAWAY_NGRAM.help":
     "N-gram length the detector watches for cyclic repetition. Default 4.",
 
-  "env.entry.LUMEN_RUNAWAY_NGRAM_MAX_REPEATS.label": "Runaway max repeats",
+  "env.entry.LUMEN_RUNAWAY_NGRAM_MAX_REPEATS.label": "Runaway max repeats (Gemma 4)",
   "env.entry.LUMEN_RUNAWAY_NGRAM_MAX_REPEATS.help":
     "Tolerated repeats of the same n-gram before truncation. Default 8.",
 

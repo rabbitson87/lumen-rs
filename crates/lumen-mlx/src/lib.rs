@@ -2416,6 +2416,11 @@ pub trait MlxBatchedSeqDriver {
     fn stream_channels(&self, generated: &[u32]) -> Result<(String, String)> {
         Ok((self.decode(generated)?, String::new()))
     }
+    /// Whether the reply `generated` of `seq_id` only repeats itself and ends here for it. A
+    /// family without a guard for that never says so.
+    fn stuck_in_a_loop(&self, _seq_id: u64, _generated: &[u32]) -> bool {
+        false
+    }
 }
 
 /// What [`MlxQwen35Backend::decode_tokens`] decoded after a prompt's feed.
@@ -2471,6 +2476,9 @@ impl MlxBatchedSeqDriver for MlxQwen35Backend {
     }
     fn remove_seq(&mut self, s: u64) -> Result<()> {
         MlxQwen35Backend::remove_seq(self, s)
+    }
+    fn stuck_in_a_loop(&self, s: u64, g: &[u32]) -> bool {
+        MlxQwen35Backend::stuck_in_a_loop(self, s, g)
     }
 }
 
@@ -4505,6 +4513,8 @@ pub struct MlxQwen35Backend {
     wants_reasoning_effort: bool,
     /// Only the validated Qwen4 MoE layout uses the Qwen4 text template.
     qwen4_chat: bool,
+    /// Ends a Qwen4 reply that is stuck in a loop: [`Self::stuck_in_a_loop`].
+    loop_guard: lumen_core::runaway::ExactLoopDetector,
     /// Whether THIS checkpoint's template keeps a `<think>` block on replayed
     /// assistant turns — see [`checkpoint_preserves_thinking_on_replay`]. Decided
     /// at load from the shipped template, never from the model id.
@@ -4601,6 +4611,7 @@ impl MlxQwen35Backend {
             grammar_factory: OnceLock::new(),
             wants_reasoning_effort: false,
             qwen4_chat: false,
+            loop_guard: Default::default(),
             preserves_thinking_on_replay: false,
             #[cfg(feature = "mlx-native")]
             draft: None,
@@ -4718,6 +4729,7 @@ impl MlxQwen35Backend {
             grammar_factory: OnceLock::new(),
             wants_reasoning_effort,
             qwen4_chat,
+            loop_guard: lumen_core::runaway::ExactLoopDetector::from_env(),
             preserves_thinking_on_replay,
             #[cfg(feature = "mlx-native")]
             draft: None,
@@ -4877,10 +4889,54 @@ impl MlxQwen35Backend {
         }
     }
 
+    /// Whether the reply `generated` says one block over and over and ends here for it. Every loop
+    /// a server route decodes a Qwen4 reply in asks after each token.
+    ///
+    /// Qwen4 only. Its 4-bit builds fall into such a loop now and then and do not come out of it,
+    /// so the reply ran to its token limit. The rest of the family is served as before.
+    fn stuck_in_a_loop(&self, seq_id: u64, generated: &[u32]) -> bool {
+        if !self.qwen4_chat {
+            return false;
+        }
+        let Some(block) = self.loop_guard.stuck_on(generated) else {
+            return false;
+        };
+        eprintln!(
+            "[runaway] seq {seq_id} aborted at {} tokens: stuck on a block of {block} tokens",
+            generated.len()
+        );
+        true
+    }
+
     /// Record why a bare-text decode loop stopped (see `last_stop`).
     fn note_stop(&mut self, generated: &[u32], max_new_tokens: usize) {
         self.last_stop =
             crate::chat_io::StopCause::after_decode(generated, max_new_tokens, &self.eos_tokens);
+    }
+
+    /// [`Self::note_stop`] for a chat reply that reads `out`. One that got stuck before its answer
+    /// began is a cut reply: the client must not take an empty answer for a finished one.
+    fn note_chat_stop(
+        &mut self,
+        generated: &[u32],
+        max_new_tokens: usize,
+        out: &str,
+        thinking: bool,
+    ) {
+        use crate::qwen3_5_tools::{split_open_think, strip_unbalanced_think_close};
+        self.note_stop(generated, max_new_tokens);
+        if !self.qwen4_chat || self.loop_guard.stuck_on(generated).is_none() {
+            return;
+        }
+        let answer = if thinking {
+            split_open_think(out).1
+        } else {
+            out
+        };
+        // The client gets the answer without a stray close tag, which may be what the loop says.
+        if strip_unbalanced_think_close(answer).trim().is_empty() {
+            self.last_stop = crate::chat_io::StopCause::MaxTokens;
+        }
     }
 
     /// Why the last bare-text decode loop stopped, reset to the default as it
@@ -6422,6 +6478,7 @@ impl MlxQwen35Backend {
         }
 
         let t_decode = std::time::Instant::now();
+        let mut stuck = false;
         for step in 1..max_new_tokens {
             // Grammar-masked decode when active: same forward (KV + SSM state
             // advance identically), host logits masked before argmax, then the
@@ -6470,6 +6527,10 @@ impl MlxQwen35Backend {
                 );
                 break;
             }
+            stuck = self.stuck_in_a_loop(seq_id, &generated);
+            if stuck {
+                break;
+            }
         }
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         let n_gen = generated.len();
@@ -6484,11 +6545,17 @@ impl MlxQwen35Backend {
             reasoning: String::new(),
             tool_calls: Vec::new(),
             cut_call: false,
-            stop: crate::chat_io::StopCause::after_decode(
-                &generated,
-                max_new_tokens,
-                &self.eos_tokens,
-            ),
+            // A loop leaves the JSON value open, so the reply is a cut one. The engine reports a
+            // value that did close as finished whatever is said here: it trims the text to it.
+            stop: if stuck {
+                crate::chat_io::StopCause::MaxTokens
+            } else {
+                crate::chat_io::StopCause::after_decode(
+                    &generated,
+                    max_new_tokens,
+                    &self.eos_tokens,
+                )
+            },
         })
     }
 
@@ -6843,6 +6910,9 @@ impl MlxQwen35Backend {
                 );
                 break;
             }
+            if self.stuck_in_a_loop(seq_id, &generated) {
+                break;
+            }
         }
         if !halted && let Some(text) = detok.finish(&generated, |t| self.decode(t)) {
             let _ = on_token(&text);
@@ -6870,7 +6940,7 @@ impl MlxQwen35Backend {
         }
         let out = self.decode(&generated).unwrap_or_default();
         self.remove_seq(seq_id).ok();
-        self.note_stop(&generated, max_new_tokens);
+        self.note_chat_stop(&generated, max_new_tokens, &out, thinking);
         Ok(out)
     }
 
@@ -7437,6 +7507,7 @@ impl MlxQwen35Backend {
         //      next forward issued before the current token is committed would
         //      have to be rolled back on the injection/grammar-desync paths.
         // Correctness first: Qwen3.6 stays on the exact synchronous path.
+        let mut stuck = false;
         for step in 1..max_new_tokens {
             // The sink has what it needs. Read here for the reason the next
             // check is: one place covers every feed that can end the decode.
@@ -7461,6 +7532,11 @@ impl MlxQwen35Backend {
                      one completed call at {} tokens",
                     generated.len()
                 );
+                break;
+            }
+            // Read here for the same reason.
+            stuck = self.stuck_in_a_loop(seq_id, &generated);
+            if stuck {
                 break;
             }
             // Force-required-params injection (opt-in). If the previous feed
@@ -7602,12 +7678,22 @@ impl MlxQwen35Backend {
         // the first one the key ever saw.
         self.prefix_store.flush_persist(&mut self.runner);
         self.remove_seq(seq_id).ok();
-        // `generated` also holds any forced `<parameter=…>` openers. They only
-        // go into a call, and a turn that ends with a call reports
-        // `tool_calls`, which outranks this cause in the engine.
-        let stop =
-            crate::chat_io::StopCause::after_decode(&generated, max_new_tokens, &self.eos_tokens);
-        Ok(parser.finish().stopped(stop))
+        let mut parsed = parser.finish();
+        let no_answer = parsed.visible.trim().is_empty() && parsed.tool_calls.is_empty();
+        // The same call over and over ends at a whole one, and is no turn to act on either.
+        parsed.cut_call |= stuck && parsed.tool_calls.len() >= lumen_core::runaway::LOOP_ROUNDS;
+        let stop = if stuck && (parsed.cut_call || no_answer) {
+            // The loop is inside a call, and the start of its arguments may be on the stream
+            // already; or inside the reasoning, and there is no answer. The client is told what a
+            // reply the budget cuts there tells it.
+            crate::chat_io::StopCause::MaxTokens
+        } else {
+            // `generated` also holds any forced `<parameter=…>` openers. They only
+            // go into a call, and a turn that ends with a call reports
+            // `tool_calls`, which outranks this cause in the engine.
+            crate::chat_io::StopCause::after_decode(&generated, max_new_tokens, &self.eos_tokens)
+        };
+        Ok(parsed.stopped(stop))
     }
 
     /// Prefix-cache-aware variant of `chat_streaming` (Track A1).
@@ -8353,7 +8439,8 @@ impl MlxQwen35Backend {
     /// cycles at the draft counts `mtp` gives when given, else the plain loop (`decode_step_chained`).
     ///
     /// `on_text`, when given, gets the reply's text as it becomes ready and may stop the decode.
-    /// The answer is `first` and what follows it, cut at EOS, at `max_new_tokens` or at that stop.
+    /// The answer is `first` and what follows it, cut at EOS, at `max_new_tokens`, at that stop or
+    /// where it is [`Self::stuck_in_a_loop`].
     /// What the sequence holds is [`DecodedTokens::fed`] up to [`DecodedTokens::pos`]: an MTP
     /// cycle commits several tokens and feeds every one but the last, so an answer cut inside a
     /// cycle leaves fed tokens after the cut.
@@ -8384,7 +8471,7 @@ impl MlxQwen35Backend {
                     .is_some_and(|text| on_text(&text).is_break()),
                 None => false,
             };
-            halted || this.eos_tokens.contains(&tok)
+            halted || this.eos_tokens.contains(&tok) || this.stuck_in_a_loop(seq_id, answer)
         };
         let mut stop = take(self, &mut answer, first);
         #[cfg(feature = "mlx-native")]
@@ -8547,7 +8634,7 @@ impl MlxQwen35Backend {
         self.sessions
             .store(&mut self.runner, session_id, seq_id, new_tokens, point);
 
-        self.note_stop(&generated, max_new_tokens);
+        self.note_chat_stop(&generated, max_new_tokens, &out, thinking);
         Ok(out)
     }
 
@@ -9079,6 +9166,7 @@ mod tests {
         compare_runner_to_golden_transcript, load_runner_transcript,
     };
     use crate::session::{SessionRunner, auto_session_enabled, session_rollback_enabled};
+    use lumen_core::runaway::LOOP_ROUNDS;
 
     #[test]
     fn backend_env_unset_or_native_passes() {
@@ -9883,7 +9971,8 @@ mod tests {
                 "</parameter>": 7,
                 "</function>": 8,
                 "</tool_call>": 9,
-                "<eos>": 10
+                "<eos>": 10,
+                "</think>": 11
             }
         }
     }"#;
@@ -9930,10 +10019,31 @@ mod tests {
     where
         F: FnMut(crate::chat_io::BackendStreamEvent<'_>) -> Result<()>,
     {
+        let mut backend = script_backend(script);
+        let parsed = tool_loop_on(&mut backend, calls, max_new_tokens, false, on_event);
+        (parsed, backend)
+    }
+
+    /// A backend that answers `script` with [`SCRIPT_TOKENIZER`].
+    fn script_backend(script: Vec<u32>) -> MlxQwen35Backend {
         let tokenizer =
             <Tokenizer as std::str::FromStr>::from_str(SCRIPT_TOKENIZER).expect("script tokenizer");
-        let mut backend = MlxQwen35Backend::with_token_script(script, SCRIPT_EOS, tokenizer, 11);
-        let parsed = backend.chat_with_tools_impl(
+        MlxQwen35Backend::with_token_script(script, SCRIPT_EOS, tokenizer, 12)
+    }
+
+    /// The tool decode loop on `backend`. With `thinking` the prompt left the reasoning open;
+    /// without it the scripted turn emits its own tags.
+    fn tool_loop_on<F>(
+        backend: &mut MlxQwen35Backend,
+        calls: crate::grammar::ToolCalls,
+        max_new_tokens: usize,
+        thinking: bool,
+        on_event: F,
+    ) -> Result<crate::chat_io::ParsedResponse>
+    where
+        F: FnMut(crate::chat_io::BackendStreamEvent<'_>) -> Result<()>,
+    {
+        backend.chat_with_tools_impl(
             vec![42],      // prompt: one arbitrary token
             String::new(), // no tool_choice prefill
             Vec::new(),
@@ -9946,10 +10056,9 @@ mod tests {
             Default::default(),
             Default::default(),
             Vec::new(),
-            false, // the scripted turn emits its own tags; no open block
+            thinking,
             on_event,
-        );
-        (parsed, backend)
+        )
     }
 
     /// [`SCRIPT_TOKENIZER`] as a Qwen checkpoint has it: the four markers are
@@ -12041,6 +12150,129 @@ mod tests {
         assert_eq!(run(vec![5, 6, 5, 6, 5], 3), StopCause::MaxTokens);
         assert_eq!(run(vec![5, 6, SCRIPT_EOS], 3), StopCause::EndOfTurn);
         assert_eq!(run(vec![SCRIPT_EOS], 3), StopCause::EndOfTurn);
+    }
+
+    // ───────── a Qwen4 reply stuck in a loop ends ─────────
+
+    /// How many tokens of `script` each loop that serves Qwen4 takes under `budget`, and why it
+    /// says it stopped. With `thinking` the prompt of the chat loops leaves the reasoning open.
+    fn loop_ends(
+        qwen4: bool,
+        thinking: bool,
+        script: &[u32],
+        budget: usize,
+    ) -> [(&'static str, usize, crate::chat_io::StopCause); 5] {
+        type Run<'a> = &'a dyn Fn(&mut MlxQwen35Backend) -> crate::chat_io::StopCause;
+        let messages = [("user".to_string(), "Seoul".to_string())];
+        let on = |_: &str| ControlFlow::Continue(());
+        let runs: [(&'static str, Run<'_>); 5] = [
+            ("chat", &|b| {
+                b.chat_streaming_session(&messages, budget, thinking, None, on, None)
+                    .unwrap();
+                b.take_stop()
+            }),
+            ("chat with images", &|b| {
+                b.chat_streaming_with_images(&messages, &[], budget, thinking, 7, on, None)
+                    .unwrap();
+                b.take_stop()
+            }),
+            ("chat with tools", &|b| {
+                let calls = crate::grammar::ToolCalls::OneOrMore;
+                tool_loop_on(b, calls, budget, thinking, |_| Ok(()))
+                    .unwrap()
+                    .stop
+            }),
+            ("completions", &|b| {
+                let ids = b.completion_session(&[42], budget, None).unwrap();
+                crate::chat_io::StopCause::after_decode(&ids, budget, &b.eos_tokens)
+            }),
+            ("response_format", &|b| {
+                b.chat_response_format_impl(vec![42], Vec::new(), None, budget, 7, on)
+                    .unwrap()
+                    .stop
+            }),
+        ];
+        runs.map(|(path, run)| {
+            let mut b = script_backend(script.to_vec());
+            b.qwen4_chat = qwen4;
+            let stop = run(&mut b);
+            (path, b.scripted_tokens_consumed(), stop)
+        })
+    }
+
+    /// RED before: every one of them ran to the token limit. A prose reply that is ended is a
+    /// finished turn, so an agent does not ask for the rest of the loop. A `response_format` value
+    /// is still open, which the client has to hear.
+    #[test]
+    fn a_qwen4_reply_stuck_in_a_loop_ends_in_every_loop_that_serves_it() {
+        use crate::chat_io::StopCause::{EndOfTurn, MaxTokens};
+        let script = [vec![6, 2], vec![5; 4000]].concat();
+        for (path, tokens, stop) in loop_ends(true, false, &script, 3000) {
+            let open_json = path == "response_format";
+            let expected = if open_json { MaxTokens } else { EndOfTurn };
+            assert_eq!((tokens, stop), (2 + LOOP_ROUNDS, expected), "{path}");
+        }
+        // The rest of the family is served as before.
+        for (path, tokens, stop) in loop_ends(false, false, &script, 3000) {
+            assert_eq!((tokens, stop), (3000, MaxTokens), "{path}");
+        }
+        // The batched scheduler asks through its driver.
+        let mut b = script_backend(vec![]);
+        b.qwen4_chat = true;
+        let driver: &dyn MlxBatchedSeqDriver = &b;
+        assert!(driver.stuck_in_a_loop(7, &[5; LOOP_ROUNDS]));
+        assert!(!driver.stuck_in_a_loop(7, &[5; LOOP_ROUNDS - 1]));
+    }
+
+    /// A loop in the reasoning leaves no answer, and `stop` would hand the client an empty one as a
+    /// finished turn. So does a loop on the tag that closes it. Once the answer has begun, the turn
+    /// is a finished one like any other.
+    #[test]
+    fn a_qwen4_reply_stuck_in_its_reasoning_is_a_cut_one() {
+        use crate::chat_io::StopCause::{EndOfTurn, MaxTokens};
+        for (before, token, expected) in [
+            (vec![6, 2], 5, MaxTokens),
+            (vec![6, 2], 11, MaxTokens),
+            (vec![6, 11, 6, 2], 5, EndOfTurn),
+        ] {
+            let script = [&before[..], &[token; 4000]].concat();
+            for (path, tokens, stop) in &loop_ends(true, true, &script, 3000)[..3] {
+                let ended = (before.len() + LOOP_ROUNDS, expected);
+                assert_eq!((*tokens, *stop), ended, "{path}: {before:?}, then {token}");
+            }
+        }
+    }
+
+    /// A loop inside a call: its first arguments are on the stream already, so the turn is a cut
+    /// one, as when the budget cuts a call. A loop after a whole call leaves that call standing. A
+    /// loop of whole calls is a cut turn too, or an agent makes the same call 513 times.
+    #[test]
+    fn a_qwen4_tool_call_stuck_in_a_loop_is_a_cut_call() {
+        use crate::chat_io::StopCause;
+        let run = |script: Vec<u32>, budget: usize| {
+            let mut b = script_backend(script);
+            b.qwen4_chat = true;
+            let calls = crate::grammar::ToolCalls::OneOrMore;
+            let parsed = tool_loop_on(&mut b, calls, budget, false, |_| Ok(())).unwrap();
+            (parsed, b.scripted_tokens_consumed())
+        };
+        let value_opens = &scripted_call(5)[..6];
+        let (cut, tokens) = run([value_opens, &[5; 4000]].concat(), 3000);
+        assert_eq!(tokens, 6 + LOOP_ROUNDS);
+        assert!(cut.cut_call && cut.tool_calls.is_empty());
+        assert_eq!(cut.stop, StopCause::MaxTokens);
+
+        let (called, tokens) = run([scripted_call(5), vec![6; 4000]].concat(), 3000);
+        assert_eq!(tokens, 13 + LOOP_ROUNDS);
+        assert!(!called.cut_call && called.reports_tool_calls());
+        assert_eq!(called.stop, StopCause::EndOfTurn);
+
+        let again = [scripted_call(5), vec![2]].concat();
+        let (calls, tokens) = run(again.repeat(600), 9000);
+        assert_eq!(tokens, LOOP_ROUNDS * 14);
+        assert_eq!(calls.tool_calls.len(), LOOP_ROUNDS);
+        assert!(!calls.reports_tool_calls());
+        assert_eq!(calls.stop, StopCause::MaxTokens);
     }
 
     // ───────── an image request never takes the text-only prefix cache ─────────

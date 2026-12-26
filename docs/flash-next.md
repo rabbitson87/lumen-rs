@@ -652,6 +652,32 @@ tokens, past the indexer's budget) came back as the three codes they showed, in 
 same at a prefill chunk of 128. A chunk size changes greedy text slightly on any prompt (a text-only one
 too; each setting repeats itself exactly), so an image reply is not word for word the same across chunk sizes.
 
+## A reply stuck in a loop (Qwen4 35B-A3B)
+
+Sampled replies of the 4-bit 35B-A3B builds sometimes fall into a loop: one word or character, and nothing
+else until the token limit. Of 1,374 kept texts of three builds four did, after 27 to 305 good tokens; three
+others repeated themselves for up to 98 tokens and came out again. The server ends a reply once the same block
+of tokens has come more than 512 times in a row with nothing changed. All four were stuck on a block of one or
+two tokens, which takes 13 or 26 s at 40 tokens/s.
+
+The count is that high because good replies repeat too when they are asked to: a line two hundred times, a
+table of 512 equal entries. It counts rounds and not tokens for the same reason: asked for them, the model
+wrote 801 tokens of equal rows for a 16 x 16 matrix of zeros and 1,299 for a C array of 256 zero bytes. The
+n-gram count that guards Gemma 4 (`LUMEN_RUNAWAY_NGRAM`, `LUMEN_RUNAWAY_NGRAM_MAX_REPEATS`) would cut both, and
+a product of decimals, a price list and a run of percentages among the kept answers as well, so it is not used
+here. None of the other kept texts came nearer than a fifth of the limit.
+
+What the guard gets wrong: more than 512 equal entries in one unbroken run are ended too, even when they were
+asked for (600 zeros in one list stop after 513). `LUMEN_RUNAWAY_DETECT=0` lets them through. A loop on a longer
+phrase has to come round as often, so it mostly reaches the token limit first, and a loop that changes
+something each time round (a number that counts up) is not caught. Flash-Next and the other Qwen models are
+served without this guard.
+
+The log says `[runaway] seq N aborted at T tokens: stuck on a block of B tokens`. The reply reports `stop`
+(`end_turn`), so that an agent does not ask for the rest of the loop. It reports `length` (`max_tokens`) when it
+holds nothing whole yet: a loop inside the reasoning, a tool call or a `response_format` value. So does a run
+of the same whole call, or an agent would make that call 513 times.
+
 ## Options
 
 | Variable | Default | What it does |
@@ -673,6 +699,7 @@ too; each setting repeats itself exactly), so an image reply is not word for wor
 | `LUMEN_QWEN4_EXPERT_COPY` | off | Serve the experts from a low-bit copy, such as `3,64,top`. Faster at the same memory; replies differ from the checkpoint's. See the last section. |
 | `LUMEN_QWEN4_MTP` | `off` | The draft head for speculative decoding: `off`, `auto` (use it when installed, with a speed governor) or `on` (the same, but refuses to start without the head). See below. |
 | `LUMEN_QWEN4_MTP_FLOOR` | 0.4 | Share of drafts a conversation must keep getting accepted to keep speculating. |
+| `LUMEN_RUNAWAY_DETECT` | on | End a Qwen4 35B-A3B reply that is stuck in a loop (see above). `0` lets it run to the token limit. |
 
 ## Speculative decoding (the draft head)
 
