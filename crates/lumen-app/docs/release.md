@@ -11,7 +11,7 @@ mismatch.
 
 The updater verifies every download against an Ed25519 public key embedded in
 the app. Generate the keypair once and **keep the private key offline** (it
-lives outside the repo — only the GitHub Actions runner sees it, via a secret).
+lives outside the repo; the backup GitHub workflow gets it through a secret).
 
 ```bash
 cargo install tauri-cli --version "^2"  # if not already installed
@@ -35,6 +35,8 @@ auto-updater to validate signatures.
 
 ### 2. Store the private key as a GitHub Actions secret
 
+Only the [backup workflow](#backup-the-github-workflow) needs this.
+
 In the GitHub repo: Settings → Secrets and variables → Actions → New secret.
 
 - Name: `TAURI_SIGNING_PRIVATE_KEY`
@@ -45,23 +47,61 @@ Also add:
 
 ## Cutting a release
 
+Releases are built on a maintainer's Mac and uploaded from there. The GitHub
+workflow is a [backup](#backup-the-github-workflow) that has to be started by
+hand.
+
 ### 1. Bump the version
 
-Three places must agree on the version string:
+Three places must agree on the version string, and `Cargo.lock` with them:
 
 ```bash
 # crates/lumen-app/Cargo.toml         → [package].version = "0.2.0"
 # crates/lumen-app/tauri.conf.json    → "version": "0.2.0"
 # crates/lumen-app/frontend/package.json → "version": "0.2.0"
+cargo update -p lumen-app   # writes the new version into Cargo.lock
 ```
+
+Commit all four before tagging: the build below uses `--locked`, which stops on
+a `Cargo.lock` that still names the old version.
 
 If a config-schema change landed, also bump `CURRENT_SCHEMA_VERSION` in
 [`config.rs`](../src/config.rs) and add a migration step.
 
-### 2. Build & sign locally (manual flow)
+### 2. Tag, then build from the tag
 
 ```bash
-# From repo root
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+Build from a fresh clone of that tag, with nothing under your home folder:
+the binaries record the paths they were built from, your user name included.
+MLX records `$HOME`, panic messages record cargo's home and the clone, and the
+standard library records its own source if `rust-src` is installed. A mounted
+disk image gives neutral paths. Start in the repository, in a `bash` shell: the
+comments below have apostrophes, which an interactive zsh reads as open quotes.
+
+```bash
+bash
+```
+
+```bash
+hdiutil create -size 45g -type SPARSE -fs APFS -volname lumenbuild /tmp/lumenbuild
+hdiutil attach -nobrowse /tmp/lumenbuild.sparseimage
+git clone --branch v0.2.0 . /Volumes/lumenbuild/repo
+cd /Volumes/lumenbuild/repo
+
+export RUSTUP_HOME="$HOME/.rustup" PATH="$HOME/.cargo/bin:$PATH"
+export RUSTFLAGS="--remap-path-prefix=$(rustc --print sysroot)/lib/rustlib/src/rust=/rustc/$(rustc -vV | awk '/^commit-hash/{print $2}')"
+export HOME=/Volumes/lumenbuild/home CARGO_HOME=/Volumes/lumenbuild/cargo
+mkdir -p "$HOME"
+```
+
+Then, in the same shell:
+
+```bash
+(cd crates/lumen-app/frontend && npm ci)
 cd crates/lumen-app
 
 # Build the lumen-server binary for the target triple.
@@ -73,10 +113,9 @@ TARGET=aarch64-apple-darwin
 # bound to this machine's SDK version. Must equal
 # `bundle.macOS.minimumSystemVersion` in tauri.conf.json (14.0: MLX's own
 # minimum; the kernels compile as Metal 3.1, without the M5 NAX kernels, which
-# need a 26.2 target). Clean mlx-sys so MLX is reconfigured with it.
+# need a 26.2 target).
 export MACOSX_DEPLOYMENT_TARGET=14.0
-cargo clean -p mlx-sys --release --target "$TARGET"
-cargo build -p lumen-server --release --target "$TARGET"
+cargo build -p lumen-server --release --locked --target "$TARGET"
 
 # Tauri's sidecar feature requires the binary at a specific name.
 mkdir -p binaries
@@ -97,22 +136,47 @@ cargo tauri build --target "$TARGET" --config '{"bundle":{"externalBin":["binari
 
 The bundle needs an MLX build that looks in `Contents/Resources`
 (rabbitson87/mlx `lumen-rs-patches` from 97685a09, carried on by
-`lumen-rs-patches-v0.32.5`). mlx-c fetches that branch
-when `mlx-sys` builds from scratch, as the release workflow does
-(`cargo clean -p mlx-sys` first); a cached older MLX build would still load the
-library from the build machine's own path and hide the problem until the app
-runs elsewhere.
+`lumen-rs-patches-v0.32.5`). mlx-c fetches that branch when `mlx-sys` builds
+from scratch, as it does in a fresh clone; a cached older MLX build would still
+load the library from the build machine's own path and hide the problem until the
+app runs elsewhere.
 
-`TAURI_SIGNING_PRIVATE_KEY` (and its password, if set) must be in the
-environment: `createUpdaterArtifacts` is on, and without the key the build stops
-after bundling with "A public key has been found, but no private key".
+`createUpdaterArtifacts` is on, so without `TAURI_SIGNING_PRIVATE_KEY` in the
+environment the last command exits 1 with "A public key has been found, but no
+private key". The bundles are complete by then; only the signature is missing,
+and the next step makes it.
 
-Outputs:
-- `target/$TARGET/release/bundle/macos/Lumen.app` — signable artifact
-- `target/$TARGET/release/bundle/dmg/Lumen_0.2.0_<arch>.dmg`
-- `target/$TARGET/release/bundle/macos/Lumen.app.tar.gz.sig` — updater signature
+Outputs, in `target/$TARGET/release/bundle/`:
+- `macos/Lumen.app`
+- `macos/Lumen.app.tar.gz`: what the updater downloads
+- `dmg/Lumen_0.2.0_aarch64.dmg`
 
-### 3. Generate the update manifest
+Before going on, search the two binaries in `Lumen.app/Contents/MacOS` for your
+user name (`strings … | grep`), and send the bundled server a request or two.
+
+The files to publish go into one folder; the archive takes the name it is
+published under:
+
+```bash
+mkdir -p /Volumes/lumenbuild/publish
+cd /Volumes/lumenbuild/repo/target/$TARGET/release/bundle
+cp macos/Lumen.app.tar.gz /Volumes/lumenbuild/publish/Lumen_aarch64.app.tar.gz
+cp dmg/Lumen_0.2.0_aarch64.dmg /Volumes/lumenbuild/publish/
+```
+
+### 3. Sign the update
+
+In a new terminal, because the one above has another `HOME`:
+
+```bash
+cd /Volumes/lumenbuild/publish
+cargo tauri signer sign -f ~/.tauri/lumen.key Lumen_aarch64.app.tar.gz
+```
+
+It asks for the key's password and writes `Lumen_aarch64.app.tar.gz.sig`. The
+remaining steps run in this folder too.
+
+### 4. Generate the update manifest
 
 The Tauri updater fetches a JSON file describing the latest release. For the
 GitHub Releases pattern (referenced by `tauri.conf.json::plugins.updater.endpoints`):
@@ -124,8 +188,8 @@ GitHub Releases pattern (referenced by `tauri.conf.json::plugins.updater.endpoin
   "pub_date": "2026-06-01T12:00:00Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "<contents of Lumen.app.tar.gz.sig>",
-      "url": "https://github.com/rabbitson87/lumen-rs/releases/download/v0.2.0/Lumen_0.2.0_aarch64.app.tar.gz"
+      "signature": "<contents of Lumen_aarch64.app.tar.gz.sig>",
+      "url": "https://github.com/rabbitson87/lumen-rs/releases/download/v0.2.0/Lumen_aarch64.app.tar.gz"
     }
   }
 }
@@ -133,29 +197,48 @@ GitHub Releases pattern (referenced by `tauri.conf.json::plugins.updater.endpoin
 
 Save as `latest.json`.
 
-### 4. Tag + publish to GitHub Releases
+### 5. Publish to GitHub Releases
+
+Write the release notes to `notes.md` first. They start with the install steps,
+which the workflow's last step has in full: macOS blocks the first launch (see
+[below](#code-signing-and-notarization-none-needed)).
+
+Upload to a draft. `-R` names the repository, since this folder is in none.
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
-gh release create v0.2.0 \
-  target/aarch64-apple-darwin/release/bundle/macos/Lumen.app.tar.gz \
-  target/aarch64-apple-darwin/release/bundle/macos/Lumen.app.tar.gz.sig \
-  target/aarch64-apple-darwin/release/bundle/dmg/Lumen_0.2.0_aarch64.dmg \
-  latest.json \
-  --notes-file CHANGELOG.md
+gh release create v0.2.0 -R rabbitson87/lumen-rs --draft --title "Lumen v0.2.0" --notes-file notes.md \
+  Lumen_aarch64.app.tar.gz Lumen_aarch64.app.tar.gz.sig \
+  Lumen_0.2.0_aarch64.dmg latest.json
 ```
+
+Look at the draft, then publish it. Publishing is what puts `latest.json` at the
+URL the updater reads.
+
+```bash
+gh release edit v0.2.0 -R rabbitson87/lumen-rs --draft=false --latest
+```
+
+When the release is out, close the shells that are inside the disk image, run
+`hdiutil detach /Volumes/lumenbuild` and delete `/tmp/lumenbuild.sparseimage`.
 
 Existing v0.1.0 users will see the new version next time they hit **Update →
 Check for updates** in the app (or on next launch once you flip the policy to
 auto-check).
 
-## Automated flow (GitHub Actions)
+## Backup: the GitHub workflow
 
-[`.github/workflows/release.yml`](../../../.github/workflows/release.yml) runs
-the manual flow above on a `v*` tag (or a manual dispatch, which uploads to a
-draft `vTEST-<sha>` release). `tauri-action` signs the `.app.tar.gz`, uploads
-the bundle and its signature to a draft GitHub Release, and writes `latest.json`.
+[`.github/workflows/release.yml`](../../../.github/workflows/release.yml) does
+the same on a hosted runner, for when no Mac is at hand. A tag does not start
+it: for two releases in a row the job waited for a runner that never came. Start
+it on the tag:
+
+```bash
+gh workflow run release.yml --ref v0.2.0
+```
+
+On a branch it is a trial run and uploads to a draft `vTEST-<sha>` release.
+`tauri-action` signs the `.app.tar.gz`, uploads the bundle and its signature to a
+draft GitHub Release, and writes `latest.json`.
 Publish the draft to expose it at `releases/latest/download/latest.json`, the
 URL baked into `tauri.conf.json`. The workflow's comments explain its runner and
 toolchain choices (macOS 26 for an SDK that knows MLX's availability guards, the separately
@@ -179,9 +262,9 @@ What users see and do:
 - Tauri signs the bundle **ad-hoc** (`signingIdentity: "-"` in
   `tauri.conf.json`). That seals it. A bundle with only the linker's signature
   is reported as **damaged**, with no way to open it.
-- macOS blocks the first launch of a downloaded copy. The workflow's last step
-  writes the install notes onto the draft release, with the one command that
-  clears the download's quarantine:
+- macOS blocks the first launch of a downloaded copy. The release notes start
+  with the install steps (the workflow's last step writes them onto its draft),
+  with the one command that clears the download's quarantine:
 
   ```sh
   xattr -dr com.apple.quarantine /Applications/Lumen.app
