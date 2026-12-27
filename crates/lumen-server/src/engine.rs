@@ -5,7 +5,7 @@ use crate::load_stats::ServerLoadStats;
 use crate::types::*;
 use anyhow::Result;
 use lumen_core::context::ContextWindow;
-use lumen_core::stop::{JsonValueStop, first_json_value_end};
+use lumen_core::stop::JsonValueStop;
 use lumen_mlx::SamplingOverrides;
 use lumen_mlx::chat_io::{
     AssistantToolCall, BackendStreamEvent, ChatTurn, ParsedResponse, ParsedToolCall,
@@ -1760,13 +1760,6 @@ fn tokens_decoded_since(before: u64) -> u32 {
     token_count((lumen_mlx::decoded_tokens() - before) as usize)
 }
 
-/// Byte index just past the first complete balanced JSON value (object or
-/// array) in `s`, or `None` if no complete value is present. String- and
-/// escape-aware so braces/brackets inside string literals don't affect the
-/// depth count. Used to trim trailing prose from `response_format` output
-/// (the JSON-schema grammar shapes the value but doesn't force EOS at its
-/// close). The returned index lands on a `}`/`]` (ASCII) so it is always a
-/// valid UTF-8 char boundary for `String::truncate`.
 /// Resolve the prompt-token REJECT cap shared by the streaming and
 /// non-streaming chat paths. Guards the MLX prefill from OOM-crashing on
 /// oversized prompts: a prompt of ~20k (Gemma-4-26B) to ~32k (Qwen3.6-35B)
@@ -2257,6 +2250,45 @@ impl std::fmt::Display for PromptTooLarge {
 }
 
 impl std::error::Error for PromptTooLarge {}
+
+/// Byte index just past the first complete balanced JSON value (object or
+/// array) in `s`, or `None` if no complete value is present. String- and
+/// escape-aware so braces/brackets inside string literals don't affect the
+/// depth count. Used to trim trailing prose from `response_format` output
+/// (the JSON-schema grammar shapes the value but doesn't force EOS at its
+/// close). The returned index lands on a `}`/`]` (ASCII) so it is always a
+/// valid UTF-8 char boundary for `String::truncate`.
+fn first_json_value_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let start = bytes.iter().position(|&b| b == b'{' || b == b'[')?;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &c) in bytes.iter().enumerate().skip(start) {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' {
+                escaped = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
 
 fn gen_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3105,9 +3137,7 @@ impl FinishReason {
     /// - `trimmed`: the engine cut the text at a client stop sequence, or at
     ///   the end of the first complete JSON value for `response_format`. The
     ///   answer then ends where the request said it should, so it is complete
-    ///   even when the model kept going until `max_tokens`. (The `response_format`
-    ///   grammar does not force EOS after the closing brace, so the model
-    ///   usually runs on past it.)
+    ///   even when the match came with the last token of the budget.
     ///
     /// Only then does a [`StopCause::MaxTokens`] become `Length`.
     pub(crate) fn resolve(stop: StopCause, has_tool_calls: bool, trimmed: bool) -> Self {

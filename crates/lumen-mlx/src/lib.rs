@@ -12700,6 +12700,9 @@ mod tests {
                     tokenizer,
                     12,
                 ));
+                // No grammar, and no look for its tokenizer file on the Hub.
+                #[cfg(feature = "mlx-native")]
+                assert!(qwen(&mut b).grammar_factory.set(None).is_ok());
                 let ov = SamplingOverrides {
                     stop: stop.into_iter().map(String::from).collect(),
                     ..Default::default()

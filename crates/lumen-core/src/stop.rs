@@ -138,8 +138,8 @@ impl StopMatcher {
 ///
 /// A `response_format` reply is over there, but nothing in the grammar says so:
 /// it shapes the value and then lets the model go on, so a decode that does not
-/// look runs to its budget. Text before the value is skipped, and brackets
-/// inside its strings do not count.
+/// look runs to its budget. Brackets inside a string do not count, in the value
+/// or before it: a reply that is a JSON string itself is never cut inside.
 #[derive(Debug, Default)]
 pub struct JsonValueStop {
     depth: usize,
@@ -167,10 +167,9 @@ impl JsonValueStop {
                 continue;
             }
             match b {
-                b'{' | b'[' => self.depth += 1,
-                _ if self.depth == 0 => {}
                 b'"' => self.in_str = true,
-                b'}' | b']' => {
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' if self.depth > 0 => {
                     self.depth -= 1;
                     if self.depth == 0 {
                         self.done = true;
@@ -185,11 +184,6 @@ impl JsonValueStop {
     }
 }
 
-/// [`JsonValueStop`] for a whole text: where its first JSON value ends.
-pub fn first_json_value_end(text: &str) -> Option<usize> {
-    JsonValueStop::default().push(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,13 +196,14 @@ mod tests {
             (r#"{"a": {"b": [1, 2]}}{"c": 3}"#, Some(20)),
             (r#"[{"a": "}]\\\"}"}] x"#, Some(18)),
             (r#"{"도시": "서울}"} 끝"#, Some(21)),
-            // What comes before the value opens and closes nothing.
-            (r#"Here's a "quote and a ] or }: {"a": [1]}."#, Some(40)),
+            // Before the value a string holds no brackets and a stray one closes nothing.
+            (r#"The "[a]" key, a) or b}: {"a": [1]}."#, Some(35)),
+            (r#""see [1] for more""#, None),
             (r#"{"a": [1, 2]"#, None),
             ("no value", None),
             ("", None),
         ] {
-            assert_eq!(first_json_value_end(reply), end, "{reply}");
+            assert_eq!(JsonValueStop::default().push(reply), end, "{reply}");
             let mut stop = JsonValueStop::default();
             let mut seen = 0;
             let mut cut_at = None;
