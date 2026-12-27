@@ -1237,6 +1237,73 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "usage-leaves-out-the-reasoning",
+        symptom: "the chat routes counted a reply by encoding its visible text and its tool calls \
+                  again. A reply cut while it was still thinking reported 0 completion tokens, and \
+                  every other one left out its reasoning and its end-of-turn token, on both APIs, \
+                  streaming or not. The batched scheduler and /v1/completions reported the real \
+                  number. Found while checking image replies on Qwen4-35B-A3B",
+        revert: &[
+            Mutation {
+                path: "crates/lumen-server/src/engine.rs",
+                find: "        let completion_tokens = tokens_decoded_since(decoded_before);\n\n        \
+                       // Decide finish_reason",
+                replace: "        let _ = decoded_before; // defect: the visible text, encoded again\n        \
+                          let completion_tokens = \
+                          token_count(self.backend.encode(&parsed.visible)?.len());\n\n        \
+                          // Decide finish_reason",
+            },
+            Mutation {
+                path: "crates/lumen-server/src/engine.rs",
+                find: "        let output_tokens = tokens_decoded_since(decoded_before);",
+                replace: "        let _ = decoded_before; // defect: the visible text, encoded again\n        \
+                          let output_tokens = \
+                          token_count(self.backend.encode(&parsed.visible)?.len());",
+            },
+            Mutation {
+                path: "crates/lumen-server/src/engine.rs",
+                find: "                let completion_tokens = tokens_decoded_since(decoded_before);\n                \
+                       // A stop sequence or a complete JSON value",
+                replace: "                // defect: the visible text, encoded again\n                \
+                          let completion_tokens = self.backend.encode(&parsed.visible)\
+                          .map_or(0, |ids| token_count(ids.len()));\n                \
+                          // A stop sequence or a complete JSON value",
+            },
+            Mutation {
+                path: "crates/lumen-server/src/engine.rs",
+                find: "                let completion_tokens = tokens_decoded_since(decoded_before);\n                \
+                       // A completed sequence ends decoding",
+                replace: "                // defect: the visible text, encoded again\n                \
+                          let completion_tokens = self.backend.encode(&parsed.visible)\
+                          .map_or(0, |ids| token_count(ids.len()));\n                \
+                          // A completed sequence ends decoding",
+            },
+        ],
+        guards: &[srv_checkpoint(
+            "engine::reply_usage::a_reply_reports_every_token_it_took_from_its_budget",
+        )],
+        needs_checkpoint: true,
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "a-decode-loop-counts-only-some-of-its-tokens",
+        symptom: "`usage` is the number of tokens a decode loop reported one by one, so a loop that \
+                  leaves one out under-reports every reply it serves. The tool loop has three places \
+                  that take a token; here the main one forgets to say so",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "            generated.push(next);\n            crate::output_counter::record();\n            \
+                   let events = feed_newest(",
+            replace: "            generated.push(next); // defect: taken, not counted\n            \
+                      let events = feed_newest(",
+        }],
+        guards: &[core_mlx_lib(
+            "tests::every_loop_counts_every_token_it_takes",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "batched-reply-stuck-in-a-loop-decodes-on",
         symptom: "the batched scheduler (`LUMEN_MLX_BATCH_DECODE`) has its own loop and its own \
                   account of when a reply is over, so a guard in the backend's loops leaves it \

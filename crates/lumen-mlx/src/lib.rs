@@ -54,7 +54,7 @@ pub mod inkling2;
 mod jinja_chat;
 pub use handoff::Handoff;
 mod output_counter;
-pub use output_counter::with_output_counter;
+pub use output_counter::{decoded_tokens, with_output_counter};
 #[doc(hidden)]
 pub mod parser_contract;
 /// Pre-flight prefill allocation budget. Ungated on purpose — see the module
@@ -12198,6 +12198,60 @@ mod tests {
             let stop = run(&mut b);
             (path, b.scripted_tokens_consumed(), stop)
         })
+    }
+
+    /// `usage` reports the difference of [`crate::decoded_tokens`] around a decode, so each loop has
+    /// to count every token it takes, once: the reasoning, the tag that closes it, the markup of a
+    /// call, a call the budget cuts, and the end-of-turn token.
+    #[test]
+    fn every_loop_counts_every_token_it_takes() {
+        let reasoned = vec![6, 2, 11, 5, SCRIPT_EOS];
+        let called = [scripted_call(5), vec![SCRIPT_EOS]].concat();
+        for (script, thinking, budget) in [
+            (&reasoned, true, 64),
+            (&reasoned, true, 2),
+            (&called, false, 64),
+            (&called, false, 6),
+        ] {
+            let before = crate::decoded_tokens();
+            let ends = loop_ends(true, thinking, script, budget);
+            let expected = script.len().min(budget);
+            for (path, taken, _) in &ends {
+                assert_eq!(*taken, expected, "{path}: {script:?} under {budget}");
+            }
+            let counted = crate::decoded_tokens() - before;
+            assert_eq!(counted, (expected * ends.len()) as u64, "{script:?}");
+        }
+    }
+
+    /// `LUMEN_QWEN35_FORCE_REQUIRED_PARAMS` writes the opener of a missing parameter itself: those
+    /// tokens are not the model's, the one it answers with is.
+    #[test]
+    fn a_forced_parameter_opener_is_not_counted_as_the_models() {
+        let script = vec![1, 2, 3, 5, 2, 7, 2, 8, 2, 9, SCRIPT_EOS];
+        let mut b = script_backend(script.clone());
+        let before = crate::decoded_tokens();
+        let parsed = b
+            .chat_with_tools_impl(
+                vec![42],
+                String::new(),
+                Vec::new(),
+                None,
+                crate::grammar::ToolCalls::OneOrMore,
+                64,
+                7,
+                None,
+                None,
+                [("get_weather".to_string(), vec!["city".to_string()])].into(),
+                Default::default(),
+                Vec::new(),
+                false,
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(parsed.tool_calls[0].arguments["city"], "Seoul");
+        assert_eq!(b.scripted_tokens_consumed(), script.len());
+        assert_eq!(crate::decoded_tokens() - before, script.len() as u64);
     }
 
     /// RED before: every one of them ran to the token limit. A prose reply that is ended is a

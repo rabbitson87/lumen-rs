@@ -719,6 +719,7 @@ impl InferenceEngine {
         // rate, but it is not threaded back here; this end-to-end rate is the
         // honest, cheap-to-measure figure for observability.
         let gen_started = Instant::now();
+        let decoded_before = lumen_mlx::decoded_tokens();
         let mut parsed = if let Some(turns) = history.as_deref() {
             // `turns` is 1:1 with `req.messages` and the turn strip applies the
             // same predicate as the flat one, so the surviving turns line up
@@ -759,8 +760,7 @@ impl InferenceEngine {
         let prompt_tokens = prompt_tokens_guard;
         // Bug A: resolve abbreviated tool names by unique suffix match.
         remap_tool_call_names(&mut parsed.tool_calls, &tools_owned);
-        // Stop sequences: truncate the visible text at the earliest match so
-        // token counts and the returned content both reflect the trim. No-op
+        // Stop sequences: truncate the visible text at the earliest match. No-op
         // when no stops were requested. A match makes finish_reason "stop"
         // even if the model ran on to max_tokens (see `FinishReason::resolve`).
         let mut trimmed = trim_at_stop(&mut parsed.visible, &ov.stop).is_some();
@@ -777,8 +777,7 @@ impl InferenceEngine {
             parsed.visible.truncate(end);
             trimmed = true;
         }
-        let completion_tokens =
-            completion_tokens_with_tools(&self.backend, &parsed.visible, &parsed.tool_calls);
+        let completion_tokens = tokens_decoded_since(decoded_before);
 
         // Decide finish_reason + message shape from whether the model
         // emitted any tool_calls. OpenAI spec: when tool_calls present,
@@ -963,6 +962,7 @@ impl InferenceEngine {
         let prompt_tokens: u32;
 
         let gen_started = Instant::now();
+        let decoded_before = lumen_mlx::decoded_tokens();
         let mut parsed = if needs_structured {
             // Per-message expansion: one assistant message with text + N
             // tool_use blocks becomes one ChatTurn::Assistant; one user message
@@ -1049,8 +1049,7 @@ impl InferenceEngine {
         // record which sequence fired (Anthropic reports it in `stop_sequence`
         // with stop_reason="stop_sequence"). No-op when no stops were requested.
         let matched_stop = trim_at_stop(&mut parsed.visible, &ov.stop);
-        let output_tokens =
-            completion_tokens_with_tools(&self.backend, &parsed.visible, &parsed.tool_calls);
+        let output_tokens = tokens_decoded_since(decoded_before);
 
         let content = anthropic_content_blocks(
             &parsed.reasoning,
@@ -1224,6 +1223,7 @@ impl InferenceEngine {
         // Wall-clock around the streaming generation for the `/v1/loads`
         // last tok/s gauge (recorded at the `Done` terminal below).
         let gen_started = Instant::now();
+        let decoded_before = lumen_mlx::decoded_tokens();
         let result = if let Some(turns) = history.as_deref() {
             // See the non-streaming path: post-strip turns line up with
             // `images`, which is already indexed by the survivors.
@@ -1368,11 +1368,7 @@ impl InferenceEngine {
                 tool_stream
                     .into_inner()
                     .finish(&parsed.tool_calls, token_tx);
-                let completion_tokens = completion_tokens_with_tools(
-                    &self.backend,
-                    &parsed.visible,
-                    &parsed.tool_calls,
-                );
+                let completion_tokens = tokens_decoded_since(decoded_before);
                 // A stop sequence or a complete JSON value ends here too: the
                 // decode loops end on the sink's error and finish the turn. The
                 // reason is the stop even if that token also spent the budget.
@@ -1400,18 +1396,16 @@ impl InferenceEngine {
                 // trimmed by the matcher), so the client has its whole answer:
                 // finish it with a `Done` rather than an error. Any held tail
                 // beyond the stop is intentionally dropped — do NOT flush here.
-                // `completion_tokens` is a best-effort 0: the parse went with
-                // the failure.
-                // Observability: still count the request (gen tokens unknown →
-                // 0, tok/s left unchanged via the 0.0 guard in `record`).
+                let completion_tokens = tokens_decoded_since(decoded_before);
                 if token_tx.deliver(StreamEvent::Done {
                     prompt_tokens,
-                    completion_tokens: 0,
+                    completion_tokens,
                     finish_reason: FinishReason::Stop,
                     // OpenAI has no field for it; `None` for a JSON-value stop.
                     stop_sequence: stop_matcher.borrow().matched().map(str::to_owned),
                 }) {
-                    self.load_stats.record(prompt_tokens as u64, 0, 0.0);
+                    self.load_stats
+                        .record_elapsed(prompt_tokens, completion_tokens, gen_started);
                 }
             }
             Err(e) => {
@@ -1502,6 +1496,7 @@ impl InferenceEngine {
         // across two pieces is caught and never reaches the client.
         let mut stops = lumen_core::stop::StopMatcher::new(ov.stop.clone());
         let gen_started = Instant::now();
+        let decoded_before = lumen_mlx::decoded_tokens();
         let result = if needs_structured {
             let history = AnthropicHistory::new(&req.messages);
             // Message-indexed view of the already-decoded images (the flat
@@ -1610,11 +1605,7 @@ impl InferenceEngine {
                 // an MCP namespace) by unique suffix match before emitting.
                 remap_tool_call_names(&mut parsed.tool_calls, &tools_owned);
                 tool_stream.finish(&parsed.tool_calls, token_tx);
-                let completion_tokens = completion_tokens_with_tools(
-                    &self.backend,
-                    &parsed.visible,
-                    &parsed.tool_calls,
-                );
+                let completion_tokens = tokens_decoded_since(decoded_before);
                 // A completed sequence ends decoding through the arm below when
                 // the backend stops on the sink's error. Qwen's plain loop does
                 // not, and lands here with the matcher having swallowed the rest;
@@ -1640,17 +1631,16 @@ impl InferenceEngine {
             }
             Err(_) if stops.matched().is_some() => {
                 // The decode failed after a stop sequence ended the reply; the
-                // text before it is already out and the rest is dropped. The
-                // parse went with the failure, so the count is 0, as on the
-                // OpenAI stream.
+                // text before it is already out and the rest is dropped.
+                let completion_tokens = tokens_decoded_since(decoded_before);
                 if token_tx.deliver(StreamEvent::Done {
                     prompt_tokens,
-                    completion_tokens: 0,
+                    completion_tokens,
                     finish_reason: FinishReason::Stop,
                     stop_sequence: stops.matched().map(str::to_owned),
                 }) {
                     self.load_stats
-                        .record_elapsed(prompt_tokens, 0, gen_started);
+                        .record_elapsed(prompt_tokens, completion_tokens, gen_started);
                 }
             }
             Err(e) => {
@@ -1759,26 +1749,14 @@ pub(crate) fn reasoning_in_content() -> bool {
         .unwrap_or(false)
 }
 
-/// Exact token count via the backend tokenizer. Falls back to a char/4
-/// heuristic if encoding fails (and bottoms at 1 for any non-empty text so
-/// `usage.completion_tokens` is never silently zero on short responses).
-fn count_tokens(backend: &ModelBackend, text: &str) -> u32 {
-    if text.is_empty() {
-        return 0;
-    }
-    match backend.encode(text) {
-        Ok(ids) => token_count(ids.len()),
-        Err(_) => ((text.len() as u32) / 4).max(1),
-    }
+/// What a reply reports as its completion tokens: every token this thread decoded since
+/// `before`, a [`lumen_mlx::decoded_tokens`] reading taken ahead of the decode. The reasoning, the
+/// tool-call markup and the end-of-turn token count too, as `max_tokens` counts them, so a reply
+/// cut by its budget reports the budget.
+fn tokens_decoded_since(before: u64) -> u32 {
+    token_count((lumen_mlx::decoded_tokens() - before) as usize)
 }
 
-/// Completion tokens that account for tool-call body output. The visible
-/// channel is the assistant's natural-language text; tool-call markup
-/// (id + name + JSON-serialized arguments) is emitted by the model but
-/// the response parser strips it from `visible`, so a tool-only turn
-/// would otherwise report `0` — diverging from real OpenAI / Anthropic
-/// APIs which always count the serialized tool_use body. We approximate
-/// the missing cost by re-tokenizing `name + JSON(arguments)` per call.
 /// Byte index just past the first complete balanced JSON value (object or
 /// array) in `s`, or `None` if no complete value is present. String- and
 /// escape-aware so braces/brackets inside string literals don't affect the
@@ -2363,20 +2341,6 @@ fn first_json_value_end(s: &str) -> Option<usize> {
         }
     }
     None
-}
-
-fn completion_tokens_with_tools(
-    backend: &ModelBackend,
-    visible: &str,
-    tool_calls: &[ParsedToolCall],
-) -> u32 {
-    let mut total = count_tokens(backend, visible);
-    for call in tool_calls {
-        let args = serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".into());
-        total = total.saturating_add(count_tokens(backend, &call.name));
-        total = total.saturating_add(count_tokens(backend, &args));
-    }
-    total
 }
 
 fn gen_id() -> String {
@@ -5408,6 +5372,101 @@ mod gemma_chunked_prefill {
         let (growth, resp) = peak_growth(|| engine.chat_completion(&history));
         let tokens = resp.unwrap_or_else(|e| panic!("{e:#}")).usage.prompt_tokens;
         assert_chunked("boundary prefill", growth, u64::from(tokens));
+    }
+}
+
+/// The chat routes got their completion count by encoding the visible text and the tool calls
+/// again, so a reply cut while it was still thinking reported 0 tokens, and every reply left out
+/// its reasoning and its end-of-turn token. `max_tokens` counts them all, which makes the budget
+/// the exact figure to check against.
+#[cfg(test)]
+mod reply_usage {
+    use super::real_checkpoint::gemma4;
+    use super::{FinishReason, InferenceEngine, StreamEvent};
+    use serde_json::{Value, json};
+
+    const SURFACES: [(&str, bool); 4] = [
+        ("chat", false),
+        ("chat", true),
+        ("messages", false),
+        ("messages", true),
+    ];
+
+    /// The completion tokens a surface reports, and whether the budget ended the reply.
+    fn reply(
+        engine: &mut InferenceEngine,
+        (api, stream): (&str, bool),
+        repeat_penalty: f32,
+        thinking: bool,
+        max_tokens: u32,
+    ) -> (u32, bool) {
+        let ask = "How many months have 31 days?";
+        let mut body = json!({
+            "model": "gemma-4",
+            "messages": [{"role": "user", "content": ask}],
+            "max_tokens": max_tokens,
+            "temperature": 0,
+            "repeat_penalty": repeat_penalty,
+            "stream": stream,
+        });
+        if api == "chat" {
+            body["chat_template_kwargs"] = json!({"enable_thinking": thinking});
+        } else {
+            body["thinking"] = json!(thinking);
+        }
+        fn parse<T: serde::de::DeserializeOwned>(body: Value) -> T {
+            serde_json::from_value(body).expect("a valid request")
+        }
+        if !stream {
+            return if api == "chat" {
+                let r = engine.chat_completion(&parse(body)).expect("a reply");
+                let cut = r.choices[0].finish_reason == "length";
+                (r.usage.completion_tokens, cut)
+            } else {
+                let r = engine.anthropic_messages(&parse(body)).expect("a reply");
+                (r.usage.output_tokens, r.stop_reason == "max_tokens")
+            };
+        }
+        let (tx, mut rx) = crate::engine::stream_channel();
+        if api == "chat" {
+            engine.chat_completion_streaming(&parse(body), &tx);
+        } else {
+            engine.anthropic_messages_streaming(&parse(body), &tx);
+        }
+        drop(tx);
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                StreamEvent::Done {
+                    completion_tokens,
+                    finish_reason,
+                    ..
+                } => return (completion_tokens, finish_reason == FinishReason::Length),
+                StreamEvent::Error(e) => panic!("stream error: {e}"),
+                _ => {}
+            }
+        }
+        panic!("the stream never finished");
+    }
+
+    #[test]
+    #[ignore = "requires a Gemma 4 checkpoint; set LUMEN_GEMMA4_MODEL_DIR"]
+    fn a_reply_reports_every_token_it_took_from_its_budget() {
+        let Some(mut engine) = gemma4(false) else {
+            return;
+        };
+        // Without the penalty a greedy request takes a loop of its own.
+        for (surface, penalty) in SURFACES.iter().flat_map(|&s| [(s, 1.1), (s, 1.0)]) {
+            let mut ask = |thinking, budget| reply(&mut engine, surface, penalty, thinking, budget);
+            // Cut in the reasoning: no visible text at all.
+            let at = format!("{surface:?}, penalty {penalty}");
+            assert_eq!(ask(true, 24), (24, true), "{at}: cut while thinking");
+            // A finished reply took its end-of-turn token from the budget as well: that budget
+            // is just enough, and one less is not.
+            let (whole, cut) = ask(false, 400);
+            assert!(!cut, "{at}: ran to 400 tokens");
+            let short = ask(false, whole - 1);
+            assert_eq!(short, (whole - 1, true), "{at}: one token short");
+        }
     }
 }
 

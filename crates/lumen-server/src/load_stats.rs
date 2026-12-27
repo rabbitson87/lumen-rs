@@ -189,7 +189,7 @@ impl ServerLoadStats {
     }
 
     /// Record one completed generation. `tok_per_sec` may be 0.0
-    /// when throughput is not measurable (e.g. a stop-sequence early break).
+    /// when throughput is not measurable.
     pub fn record(&self, prompt_tokens: u64, gen_tokens: u64, tok_per_sec: f64) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
         self.lifetime_prompt_tokens
@@ -250,7 +250,8 @@ pub struct LoadStatsSnapshot {
     pub active_seqs: Option<u64>,
     pub capacity: usize,
     pub queued_requests: usize,
-    /// Committed decode IDs including reasoning and stop tokens, independent of visible usage.
+    /// Committed decode IDs including reasoning and stop tokens, counted as they are decoded: a
+    /// reply still running, and one whose client left, are in here and not in `lifetime_gen_tokens`.
     pub generated_tokens_total: u64,
     pub tokens_per_sec: f64,
     pub last_tokens_per_sec: f64,
