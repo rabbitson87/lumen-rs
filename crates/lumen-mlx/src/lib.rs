@@ -1928,7 +1928,7 @@ fn gemma4_chat(
                 tools,
                 tool_choice,
                 response_schema,
-                stop_sink(&ov.stop, response_schema),
+                gemma4_sink(ov, response_schema, tools),
             );
         }
         return m.chat_streaming_from(
@@ -1942,7 +1942,7 @@ fn gemma4_chat(
             tools,
             tool_choice,
             response_schema,
-            stop_sink(&ov.stop, response_schema),
+            gemma4_sink(ov, response_schema, tools),
         );
     }
     // Resolve prefix-cache key. Priority:
@@ -3283,7 +3283,7 @@ impl MlxBackend {
                     tools,
                     tool_choice,
                     response_schema,
-                    &mut stop_sink(&ov.stop, response_schema),
+                    &mut stop_sink(&ov.stop, None),
                 )
             }
             #[cfg(feature = "mlx-native")]
@@ -3361,7 +3361,7 @@ impl MlxBackend {
                         tools,
                         tool_choice,
                         response_schema,
-                        stop_sink(&ov.stop, response_schema),
+                        gemma4_sink(ov, response_schema, tools),
                     );
                 }
                 m.chat_from(
@@ -3449,7 +3449,7 @@ impl MlxBackend {
                     tools,
                     tool_choice,
                     response_schema,
-                    &mut stop_sink(&ov.stop, response_schema),
+                    &mut stop_sink(&ov.stop, None),
                 )
             }
             #[allow(unreachable_patterns)]
@@ -3661,7 +3661,7 @@ impl MlxBackend {
                         tools,
                         tool_choice,
                         response_schema,
-                        stop_sink(&ov.stop, response_schema),
+                        gemma4_sink(ov, response_schema, tools),
                     );
                 }
                 m.chat_from(
@@ -3725,7 +3725,7 @@ impl MlxBackend {
                     tools,
                     tool_choice,
                     response_schema,
-                    &mut stop_sink(&ov.stop, response_schema),
+                    &mut stop_sink(&ov.stop, None),
                 )
             }
             #[allow(unreachable_patterns)]
@@ -3812,7 +3812,7 @@ impl MlxBackend {
                     tools,
                     tool_choice,
                     response_schema,
-                    &mut stop_sink(&ov.stop, response_schema),
+                    &mut stop_sink(&ov.stop, None),
                 )
             }
             #[cfg(feature = "mlx-native")]
@@ -8886,15 +8886,15 @@ where
 }
 
 /// A non-streaming reply's sink: [`StopWatch`] for a decode whose events have already split the
-/// reasoning from the answer. A `response_format` reply also ends with its JSON value, where the
-/// server ends a streamed one.
+/// reasoning from the answer. With a schema it also ends the decode at the JSON value, where the
+/// server cuts the reply.
 fn stop_sink(
     stops: &[String],
     response_schema: Option<&serde_json::Value>,
 ) -> impl FnMut(crate::chat_io::BackendStreamEvent<'_>) -> Result<()> + use<> {
     use crate::chat_io::BackendStreamEvent;
     let mut stops = lumen_core::stop::StopMatcher::new(stops.to_vec());
-    let mut value = response_schema.map(|_| lumen_core::stop::JsonValueStop::default());
+    let mut value = response_schema.map(|_| lumen_core::stop::JsonValueEnd::default());
     move |ev| match ev {
         BackendStreamEvent::Text(t) if stops.push(t).stopped => Err(anyhow!("stop sequence")),
         BackendStreamEvent::Text(t) if value.as_mut().is_some_and(|v| v.push(t).is_some()) => {
@@ -8902,6 +8902,17 @@ fn stop_sink(
         }
         _ => Ok(()),
     }
+}
+
+/// [`stop_sink`] for Gemma 4, which offers its tools next to a `response_format`. A call can still
+/// follow the value there, so with tools the value does not end the decode.
+#[cfg(any(test, feature = "mlx-native"))]
+fn gemma4_sink(
+    ov: &SamplingOverrides,
+    response_schema: Option<&serde_json::Value>,
+    tools: &[crate::chat_io::ToolDef<'_>],
+) -> impl FnMut(crate::chat_io::BackendStreamEvent<'_>) -> Result<()> + use<> {
+    stop_sink(&ov.stop, response_schema.filter(|_| tools.is_empty()))
 }
 
 /// [`stop_sink`] for the `response_format` loop, which hands over bare text.
@@ -12727,6 +12738,43 @@ mod tests {
         }
     }
 
+    /// RED before: the value ended a Gemma 4 decode with tools attached too, and a call the model
+    /// wrote after it was never decoded.
+    #[test]
+    fn a_json_value_ends_a_gemma_decode_only_without_tools() {
+        use crate::chat_io::{BackendStreamEvent, ToolDef};
+        let schema = serde_json::json!({"type": "object"});
+        let tool = ToolDef {
+            name: "get_weather",
+            description: None,
+            parameters: None,
+            response: None,
+        };
+        let ov = SamplingOverrides {
+            stop: vec!["END".to_string()],
+            ..Default::default()
+        };
+        for (form, tools, runs_on) in [
+            (Some(&schema), &[][..], false),
+            (Some(&schema), std::slice::from_ref(&tool), true),
+            (None, &[][..], true),
+        ] {
+            let mut sink = gemma4_sink(&ov, form, tools);
+            let context = format!("schema {}, {} tools", form.is_some(), tools.len());
+            assert!(
+                sink(BackendStreamEvent::Text("{\"a\": ")).is_ok(),
+                "{context}"
+            );
+            let closed = sink(BackendStreamEvent::Text("1}"));
+            assert_eq!(closed.is_ok(), runs_on, "{context}");
+            let stopped = sink(BackendStreamEvent::Text(" END"));
+            assert!(
+                stopped.is_err(),
+                "{context}: a stop sequence always ends it"
+            );
+        }
+    }
+
     /// RED before: the tool loop passed the sink's `Err` up with `?`, past `remove_seq`. A
     /// streaming tool request that ended on a stop sequence, or on a client gone, left its whole
     /// KV in the runner for the life of the process, and took its parse with it, so the stream
@@ -12832,9 +12880,15 @@ mod tests {
         // A `response_format` reply ends with its value, not with the prose asked for after it.
         let ask = "Give the capital of France as a JSON object with the key city, then explain in \
                    three long paragraphs why it is the capital.";
-        let messages = vec![("user".to_string(), ask.to_string())];
+        let user = ("user".to_string(), ask.to_string());
+        // A system turn gives the request a prefix-cache key, and with it the cached route.
+        let system = ("system".to_string(), "Answer in English.".to_string());
         let schema = serde_json::json!({"type": "object"});
-        for repeat_penalty in [Some(1.0), None] {
+        for (messages, repeat_penalty) in [
+            (vec![user.clone()], Some(1.0)),
+            (vec![user.clone()], None),
+            (vec![system, user], Some(1.0)),
+        ] {
             let ov = SamplingOverrides {
                 repeat_penalty,
                 ..Default::default()

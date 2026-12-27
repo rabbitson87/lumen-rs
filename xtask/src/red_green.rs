@@ -1308,14 +1308,28 @@ static DEFECTS: &[Defect] = &[
                   about the stop sequences only",
         revert: &[Mutation {
             path: "crates/lumen-mlx/src/lib.rs",
-            find: "            stop_sink(&ov.stop, response_schema),\n        );\n    }\n    // Resolve prefix-cache key.",
-            replace: "            stop_sink(&ov.stop, None), // defect\n        );\n    }\n    // Resolve prefix-cache key.",
+            find: "stop_sink(&ov.stop, response_schema.filter(|_| tools.is_empty()))",
+            replace: "stop_sink(&ov.stop, response_schema.filter(|_| tools.is_empty()).and(None)) // defect",
         }],
         guards: &[mlx_checkpoint(
             "tests::a_gemma_decode_ends_where_its_sink_says",
         )],
         needs_checkpoint: true,
         extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "a-gemma-json-value-ends-a-decode-that-has-tools",
+        symptom: "a non-streaming Gemma 4 request with a response_format and tools: the decode ended \
+                  at the JSON value, so a call the model wrote after it was lost",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "stop_sink(&ov.stop, response_schema.filter(|_| tools.is_empty()))",
+            replace: "stop_sink(&ov.stop, response_schema.filter(|_| tools.is_empty() || true)) // defect",
+        }],
+        guards: &[mlx_lib(
+            "tests::a_json_value_ends_a_gemma_decode_only_without_tools",
+        )],
         ..PLAIN
     },
     Defect {
