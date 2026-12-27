@@ -1311,11 +1311,9 @@ static DEFECTS: &[Defect] = &[
             find: "stop_sink(&ov.stop, response_schema.filter(|_| tools.is_empty()))",
             replace: "stop_sink(&ov.stop, response_schema.filter(|_| tools.is_empty()).and(None)) // defect",
         }],
-        guards: &[mlx_checkpoint(
-            "tests::a_gemma_decode_ends_where_its_sink_says",
+        guards: &[mlx_lib(
+            "tests::a_json_value_ends_a_gemma_decode_only_without_tools",
         )],
-        needs_checkpoint: true,
-        extra: &["--ignored"],
         ..PLAIN
     },
     Defect {

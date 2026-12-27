@@ -1885,7 +1885,7 @@ fn auto_prefix_key_for(
 ///
 /// The batched `generate()` path has no per-token hook, so it applies no grammar
 /// and cannot end at a stop sequence. Any request that needs either runs through
-/// the streaming decode with [`stop_sink`] and returns its ParsedResponse — the
+/// the streaming decode with [`gemma4_sink`] and returns its ParsedResponse — the
 /// cached streaming route when a key resolves.
 /// It used to take the uncached one every time, and agent clients send tools on
 /// every request, so each turn paid a cold prefill (~19-20 s at 16K tokens).
@@ -12679,7 +12679,7 @@ mod tests {
 
     /// RED before: a non-streaming `response_format` reply decoded on past its value, to
     /// `max_tokens` if the model had more to say. The server dropped that text but `usage` counted
-    /// it. It now ends where the streamed one does, or at a stop sequence inside the value.
+    /// it. It now ends where the server cuts the text, or at a stop sequence inside the value.
     #[test]
     fn a_non_streaming_json_reply_ends_with_its_value() {
         use crate::chat_io::{ChatTurn, ResolvedToolChoice};
