@@ -1058,6 +1058,18 @@ impl Runner for TokenScriptRunner {
         self.positions.insert(seq_id, tokens.len());
         Ok((self.fed(), tokens.len()))
     }
+    #[cfg(feature = "mlx-native")]
+    fn prefill_with_images(
+        &mut self,
+        seq_id: u64,
+        tokens: &[u32],
+        images: &[crate::qwen36_vision::PreparedImage],
+    ) -> Result<(u32, usize)> {
+        if !images.is_empty() && self.image.is_none() {
+            return Err(anyhow!("token-script: no image tower"));
+        }
+        self.prefill(seq_id, tokens)
+    }
     fn decode_step(
         &mut self,
         seq_id: u64,
@@ -3174,7 +3186,6 @@ impl MlxBackend {
         response_schema: Option<&serde_json::Value>,
     ) -> Result<crate::chat_io::ParsedResponse> {
         let effort = self.resolved_effort(ov);
-        use crate::chat_io::ParsedResponse;
         match self {
             Self::Qwen35Family(m) => {
                 m.set_sampling(MlxQwen35Backend::qwen_sampling_config(
@@ -3239,34 +3250,7 @@ impl MlxBackend {
                     |t| stops.feed(t),
                     effort,
                 )?;
-                // With thinking ON the prompt opened the `<think>` block, so
-                // the model's output starts mid-trace and closes with a bare
-                // `</think>`. Splitting it here is what stops the raw
-                // chain-of-thought — and the stray close tag — from being
-                // handed to the client as the answer.
-                //
-                // The gate is load-bearing, not defensive: with thinking OFF
-                // the prompt already closed the block, so the reply carries no
-                // `</think>` at all and an ungated split reads the whole answer
-                // as trace — `content: ""`, `reasoning: "Red"`.
-                let (reasoning, visible) = if thinking {
-                    crate::qwen3_5_tools::split_open_think(&visible)
-                } else {
-                    ("", visible.as_str())
-                };
-                // A reasoning-first checkpoint sometimes closes a block it
-                // never opened. The tool-aware parser has always dropped that
-                // stray tag; doing the same here is what stops the identical
-                // reply coming back differently depending only on whether the
-                // request carried tools.
-                let visible = crate::qwen3_5_tools::strip_unbalanced_think_close(visible);
-                Ok(ParsedResponse {
-                    visible: visible.into_owned(),
-                    reasoning: reasoning.trim().to_string(),
-                    tool_calls: Vec::new(),
-                    cut_call: false,
-                    stop: m.take_stop(),
-                })
+                Ok(plain_reply(&visible, thinking, m.take_stop()))
             }
             #[cfg(feature = "mlx-native")]
             Self::Inkling2(b) => {
@@ -3428,11 +3412,7 @@ impl MlxBackend {
                     |t| stops.feed(t),
                     effort,
                 )?;
-                Ok(crate::chat_io::ParsedResponse {
-                    visible,
-                    stop: m.take_stop(),
-                    ..Default::default()
-                })
+                Ok(plain_reply(&visible, thinking, m.take_stop()))
             }
             #[cfg(feature = "mlx-native")]
             Self::Inkling2(b) => {
@@ -3558,23 +3538,18 @@ impl MlxBackend {
                     );
                 }
                 let _ = tool_choice;
-                let mut sink = |chunk: &str| {
-                    flow_of(on_event(crate::chat_io::BackendStreamEvent::Text(chunk)))
-                };
-                let visible = m.chat_streaming_with_images(
-                    messages,
-                    images,
-                    max_new_tokens,
-                    thinking,
-                    seq_id,
-                    &mut sink,
-                    effort,
-                )?;
-                Ok(crate::chat_io::ParsedResponse {
-                    visible,
-                    stop: m.take_stop(),
-                    ..Default::default()
-                })
+                let visible = stream_plain_reply(thinking, &mut on_event, |sink| {
+                    m.chat_streaming_with_images(
+                        messages,
+                        images,
+                        max_new_tokens,
+                        thinking,
+                        seq_id,
+                        sink,
+                        effort,
+                    )
+                })?;
+                Ok(plain_reply(&visible, thinking, m.take_stop()))
             }
             #[cfg(feature = "mlx-native")]
             Self::Inkling2(b) => {
@@ -3857,7 +3832,7 @@ impl MlxBackend {
         F: FnMut(crate::chat_io::BackendStreamEvent<'_>) -> Result<()>,
     {
         let effort = self.resolved_effort(ov);
-        use crate::chat_io::{BackendStreamEvent, ParsedResponse};
+        use crate::chat_io::BackendStreamEvent;
         match self {
             Self::Qwen35Family(m) => {
                 m.set_sampling(MlxQwen35Backend::qwen_sampling_config(
@@ -3905,76 +3880,20 @@ impl MlxBackend {
                     );
                 }
                 let _ = tool_choice;
-                // The trace has to be routed as it arrives, not split at the
-                // end: visible deltas go out to the client immediately, so once
-                // a reasoning byte has been sent as `Text` there is no taking
-                // it back. The splitter holds any tail that could still grow
-                // into `</think>` across a decode-step boundary.
-                let mut splitter = crate::qwen3_5_tools::ThinkingSplitter::new(thinking);
-                let visible = {
-                    let mut text_adapter = |chunk: &str| {
-                        let (reasoning, visible) = splitter.feed(chunk);
-                        if !reasoning.is_empty()
-                            && flow_of(on_event(BackendStreamEvent::Reasoning(&reasoning)))
-                                .is_break()
-                        {
-                            return ControlFlow::Break(());
-                        }
-                        if visible.is_empty() {
-                            return ControlFlow::Continue(());
-                        }
-                        flow_of(on_event(BackendStreamEvent::Text(&visible)))
-                    };
-                    // See the non-streaming twin: the session path is
-                    // unconditional now, because the prompt identifies its own
-                    // conversation when the client cannot.
+                // See the non-streaming twin: the session path is
+                // unconditional now, because the prompt identifies its own
+                // conversation when the client cannot.
+                let visible = stream_plain_reply(thinking, &mut on_event, |sink| {
                     m.chat_streaming_session(
                         messages,
                         max_new_tokens,
                         thinking,
                         session_id,
-                        &mut text_adapter,
+                        sink,
                         effort,
-                    )?
-                };
-                // Tails still held at the end: an unclosed trace, or a partial
-                // close tag that never completed and therefore belongs to the
-                // answer. Flush both rather than dropping either.
-                let (reasoning_tail, visible_tail) = splitter.finish();
-                if !reasoning_tail.is_empty() {
-                    let _ = on_event(BackendStreamEvent::Reasoning(&reasoning_tail));
-                }
-                if !visible_tail.is_empty() {
-                    let _ = on_event(BackendStreamEvent::Text(&visible_tail));
-                }
-                // With thinking ON the prompt opened the `<think>` block, so
-                // the model's output starts mid-trace and closes with a bare
-                // `</think>`. Splitting it here is what stops the raw
-                // chain-of-thought — and the stray close tag — from being
-                // handed to the client as the answer.
-                //
-                // The gate is load-bearing, not defensive: with thinking OFF
-                // the prompt already closed the block, so the reply carries no
-                // `</think>` at all and an ungated split reads the whole answer
-                // as trace — `content: ""`, `reasoning: "Red"`.
-                let (reasoning, visible) = if thinking {
-                    crate::qwen3_5_tools::split_open_think(&visible)
-                } else {
-                    ("", visible.as_str())
-                };
-                // A reasoning-first checkpoint sometimes closes a block it
-                // never opened. The tool-aware parser has always dropped that
-                // stray tag; doing the same here is what stops the identical
-                // reply coming back differently depending only on whether the
-                // request carried tools.
-                let visible = crate::qwen3_5_tools::strip_unbalanced_think_close(visible);
-                Ok(ParsedResponse {
-                    visible: visible.into_owned(),
-                    reasoning: reasoning.trim().to_string(),
-                    tool_calls: Vec::new(),
-                    cut_call: false,
-                    stop: m.take_stop(),
-                })
+                    )
+                })?;
+                Ok(plain_reply(&visible, thinking, m.take_stop()))
             }
             #[cfg(feature = "mlx-native")]
             Self::Inkling2(b) => {
@@ -8754,6 +8673,79 @@ fn flow_of(sink: Result<()>) -> ControlFlow<()> {
     }
 }
 
+/// A plain Qwen reply (no tools, no `response_format`, no tool calls in the history) as the client
+/// gets it: the reasoning apart from the answer. All of them end here, with a picture or without
+/// one; the tool-aware loop has a parser of its own that splits the same way.
+///
+/// With thinking ON the prompt opened the `<think>` block, so the model's output starts mid-trace
+/// and closes with a bare `</think>`. Splitting it here is what stops the raw chain-of-thought —
+/// and the stray close tag — from being handed to the client as the answer.
+///
+/// The gate is load-bearing, not defensive: with thinking OFF the prompt already closed the block,
+/// so the reply carries no `</think>` at all and an ungated split reads the whole answer as trace —
+/// `content: ""`, `reasoning: "Red"`.
+fn plain_reply(
+    raw: &str,
+    thinking: bool,
+    stop: crate::chat_io::StopCause,
+) -> crate::chat_io::ParsedResponse {
+    let (reasoning, visible) = if thinking {
+        crate::qwen3_5_tools::split_open_think(raw)
+    } else {
+        ("", raw)
+    };
+    // A reasoning-first checkpoint sometimes closes a block it never opened. The tool-aware parser
+    // has always dropped that stray tag; doing the same here is what stops the identical reply
+    // coming back differently depending only on whether the request carried tools.
+    let visible = crate::qwen3_5_tools::strip_unbalanced_think_close(visible);
+    crate::chat_io::ParsedResponse {
+        visible: visible.into_owned(),
+        reasoning: reasoning.trim().to_string(),
+        stop,
+        ..Default::default()
+    }
+}
+
+/// The streaming side of [`plain_reply`]: run `decode`, sending the reasoning and the answer on as
+/// events of their own. Returns the raw text `decode` returned.
+///
+/// The trace has to be routed as it arrives, not split at the end: visible deltas go out to the
+/// client immediately, so once a reasoning byte has been sent as `Text` there is no taking it back.
+/// The splitter holds any tail that could still grow into `</think>` across a decode-step boundary.
+fn stream_plain_reply<F>(
+    thinking: bool,
+    on_event: &mut F,
+    decode: impl FnOnce(&mut dyn FnMut(&str) -> ControlFlow<()>) -> Result<String>,
+) -> Result<String>
+where
+    F: FnMut(crate::chat_io::BackendStreamEvent<'_>) -> Result<()>,
+{
+    use crate::chat_io::BackendStreamEvent;
+    let mut splitter = crate::qwen3_5_tools::ThinkingSplitter::new(thinking);
+    let raw = decode(&mut |chunk| {
+        let (reasoning, visible) = splitter.feed(chunk);
+        if !reasoning.is_empty()
+            && flow_of(on_event(BackendStreamEvent::Reasoning(&reasoning))).is_break()
+        {
+            return ControlFlow::Break(());
+        }
+        if visible.is_empty() {
+            return ControlFlow::Continue(());
+        }
+        flow_of(on_event(BackendStreamEvent::Text(&visible)))
+    })?;
+    // Tails still held at the end: an unclosed trace, or a partial close tag that never completed
+    // and therefore belongs to the answer. Flush both rather than dropping either.
+    let (reasoning_tail, visible_tail) = splitter.finish();
+    if !reasoning_tail.is_empty() {
+        let _ = on_event(BackendStreamEvent::Reasoning(&reasoning_tail));
+    }
+    if !visible_tail.is_empty() {
+        let _ = on_event(BackendStreamEvent::Text(&visible_tail));
+    }
+    Ok(raw)
+}
+
 /// Decode-step wall time in a tool loop, split by whether a grammar masked the
 /// step: what masking costs per token, read off the log.
 #[derive(Default)]
@@ -12368,6 +12360,94 @@ mod tests {
             let mut b = qwen_with_prefix_cache();
             let r = image_chat(&mut b, &[("system", ""), ("user", "U1")], &images, stream);
             assert!(r.is_err(), "stream={stream}");
+        }
+    }
+
+    /// RED before: an image request without tools handed the client everything the model wrote as
+    /// the answer, so with thinking on `content` was the trace, a bare `</think>` and then the
+    /// reply. The same script has to come back the same way with and without a picture, whole and
+    /// streamed.
+    #[test]
+    #[cfg(feature = "mlx-native")]
+    fn an_image_reply_keeps_its_reasoning_out_of_the_answer_as_a_text_one_does() {
+        use crate::chat_io::{BackendStreamEvent, ResolvedToolChoice};
+        const U1: u32 = 9;
+        const THINK_CLOSE: u32 = 4;
+        let messages = [("user".to_string(), "U1".to_string())];
+        let ov = SamplingOverrides::default();
+        let auto = ResolvedToolChoice::Auto;
+        for (thinking, script, reasoning, answer) in [
+            (
+                true,
+                vec![U1, THINK_CLOSE, CHAT_BLUE, CHAT_IM_END],
+                "U1",
+                "Blue",
+            ),
+            // The budget ran out inside the trace: there is no answer, and it does not pass for one.
+            (true, vec![U1; 8], "U1U1U1U1", ""),
+            // The prompt closed the block already: a stray close is dropped, nothing is a trace.
+            (
+                false,
+                vec![CHAT_BLUE, THINK_CLOSE, U1, CHAT_IM_END],
+                "",
+                "BlueU1",
+            ),
+        ] {
+            for (images, stream) in [(0, false), (1, false), (0, true), (1, true)] {
+                let mut b = image_chat_backend(true);
+                b.script_runner().script = script.clone();
+                let mut b = MlxBackend::Qwen35Family(b);
+                let images = vec![vec![vec![0u8]; images]];
+                let (mut trace, mut text) = (String::new(), String::new());
+                let parsed = if stream {
+                    b.chat_streaming_with_images(
+                        &messages,
+                        &images,
+                        4,
+                        0.0,
+                        1.0,
+                        &ov,
+                        thinking,
+                        None,
+                        &[],
+                        &auto,
+                        None,
+                        |event| {
+                            match event {
+                                BackendStreamEvent::Reasoning(t) => trace.push_str(t),
+                                BackendStreamEvent::Text(t) => text.push_str(t),
+                                _ => panic!("no tools were offered"),
+                            }
+                            Ok(())
+                        },
+                    )
+                } else {
+                    b.chat_with_images(
+                        &messages,
+                        &images,
+                        4,
+                        0.0,
+                        1.0,
+                        &ov,
+                        thinking,
+                        None,
+                        &[],
+                        &auto,
+                        None,
+                    )
+                }
+                .expect("a scripted reply");
+                let case = format!("images={images:?} stream={stream} script={script:?}");
+                assert_eq!(parsed.reasoning, reasoning, "{case}");
+                assert_eq!(parsed.visible, answer, "{case}");
+                if stream {
+                    assert_eq!(
+                        (trace.as_str(), text.as_str()),
+                        (reasoning, answer),
+                        "{case}"
+                    );
+                }
+            }
         }
     }
 

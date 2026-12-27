@@ -351,19 +351,10 @@ impl ThinkingSplitter {
 
     /// Feed one decoded delta; returns `(reasoning_delta, visible_delta)`.
     pub fn feed(&mut self, delta: &str) -> (String, String) {
-        if self.phase == Phase::Visible {
-            // A reasoning-first checkpoint sometimes closes a block it never
-            // opened, even on a thinking-off turn. Hold back only what could
-            // still grow into the tag (≤7 bytes, so no measurable latency) and
-            // drop it when it completes — see `strip_unbalanced_think_close`
-            // for why dropping rather than re-splitting.
-            self.held.push_str(delta);
-            let keep = partial_tail_len(&self.held, REASONING_CLOSE);
-            let flushable: String = self.held.drain(..self.held.len() - keep).collect();
-            let visible = strip_think_close_tracking(&flushable, &mut self.open_depth);
-            return (String::new(), visible.into_owned());
-        }
         self.held.push_str(delta);
+        if self.phase == Phase::Visible {
+            return (String::new(), self.take_visible());
+        }
         let mut reasoning = String::new();
         if self.phase == Phase::Trace {
             match self.held.find("</think>") {
@@ -392,7 +383,19 @@ impl ThinkingSplitter {
             self.held.drain(.."\n".len());
         }
         self.phase = Phase::Visible;
-        (reasoning, std::mem::take(&mut self.held))
+        (reasoning, self.take_visible())
+    }
+
+    /// What of the held answer text can go out now.
+    ///
+    /// A reasoning-first checkpoint sometimes closes a block it never opened, even on a
+    /// thinking-off turn, or closes the prompt's block twice. Hold back only what could still grow
+    /// into the tag (≤7 bytes, so no measurable latency) and drop it when it completes — see
+    /// `strip_unbalanced_think_close` for why dropping rather than re-splitting.
+    fn take_visible(&mut self) -> String {
+        let keep = partial_tail_len(&self.held, REASONING_CLOSE);
+        let flushable: String = self.held.drain(..self.held.len() - keep).collect();
+        strip_think_close_tracking(&flushable, &mut self.open_depth).into_owned()
     }
 
     /// Tails still held when decoding stops, as `(reasoning, visible)`.
@@ -2460,6 +2463,35 @@ mod tests {
         }
         visible.push_str(&s.finish().1);
         assert_eq!(visible, "use <think>x</think> like so");
+    }
+
+    /// RED before: the first answer text after the trace went out as it was, so a trace closed
+    /// twice streamed `</think>Blue` where the whole reply said `Blue`.
+    #[test]
+    fn a_trace_closed_twice_streams_what_the_whole_reply_says() {
+        for chunks in [
+            vec!["trace", "</think>", "</think>", "Blue"],
+            vec!["trace</think></think>Blue"],
+            vec!["trace</think>\n\n</thi", "nk>Blue"],
+            vec!["trace</think>\n\n", "a <think>b</think> c"],
+        ] {
+            let mut s = ThinkingSplitter::new(true);
+            let (mut trace, mut text) = (String::new(), String::new());
+            for c in &chunks {
+                let (r, v) = s.feed(c);
+                trace.push_str(&r);
+                text.push_str(&v);
+            }
+            let (r, v) = s.finish();
+            let whole = chunks.concat();
+            let (reasoning, visible) = split_open_think(&whole);
+            assert_eq!(trace + &r, reasoning, "{chunks:?}");
+            assert_eq!(
+                text + &v,
+                strip_unbalanced_think_close(visible),
+                "{chunks:?}"
+            );
+        }
     }
 
     /// The trace has to be emitted as it arrives, not only accumulated.
