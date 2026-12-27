@@ -118,6 +118,33 @@ Anything that prints `error[E...]` blocks the commit.
 `xtask/src/red_green.rs` proving red→green. The rule, and what an entry needs,
 is at the end of `docs/release-checklist.md`.
 
+### A commit that changes only the version strings
+
+It does not need the gate. No source changed, so the suite and red-green would
+prove again what the gate already proved on the commit under it, and
+`--changed` does not help: a manifest is in the diff, so it runs every entry.
+
+This applies when both are true:
+
+- The full gate passed on the code the commit sits on.
+- The diff is the version and nothing else: six lines in five files
+  (`Cargo.lock`, and `Cargo.toml`, `tauri.conf.json`, `frontend/package.json`
+  and `frontend/package-lock.json` under `crates/lumen-app/`).
+
+Run these instead, and say in the PR that the full gate was not run again:
+
+```bash
+git diff --shortstat main   # 5 files changed, 6 insertions(+), 6 deletions(-)
+git diff -U0 main | grep '^+ *"\?version'   # six lines, all the new version
+cargo test --locked -p lumen-server --test packaging
+cargo test --locked -p lumen-app --lib
+```
+
+No test compares the version strings with each other, so read the first two.
+`--locked` fails when `Cargo.lock` still has the old version. Anything more in
+the diff, a dependency update included, is an ordinary change and takes the
+full gate.
+
 ---
 
 ## 3. Fork dependency management

@@ -512,6 +512,63 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "qwen-image-reply-serves-its-reasoning-as-the-answer",
+        symptom: "a picture sends a Qwen request without tools down a branch of its own, and that \
+                  branch never got the split the entry above added to the text one: with reasoning \
+                  on, `content` was the whole trace, a bare `</think>` and then the answer, and \
+                  there was no `reasoning` field. The same request without the picture, or with a \
+                  tool declared, came back right. Found on Qwen4-35B-A3B through the running server",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "                    seq_id,\n                    |t| stops.feed(t),\n                    \
+                   effort,\n                )?;\n                \
+                   Ok(plain_reply(&visible, thinking, m.take_stop()))",
+            replace: "                    seq_id,\n                    |t| stops.feed(t),\n                    \
+                      effort,\n                )?;\n                \
+                      // defect: the whole decode is the answer\n                \
+                      Ok(crate::chat_io::ParsedResponse { visible, stop: m.take_stop(), ..Default::default() })",
+        }],
+        guards: &[mlx(
+            "tests::an_image_reply_keeps_its_reasoning_out_of_the_answer_as_a_text_one_does",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen-image-stream-sends-its-reasoning-as-text",
+        symptom: "the streaming half of the entry above: every delta of an image reply went out as \
+                  answer text. A client cannot take a delta back, so splitting only the final reply \
+                  would leave the trace on the stream",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "                let visible = stream_plain_reply(thinking, &mut on_event, |sink| {\n                    \
+                   m.chat_streaming_with_images(",
+            replace: "                // defect: the stream is not told that the trace is open\n                \
+                      let visible = stream_plain_reply(false, &mut on_event, |sink| {\n                    \
+                      m.chat_streaming_with_images(",
+        }],
+        guards: &[mlx(
+            "tests::an_image_reply_keeps_its_reasoning_out_of_the_answer_as_a_text_one_does",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "trace-closed-twice-streams-a-think-close",
+        symptom: "the splitter drops a stray `</think>` from the answer, but not from the first \
+                  text after the trace, which it released as it was. A model that closed its trace \
+                  twice streamed `</think>Blue` to the client, and the same reply taken whole said \
+                  `Blue`. Found in review of the image fix above",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen3_5_tools.rs",
+            find: "        (reasoning, self.take_visible())",
+            replace: "        // defect: the first answer text goes out as it is\n        \
+                      (reasoning, std::mem::take(&mut self.held))",
+        }],
+        guards: &[core_mlx_lib(
+            "qwen3_5_tools::tests::a_trace_closed_twice_streams_what_the_whole_reply_says",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "stray-think-close-reaches-the-answer",
         symptom: "a reasoning-first checkpoint sometimes closes a `<think>` \
                   block it never opened, even on a thinking-OFF turn where the \
