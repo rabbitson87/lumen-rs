@@ -2763,6 +2763,72 @@ pub(crate) mod imp {
         pub layer_scalar: Array,
     }
 
+    impl ResolvedGemma4LayerWeights {
+        /// Adds every array of the layer to `out`. The patterns name each field, so a new weight
+        /// does not compile until it is listed here.
+        fn arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+            let Self {
+                kind: _,
+                attn,
+                dense_mlp,
+                router,
+                experts,
+                input_layernorm,
+                post_attention_layernorm,
+                pre_feedforward_layernorm,
+                pre_feedforward_layernorm_2,
+                post_feedforward_layernorm,
+                post_feedforward_layernorm_1,
+                post_feedforward_layernorm_2,
+                layer_scalar,
+            } = self;
+            let ResolvedGemma4AttnWeights {
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                q_norm,
+                k_norm,
+            } = attn;
+            let ResolvedGemma4RouterWeights {
+                proj,
+                scale,
+                scaled_weight,
+                per_expert_scale,
+            } = router;
+            let ResolvedGemma4DenseMlpWeights {
+                gate_proj,
+                up_proj,
+                down_proj,
+            } = dense_mlp;
+            let mlp = [gate_proj, up_proj, down_proj];
+            let ResolvedGemma4ExpertsWeights {
+                gate_proj,
+                up_proj,
+                down_proj,
+            } = experts;
+            let experts = [gate_proj, up_proj, down_proj];
+            let linears = [q_proj, k_proj, o_proj, proj].into_iter().chain(v_proj);
+            let linears = linears.chain(mlp).chain(experts);
+            out.extend(linears.flat_map(|l| l.arrays()));
+            out.extend([
+                q_norm,
+                k_norm,
+                scale,
+                scaled_weight,
+                per_expert_scale,
+                input_layernorm,
+                post_attention_layernorm,
+                pre_feedforward_layernorm,
+                pre_feedforward_layernorm_2,
+                post_feedforward_layernorm,
+                post_feedforward_layernorm_1,
+                post_feedforward_layernorm_2,
+                layer_scalar,
+            ]);
+        }
+    }
+
     /// `x[:, start..end, :]` for a `[B, L, H]` array. Expressed as a gather
     /// because mlx-rs exposes no axis-slice op; the cost is prefill-only.
     fn take_span(x: &Array, start: i32, end: i32) -> Result<Array> {
@@ -3718,6 +3784,49 @@ pub(crate) mod imp {
                 mtp_active: std::sync::atomic::AtomicBool::new(false),
                 vision,
             })
+        }
+
+        /// Reads the weights into memory on this thread, which has to be the one that loaded the
+        /// model: [`Self::load`] leaves them lazy, a lazy array carries the stream of the thread
+        /// that made it, and the server runs the model on another ("There is no Stream(cpu, 0) in
+        /// current thread"). Not part of `load`, because MLX's wired limit has to be set by then:
+        /// without it macOS takes the pages of a model this size back while they are read
+        /// (measured on a 36 GB Mac: ready in 13 s instead of 8).
+        pub fn read_weights(&self) -> Result<()> {
+            for batch in self.weights().chunks(256) {
+                mlx_rs::transforms::eval(batch.iter().copied())
+                    .context("read the Gemma 4 weights")?;
+            }
+            Ok(())
+        }
+
+        /// Every array the forward pass holds on to, but for three that are read elsewhere or not
+        /// served: the image tower's (its own `load`), the 4-bit LM head's (its builder), and the
+        /// draft model's, which only the examples load. An array added to this struct belongs
+        /// here too; the compiler asks for it only inside the layers.
+        fn weights(&self) -> Vec<&Array> {
+            let mut out = vec![
+                &self.final_norm,
+                &self.const_ones_head_dim_sliding,
+                &self.const_ones_head_dim_full,
+                &self.const_embed_scale,
+                &self.const_softcap_inv,
+                &self.const_softcap,
+                &self.const_last_idx_one,
+                &self.const_rms_eps,
+                &self.const_lhs_gate_up,
+                &self.const_lhs_down,
+            ];
+            out.extend(&self.const_rope_base_log2);
+            out.extend(self.const_rope_freqs.iter().flatten());
+            match &self.embed_tokens {
+                EmbedTokensWeights::Quantized(linear) => out.extend(linear.arrays()),
+                EmbedTokensWeights::Bf16(table) => out.push(table),
+            }
+            for layer in &self.layers {
+                layer.arrays(&mut out);
+            }
+            out
         }
 
         /// Enable Multi-Token Prediction speculative decoding by loading the

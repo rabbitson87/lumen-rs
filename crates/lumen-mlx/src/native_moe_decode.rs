@@ -661,11 +661,15 @@ pub(crate) struct ExpertViews {
 }
 
 impl ExpertViews {
+    pub(crate) fn arrays(&self) -> impl Iterator<Item = &Array> {
+        self.gate_up.iter().chain(&self.down)
+    }
+
     /// The views of the `gate_up` and `down` stacks; `None` when the experts carry no biases, which
     /// the kernels need.
     ///
-    /// Left unevaluated: the first step that binds a view evaluates it once, as a slice that shares
-    /// the stack's buffer. Evaluating it here would load the down stack while the loader still holds
+    /// Left unevaluated here. The warm-up or the model's `read_weights` evaluates each once, as a
+    /// slice that shares the stack's buffer. Evaluating it here would load the down stack while the loader still holds
     /// the unstacked gate and up tensors, which raised the 35B-A3B's load peak by several GB (3.5 GB
     /// swapped out, load 4.7 -> 14 s on a 36 GB Mac).
     pub(crate) fn new(

@@ -372,6 +372,8 @@ pub use qwen3_5_mtp::{
     load_block_from_hf, mtp_shape_from_text_config, run_step_b_synthetic_bench,
     smoke_forward_with_synth_trunk,
 };
+#[cfg(all(test, feature = "mlx-native"))]
+mod read_weights_tests;
 mod runner_native;
 mod session;
 mod session_feed;
@@ -2731,6 +2733,20 @@ impl MlxBackend {
         }
     }
 
+    /// Reads into memory the weights the load left on disk, on this thread, the one that loaded
+    /// the model: a thread that did not cannot read them. To be called once MLX's memory limits are
+    /// set and before the model goes to the thread that serves it. Inkling 2 and Qwen4 read theirs
+    /// as they load.
+    pub fn read_weights(&self) -> Result<()> {
+        match self {
+            Self::Qwen35Family(m) => m.read_weights(),
+            #[cfg(feature = "mlx-native")]
+            Self::Inkling2(_) => Ok(()),
+            #[cfg(feature = "mlx-native")]
+            Self::Gemma4(m) => m.read_weights(),
+        }
+    }
+
     /// One-line summary of the effective runtime config (post env override)
     /// for startup logging. Returns empty string for backends that don't
     /// implement this yet — caller should skip the log line in that case.
@@ -4686,6 +4702,20 @@ impl MlxQwen35Backend {
             }
         }
         Ok(me)
+    }
+
+    /// See [`MlxBackend::read_weights`]; the draft model's too, when there is one.
+    pub fn read_weights(&self) -> Result<()> {
+        #[cfg(feature = "mlx-native")]
+        for runner in self
+            .runner
+            .native()
+            .into_iter()
+            .chain(self.draft.as_ref().map(|d| &d.runner))
+        {
+            runner.read_weights()?;
+        }
+        Ok(())
     }
 
     pub fn prefill(&mut self, seq_id: u64, tokens: &[u32]) -> Result<(u32, usize)> {

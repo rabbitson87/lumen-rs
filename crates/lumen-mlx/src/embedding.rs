@@ -208,6 +208,9 @@ pub(crate) mod imp {
                     .map_err(|e| anyhow!("load {}: {e}", shard.display()))?;
                 all.extend(map);
             }
+            // Read now, on the loading thread: a lazy array carries that thread's stream, and the
+            // server embeds on another ("There is no Stream(cpu, 0) in current thread").
+            mlx_rs::transforms::eval(all.values()).context("read the embedding weights")?;
             Ok(Self(all))
         }
 

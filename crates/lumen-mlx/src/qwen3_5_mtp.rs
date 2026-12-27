@@ -252,6 +252,104 @@ pub struct Qwen35MtpBlock {
     pub trunk_hidden: TrunkHidden,
 }
 
+impl Qwen35MtpBlock {
+    /// Adds every array of the head to `out`. The patterns name each field, so a new weight does
+    /// not compile until it is listed here.
+    pub(crate) fn arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        let Self {
+            dims: _,
+            eh_proj,
+            enorm,
+            hnorm,
+            input_layernorm,
+            attention,
+            post_attention_layernorm,
+            mlp,
+            shared_head_norm,
+            trunk_hidden: _,
+        } = self;
+        let Qwen35MtpAttnWeights {
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm_weight,
+            k_norm_weight,
+        } = attention;
+        let linears = [eh_proj, q_proj, k_proj, v_proj, o_proj];
+        out.extend(linears.into_iter().flat_map(|l| l.arrays()));
+        out.extend([
+            enorm,
+            hnorm,
+            input_layernorm,
+            post_attention_layernorm,
+            q_norm_weight,
+            k_norm_weight,
+        ]);
+        out.extend(shared_head_norm);
+        match mlp {
+            Qwen35MtpMlp::Dense(Qwen35MtpDenseMlp {
+                gate_proj,
+                up_proj,
+                down_proj,
+            }) => {
+                let linears = [gate_proj, up_proj, down_proj];
+                out.extend(linears.into_iter().flat_map(|l| l.arrays()));
+            }
+            Qwen35MtpMlp::Moe(moe) => moe.arrays(out),
+        }
+    }
+}
+
+impl Qwen35MtpMoeMlp {
+    /// See [`Qwen35MtpBlock::arrays`].
+    fn arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+        let Self {
+            gate_w,
+            gate_s,
+            gate_b,
+            gate_gs: _,
+            gate_bits: _,
+            sg_w,
+            sg_s,
+            sg_b,
+            sg_gs: _,
+            sg_bits: _,
+            sw_gate_w,
+            sw_gate_s,
+            sw_up_w,
+            sw_up_s,
+            sw_down_w,
+            sw_down_s,
+            sw_gate_b,
+            sw_up_b,
+            sw_down_b,
+            sw_gs: _,
+            sw_bits: _,
+            sw_mode: _,
+            se_gate_w,
+            se_gate_s,
+            se_up_w,
+            se_up_s,
+            se_down_w,
+            se_down_s,
+            se_gate_b,
+            se_up_b,
+            se_down_b,
+            se_gs: _,
+            se_bits: _,
+            se_mode: _,
+            top_k: _,
+            norm_topk_prob: _,
+        } = self;
+        out.extend([gate_w, gate_s, gate_b, sg_w, sg_s, sg_b]);
+        out.extend([sw_gate_w, sw_gate_s, sw_up_w, sw_up_s, sw_down_w, sw_down_s]);
+        out.extend([se_gate_w, se_gate_s, se_up_w, se_up_s, se_down_w, se_down_s]);
+        let biases = [sw_gate_b, sw_up_b, sw_down_b, se_gate_b, se_up_b, se_down_b];
+        out.extend(biases.into_iter().flatten());
+    }
+}
+
 /// The trunk hidden an MTP head was trained or calibrated on: the last layer's residual, or that
 /// after the trunk's final norm (what vLLM hands Qwen3-Next-style heads, its model output). The
 /// head's own `pre_fc_norm_hidden` follows either way, so the two differ by the final norm's

@@ -556,14 +556,23 @@ impl InferenceEngine {
         Ok(EngineHandle::new(tx, load_stats))
     }
 
-    /// Run warmup forward passes to compile all Metal shaders and stabilize GPU power state.
+    /// Get the model ready for the thread that serves it: the warmup passes, unless `SKIP_WARMUP`
+    /// is set, then the weights no pass has read. On the thread that loaded the model, once MLX's
+    /// memory limits are set.
     pub fn warmup(&mut self) -> Result<()> {
-        let skip = std::env::var("SKIP_WARMUP").is_ok();
-        if skip {
+        if std::env::var("SKIP_WARMUP").is_ok() {
             eprintln!("Skipping warmup (SKIP_WARMUP set)");
-            return Ok(());
+        } else {
+            self.warmup_passes()?;
         }
+        // Not before the passes: they read the weights while the shaders compile, and a 35B Qwen
+        // is ready 1.5 s sooner for it.
+        let ModelBackend::Mlx(backend) = &self.backend;
+        backend.read_weights()
+    }
 
+    /// Run warmup forward passes to compile all Metal shaders and stabilize GPU power state.
+    fn warmup_passes(&mut self) -> Result<()> {
         eprintln!("Warming up GPU...");
         let t = std::time::Instant::now();
 
@@ -4966,6 +4975,37 @@ mod real_checkpoint {
         };
         let _vision = vision.then(|| ScopedEnv::set("LUMEN_VISION", "1"));
         Some(InferenceEngine::load(&dir).expect("load Gemma 4"))
+    }
+}
+
+/// `SKIP_WARMUP` leaves out the passes that used to be the first to read Gemma 4's weights, on the
+/// thread that loaded them; the engine's own thread cannot.
+#[cfg(test)]
+mod start_without_warmup {
+    use super::real_checkpoint::{ScopedEnv, gemma4};
+    use serde_json::json;
+
+    #[test]
+    #[ignore = "requires a Gemma 4 checkpoint; set LUMEN_GEMMA4_MODEL_DIR"]
+    fn the_model_answers_on_another_thread() {
+        let Some(mut engine) = gemma4(false) else {
+            return;
+        };
+        let _skip = ScopedEnv::set("SKIP_WARMUP", "1");
+        engine.warmup().expect("start without the warm-up");
+        let engine = lumen_mlx::Handoff::new(engine);
+        let answered = std::thread::spawn(move || {
+            let request = serde_json::from_value(json!({
+                "model": "gemma-4", "max_tokens": 1, "temperature": 0,
+                "messages": [{"role": "user", "content": "Say hi."}],
+            }))
+            .expect("a valid chat request");
+            let reply = engine.into_inner().chat_completion(&request);
+            reply.map(|r| r.usage.completion_tokens)
+        })
+        .join()
+        .expect("the serving thread");
+        assert_eq!(answered.expect("an answer"), 1);
     }
 }
 

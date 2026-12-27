@@ -1559,6 +1559,11 @@ pub(crate) mod imp {
                 .make_cache_with_tq(Some(force_tq), Some(force_quant_kv))
         }
 
+        /// See [`NativeGemma4Model::read_weights`].
+        pub fn read_weights(&self) -> Result<()> {
+            self.model.read_weights()
+        }
+
         /// One-line runtime config summary for startup logging. Captures
         /// the effective values AFTER all env overrides (LUMEN_MAX_CTX,
         /// LUMEN_SLIDING_WINDOW, LUMEN_GEMMA4_TOP_K, etc.) have been
@@ -4530,6 +4535,33 @@ pub(crate) mod imp {
                 .unwrap();
             let model = NativeGemma4Model::load(dir.path()).expect("tiny Gemma 4 loads");
             (dir, model)
+        }
+
+        /// The server loads the model on one thread and runs it on another. MLX streams are per
+        /// thread, so a weight `read_weights` leaves out fails the first request that needs it.
+        #[test]
+        fn the_model_answers_on_a_thread_that_did_not_load_it() {
+            let (_weights, model) = tiny_gemma4();
+            model.read_weights().unwrap();
+            fn answer(model: &NativeGemma4Model) -> Result<Vec<u32>> {
+                let prompt: Vec<u32> = (0..40).map(|i| (i * 37 + 11) % TINY_VOCAB).collect();
+                let cfg = GenerateConfig {
+                    max_new_tokens: 4,
+                    stop_on_eos: false,
+                    sampling: None,
+                };
+                Ok(model.generate(&prompt, &cfg)?.generated_tokens)
+            }
+            let model = crate::Handoff::new(model);
+            let (there, model) = std::thread::spawn(move || {
+                let model = model.into_inner();
+                (answer(&model), crate::Handoff::new(model))
+            })
+            .join()
+            .unwrap();
+            let there = there.expect("an answer on another thread");
+            assert_eq!(there.len(), 4);
+            assert_eq!(there, answer(&model.into_inner()).unwrap());
         }
 
         /// What a prompt comes to after its prime: the state at the boundary, the logits of the
