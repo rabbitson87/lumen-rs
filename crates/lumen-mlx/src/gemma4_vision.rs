@@ -823,6 +823,33 @@ pub fn prepare_image(
     })
 }
 
+/// `encoded` on the patch grid of `tower`, or the reason it cannot be. A missing tower and a file
+/// that is no image are the client's to fix, so each is a 400 and not a 5xx an SDK would retry (a
+/// streamed reply has sent its 200 by then and carries the error as an event). An image budget the
+/// tower has no grid for comes from the checkpoint's config, so that one stays a server error.
+#[cfg(feature = "mlx-native")]
+pub(crate) fn prepare_for(
+    tower: Option<&NativeGemma4VisionConfig>,
+    max_soft_tokens: usize,
+    encoded: &[u8],
+) -> anyhow::Result<PreparedImage> {
+    let client = |why: String| anyhow::Error::new(crate::chat_io::UnsupportedRequest(why));
+    let tower = tower.ok_or_else(|| {
+        client("image input requires LUMEN_VISION=1 and a checkpoint with a vision tower".into())
+    })?;
+    anyhow::ensure!(
+        SUPPORTED_SOFT_TOKENS.contains(&max_soft_tokens),
+        "the checkpoint asks for {max_soft_tokens} tokens per image, not one of {SUPPORTED_SOFT_TOKENS:?}"
+    );
+    prepare_image(
+        encoded,
+        tower.patch_size,
+        max_soft_tokens,
+        tower.pooling_kernel_size,
+    )
+    .map_err(|e| client(format!("image cannot be read: {e}")))
+}
+
 /// Largest aspect-ratio-preserving size that fits the patch budget and is
 /// divisible by `pooling_kernel_size · patch_size` on both sides.
 ///
@@ -1049,6 +1076,34 @@ pub(crate) mod tests {
             "rms_norm_eps": 1e-6, "rope_parameters": {"rope_theta": 100.0}, "standardize": true,
         }))
         .unwrap()
+    }
+
+    /// A file that is no image, and an image sent to a server that loaded no tower, are the
+    /// client's to fix: a 400, not a 5xx an SDK retries.
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    fn an_image_the_server_cannot_take_is_the_clients_error() {
+        let _guard = LIMIT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tiny_config(16);
+        let refused = |tower, bytes: &[u8]| -> String {
+            let Err(error) = super::prepare_for(tower, 280, bytes) else {
+                panic!("the image was taken");
+            };
+            error
+                .downcast_ref::<crate::chat_io::UnsupportedRequest>()
+                .expect("a client error, not a server one")
+                .0
+                .clone()
+        };
+        assert!(refused(None, &png(96, 96)).contains("LUMEN_VISION=1"));
+        assert!(refused(Some(&config), b"not an image").contains("image cannot be read"));
+        let image = super::prepare_for(Some(&config), 280, &png(96, 96)).unwrap();
+        assert!(image.num_soft_tokens > 0);
+        // The budget comes from the checkpoint, not from the request.
+        let Err(error) = super::prepare_for(Some(&config), 100, &png(96, 96)) else {
+            panic!("a budget with no patch grid was taken");
+        };
+        assert!(!error.is::<crate::chat_io::UnsupportedRequest>(), "{error}");
     }
 
     /// The server loads the model on one thread and encodes images on another. MLX streams are

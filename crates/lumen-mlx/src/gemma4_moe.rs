@@ -3786,6 +3786,16 @@ pub(crate) mod imp {
             })
         }
 
+        /// This model with `tower` for its images.
+        #[cfg(test)]
+        pub(crate) fn with_tower(
+            mut self,
+            tower: crate::gemma4_vision::NativeGemma4VisionTower,
+        ) -> Self {
+            self.vision = Some(tower);
+            self
+        }
+
         /// Reads the weights into memory on this thread, which has to be the one that loaded the
         /// model: [`Self::load`] leaves them lazy, a lazy array carries the stream of the thread
         /// that made it, and the server runs the model on another ("There is no Stream(cpu, 0) in
@@ -6578,20 +6588,14 @@ pub(crate) mod imp {
         ///
         /// [`PreparedImage`]: crate::gemma4_vision::PreparedImage
         pub fn prepare_image(&self, encoded: &[u8]) -> Result<crate::gemma4_vision::PreparedImage> {
-            let vision = self.vision.as_ref().ok_or_else(|| {
-                anyhow!("image input requires LUMEN_VISION=1 and a vision-capable checkpoint")
-            })?;
-            let vcfg = vision.config();
             let budget = crate::gemma4_vision::imp::soft_token_budget_override()
                 .or(self.config.vision_soft_tokens_per_image)
                 .unwrap_or(280);
-            crate::gemma4_vision::prepare_image(
-                encoded,
-                vcfg.patch_size,
+            crate::gemma4_vision::prepare_for(
+                self.vision.as_ref().map(|tower| tower.config()),
                 budget,
-                vcfg.pooling_kernel_size,
+                encoded,
             )
-            .map_err(|e| anyhow!("image preprocessing failed: {e}"))
         }
 
         /// Run the tower on an already-prepared image, returning
@@ -6616,41 +6620,13 @@ pub(crate) mod imp {
             Ok(soft)
         }
 
-        /// Forward with image inputs spliced in.
-        ///
-        /// `input_ids` must already contain one run of `image_token_id` per
-        /// image, of exactly `prepared[i].num_soft_tokens` length (the caller
-        /// builds this while rendering the chat template). Each run's embedding
-        /// rows are replaced wholesale by that image's soft tokens.
-        ///
-        /// Ordering matters: upstream scales the *text* embeddings by
-        /// `sqrt(hidden_size)` and then `masked_scatter`s the **unscaled** image
-        /// features over them, so the splice happens after the scale, not
-        /// before.
-        pub fn forward_with_images(
-            &self,
-            input_ids: &[u32],
-            images: &[crate::gemma4_vision::PreparedImage],
-            cache: &mut NativeGemma4PromptCache,
-            slice_last_token: bool,
-        ) -> Result<Array> {
-            if images.is_empty() {
-                let ids = Array::from_slice(input_ids, &[1, input_ids.len() as i32]);
-                return self.forward_array_impl(&ids, cache, slice_last_token);
-            }
-            let (runs, soft_tokens) = self.encode_images_for_prompt(input_ids, images)?;
-            let ids = Array::from_slice(input_ids, &[1, input_ids.len() as i32]);
-            self.forward_array_impl_with_soft(&ids, cache, slice_last_token, 0, &runs, &soft_tokens)
-        }
-
         /// Locate each image's placeholder run in `prompt_ids` and encode the
         /// matching image, checking the two agree on length.
         ///
-        /// Split out from [`Self::forward_with_images`] because chunked prefill
-        /// has to encode every image **once**, before the chunk loop starts,
-        /// and then splice slices of the result into whichever chunks the runs
-        /// land in. Returns prompt-global runs paired with `[len_i, hidden]`
-        /// soft tokens, ready for [`Self::forward_last_token_with_soft`].
+        /// A chunked prefill encodes every image **once**, before the chunk loop
+        /// starts, and then splices slices of the result into whichever chunks
+        /// the runs land in. Returns prompt-global runs paired with `[len_i,
+        /// hidden]` soft tokens, ready for [`Self::forward_last_token_with_soft`].
         pub fn encode_images_for_prompt(
             &self,
             prompt_ids: &[u32],
@@ -6787,17 +6763,30 @@ pub(crate) mod imp {
             cache: &mut NativeGemma4PromptCache,
             grid: crate::prefill_budget::PrefillGrid,
         ) -> Result<Array> {
+            self.prefill_pieces(input_ids, cache, grid, &[], &[])
+        }
+
+        /// [`Self::forward_last_token_chunked_by`] over a prompt with images: `runs` and `soft`
+        /// from [`Self::encode_images_for_prompt`] over these `input_ids`, both empty for text.
+        fn prefill_pieces(
+            &self,
+            input_ids: &[u32],
+            cache: &mut NativeGemma4PromptCache,
+            grid: crate::prefill_budget::PrefillGrid,
+            runs: &[(usize, usize)],
+            soft: &[Array],
+        ) -> Result<Array> {
             if input_ids.is_empty() {
                 return Err(anyhow!("forward_last_token_chunked: empty input_ids"));
             }
             let report = prefill_chunk_log::get();
             let base = cache.offset();
             let mut from = 0;
-            let pieces: Vec<&[u32]> = grid
+            let pieces: Vec<(usize, &[u32])> = grid
                 .pieces(base, base + input_ids.len())
                 .into_iter()
                 .map(|end| {
-                    let piece = &input_ids[from..end - base];
+                    let piece = (from, &input_ids[from..end - base]);
                     from = end - base;
                     piece
                 })
@@ -6805,9 +6794,13 @@ pub(crate) mod imp {
             let n_chunks = pieces.len();
             let mut chunks = pieces.into_iter().enumerate().peekable();
             loop {
-                let (idx, ids) = chunks.next().expect("non-empty input yields a chunk");
+                let (idx, (start, ids)) = chunks.next().expect("non-empty input yields a chunk");
                 let t0 = report.then(Instant::now);
-                let logits = self.forward_last_token(ids, cache)?;
+                let logits = if runs.is_empty() {
+                    self.forward_last_token(ids, cache)?
+                } else {
+                    self.forward_last_token_with_soft(ids, cache, start, runs, soft)?
+                };
                 let is_last = chunks.peek().is_none();
                 if !is_last || report {
                     logits.eval().context("prefill chunk eval")?;
@@ -7270,11 +7263,11 @@ pub(crate) mod imp {
                 self.forward_last_token_chunked(prompt_ids, cache)
                     .context("generate: prefill forward_last_token")?
             } else {
-                // Image prefill still slices to the last token; the only
-                // difference is that the placeholder rows carry vision
-                // features instead of `<|image|>` embeddings.
-                self.forward_with_images(prompt_ids, images, cache, true)
-                    .context("generate: prefill forward_with_images")?
+                // The same pieces; the placeholder rows carry vision features
+                // instead of `<|image|>` embeddings.
+                let (runs, soft) = self.encode_images_for_prompt(prompt_ids, images)?;
+                self.prefill_pieces(prompt_ids, cache, self.prefill_grid(), &runs, &soft)
+                    .context("generate: prefill with images")?
             };
             // Lazy argmax — schedule async eval so the GPU starts work while
             // we queue up the first decode step's graph.

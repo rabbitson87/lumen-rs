@@ -267,9 +267,8 @@ mod window_tests {
             .collect()
     }
 
-    /// Single-pass prefill: the window is the whole prompt, so every run maps
-    /// onto itself. This is the path the non-streaming code takes and it must
-    /// stay exactly what it was before windowing existed.
+    /// A prompt that fits one piece: the window is the whole prompt, so every
+    /// run maps onto itself.
     #[test]
     fn whole_prompt_window_maps_runs_onto_themselves() {
         let runs = [(4usize, 280usize), (300, 280)];

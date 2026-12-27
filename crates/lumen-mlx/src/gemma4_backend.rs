@@ -4411,6 +4411,7 @@ pub(crate) mod imp {
         // ───── the disk tier on a tiny random Gemma 4 (no checkpoint needed) ─────
 
         const TINY_VOCAB: u32 = 512;
+        const TINY_IMAGE: u32 = 511;
 
         /// A Gemma 4 small enough to build in a test, with the shape of 26B-A4B: two sliding
         /// layers (window 8, so short prompts rotate the ring) and one full layer with
@@ -4431,6 +4432,7 @@ pub(crate) mod imp {
                 "architectures": ["Gemma4ForConditionalGeneration"],
                 "model_type": "gemma4",
                 "eos_token_id": [1],
+                "image_token_id": TINY_IMAGE,
                 "quantization": {"group_size": 32, "bits": 4, "mode": "affine"},
                 "text_config": {
                     "model_type": "gemma4_text",
@@ -4537,6 +4539,12 @@ pub(crate) mod imp {
             (dir, model)
         }
 
+        /// Every byte of the state `cache` holds.
+        fn state_of(cache: &NativeGemma4PromptCache) -> Vec<Vec<u8>> {
+            let (_, records) = cache.to_disk_records().unwrap();
+            records.into_iter().map(|r| r.data).collect()
+        }
+
         /// The server loads the model on one thread and runs it on another. MLX streams are per
         /// thread, so a weight `read_weights` leaves out fails the first request that needs it.
         #[test]
@@ -4562,6 +4570,71 @@ pub(crate) mod imp {
             let there = there.expect("an answer on another thread");
             assert_eq!(there.len(), 4);
             assert_eq!(there, answer(&model.into_inner()).unwrap());
+        }
+
+        /// A whole reply feeds a prompt with a picture in the pieces a streamed one does: one pass
+        /// over all of it needs an attention buffer that grows with the square of the prompt,
+        /// which the memory guard does not count.
+        #[test]
+        fn a_whole_reply_feeds_an_image_prompt_in_pieces() {
+            let (_weights, model) = tiny_gemma4();
+            let model = model.with_tower(crate::gemma4_vision::tests::tiny_tower(128));
+            let image = [crate::gemma4_vision::tests::tiny_image()];
+            let after = |text: &[u32]| {
+                let mut cache = model.make_cache();
+                if !text.is_empty() {
+                    let logits = model.forward_last_token(text, &mut cache).unwrap();
+                    logits.eval().unwrap();
+                }
+                cache
+            };
+            // Into an empty cache, and after text the cache holds already: the picture's place is
+            // counted from the start of the prompt, not of the conversation.
+            for text in [&[][..], &[7; 100]] {
+                let cut = 2048;
+                // The picture's four rows lie on both sides of the cut.
+                let prompt: Vec<u32> = (0..cut + 60)
+                    .map(|i| match i {
+                        _ if (cut - 2..cut + 2).contains(&i) => TINY_IMAGE,
+                        _ => (i as u32 * 37 + 11) % TINY_IMAGE,
+                    })
+                    .collect();
+                let (runs, soft) = model.encode_images_for_prompt(&prompt, &image).unwrap();
+                assert_eq!(runs, [(cut - 2, 4)]);
+                let streamed = |cuts: &[usize]| {
+                    let mut cache = after(text);
+                    let mut start = 0;
+                    for &end in cuts {
+                        model
+                            .forward_last_token_with_soft(
+                                &prompt[start..end],
+                                &mut cache,
+                                start,
+                                &runs,
+                                &soft,
+                            )
+                            .and_then(|logits| Ok(logits.eval()?))
+                            .unwrap();
+                        start = end;
+                    }
+                    state_of(&cache)
+                };
+
+                let mut cache = after(text);
+                let one = GenerateConfig {
+                    max_new_tokens: 1,
+                    stop_on_eos: false,
+                    sampling: None,
+                };
+                model
+                    .generate_with_cache_and_images(&prompt, &image, &one, Some(&mut cache))
+                    .unwrap();
+                assert_eq!(cache.offset(), text.len() + prompt.len());
+                let whole = state_of(&cache);
+                assert!(whole == streamed(&[cut, prompt.len()]));
+                // One pass leaves another state, so the line above tells the two apart.
+                assert!(whole != streamed(&[prompt.len()]));
+            }
         }
 
         /// What a prompt comes to after its prime: the state at the boundary, the logits of the

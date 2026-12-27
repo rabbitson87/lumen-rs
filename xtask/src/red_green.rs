@@ -8260,6 +8260,19 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "gemma4-image-prompt-is-prefilled-in-one-pass",
+        symptom: "a whole reply to a long prompt with an image fed the prompt to Gemma 4 in one pass, where the streamed reply and every prompt of text go in pieces: a peak the memory guard does not count, and an answer that could differ from the streamed one",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "                self.prefill_pieces(prompt_ids, cache, self.prefill_grid(), &runs, &soft)",
+            replace: "                self.forward_last_token_with_soft(prompt_ids, cache, 0, &runs, &soft) // defect: one pass",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::tests::a_whole_reply_feeds_an_image_prompt_in_pieces",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "qwen35-weights-are-read-on-the-serving-thread",
         symptom: "a Qwen 3.5, 3.6 or 3.8 server started without the warm-up (`SKIP_WARMUP`, a setting of the app) answered every request with HTTP 500 \"There is no Stream(cpu, 0) in current thread\": the weights were left lazy at load, and only the warm-up read them on the loading thread",
         revert: &[Mutation {
@@ -8321,6 +8334,45 @@ static DEFECTS: &[Defect] = &[
         }],
         guards: &[mlx(
             "read_weights_tests::an_embedding_model_answers_on_a_thread_that_did_not_load_it",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-image-place-counted-from-the-conversation",
+        symptom: "a prompt with an image fed into a cache that already held text put the image's rows that many tokens too early, or left them out: the pieces were placed by the conversation, the image by the prompt",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "                    let piece = (from, &input_ids[from..end - base]);",
+            replace: "                    let piece = (base + from, &input_ids[from..end - base]); // defect",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::tests::a_whole_reply_feeds_an_image_prompt_in_pieces",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-unreadable-image-is-a-server-error",
+        symptom: "bytes that were not an image came back from Gemma 4 as HTTP 500 \"image preprocessing failed\", which an SDK retries, instead of the client's 400",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_vision.rs",
+            find: ".map_err(|e| client(format!(\"image cannot be read: {e}\")))",
+            replace: ".map_err(|e| anyhow::anyhow!(e)) // defect: the client's file is a server error",
+        }],
+        guards: &[mlx(
+            "gemma4_vision::tests::an_image_the_server_cannot_take_is_the_clients_error",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-image-without-a-tower-is-a-server-error",
+        symptom: "an image sent to a Gemma 4 server started without `LUMEN_VISION=1` was refused with HTTP 500, which an SDK retries, instead of a 400 that names the flag",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_vision.rs",
+            find: "client(\"image input requires LUMEN_VISION=1 and a checkpoint with a vision tower\".into())",
+            replace: "anyhow::anyhow!(\"image input requires LUMEN_VISION=1 and a checkpoint with a vision tower\") // defect: a 5xx",
+        }],
+        guards: &[mlx(
+            "gemma4_vision::tests::an_image_the_server_cannot_take_is_the_clients_error",
         )],
         ..PLAIN
     },
