@@ -1,7 +1,13 @@
 name: Release
 
-# Triggered by pushing a tag matching `v*` (e.g. `v0.2.0`). Builds the
-# aarch64-apple-darwin bundle (MLX is Apple-Silicon-only — mlx-sys's
+# The backup way to cut a release, started by hand. Releases are built and
+# uploaded from a maintainer's Mac (crates/lumen-app/docs/release.md): hosted
+# macOS runners were often not to be had, and a tag that also started this job
+# would leave a second draft. To use it, run it on the pushed tag:
+#
+#   gh workflow run release.yml --ref v0.2.0
+#
+# Builds the aarch64-apple-darwin bundle (MLX is Apple-Silicon-only — mlx-sys's
 # CMakeLists.txt refuses x86_64 outright, so an Intel matrix entry can't
 # succeed), signs the `.app.tar.gz` updater bundle with the Ed25519 key
 # stored in the `TAURI_SIGNING_PRIVATE_KEY` secret, and uploads the
@@ -17,11 +23,8 @@ name: Release
 # how to generate the signing keypair + register the secrets on the repo.
 
 on:
-  push:
-    tags:
-      - 'v*'
-  # Manual dispatch for trial runs without a tag (uploads to a draft
-  # release named `vTEST-<sha>`). Useful when iterating on this workflow.
+  # On a branch instead of a tag it is a trial run: it uploads to a draft
+  # release named `vTEST-<sha>`. Useful when iterating on this workflow.
   workflow_dispatch:
 
 # tauri-action creates a draft GitHub Release + uploads bundle artifacts,
@@ -185,10 +188,10 @@ jobs:
           # No Apple credentials reach the build: the bundle is signed ad-hoc.
         with:
           projectPath: crates/lumen-app
-          # Tag push → use the pushed tag (e.g. v0.2.0). Manual dispatch →
-          # vTEST-<sha-7> so dry-runs don't collide with real releases.
-          tagName: ${{ github.event_name == 'push' && github.ref_name || format('vTEST-{0}', github.sha) }}
-          releaseName: ${{ github.event_name == 'push' && format('Lumen {0}', github.ref_name) || format('Lumen vTEST-{0} (dry-run)', github.sha) }}
+          # Run on a tag → use that tag (e.g. v0.2.0). Run on a branch →
+          # vTEST-<sha> so dry-runs don't collide with real releases.
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || format('vTEST-{0}', github.sha) }}
+          releaseName: ${{ github.ref_type == 'tag' && format('Lumen {0}', github.ref_name) || format('Lumen vTEST-{0} (dry-run)', github.sha) }}
           releaseDraft: true
           prerelease: false
           # `--config` injects the sidecar binding and its kernel library so the
