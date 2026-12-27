@@ -789,6 +789,11 @@ mod imp {
             Ok(outputs.try_into().ok())
         }
 
+        /// The tensors it holds.
+        pub(crate) fn arrays(&self) -> impl Iterator<Item = &Array> {
+            [&self.weight, &self.scales].into_iter().chain(&self.biases)
+        }
+
         /// The tensors and parameters the decode kernels read.
         fn weights(&self) -> crate::native_qmv::Weights<'_> {
             crate::native_qmv::Weights {
@@ -848,6 +853,58 @@ mod imp {
         Full(FullAttnLayerWeights),
     }
 
+    impl AttnLayerWeights {
+        /// Adds every array of the layer to `out`. The patterns name each field, so a new weight
+        /// does not compile until it is listed here.
+        fn arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+            match self {
+                Self::Linear(LinearAttnLayerWeights {
+                    input_layernorm,
+                    post_attention_layernorm,
+                    in_proj_qkv,
+                    in_proj_z,
+                    in_proj_b,
+                    in_proj_a,
+                    conv1d_weight,
+                    a_log,
+                    dt_bias,
+                    norm_weight,
+                    out_proj,
+                }) => {
+                    let linears = [in_proj_qkv, in_proj_z, in_proj_b, in_proj_a, out_proj];
+                    out.extend(linears.into_iter().flat_map(|l| l.arrays()));
+                    out.extend([
+                        input_layernorm,
+                        post_attention_layernorm,
+                        conv1d_weight,
+                        a_log,
+                        dt_bias,
+                        norm_weight,
+                    ]);
+                }
+                Self::Full(FullAttnLayerWeights {
+                    input_layernorm,
+                    post_attention_layernorm,
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    o_proj,
+                    q_norm_weight,
+                    k_norm_weight,
+                }) => {
+                    let linears = [q_proj, k_proj, v_proj, o_proj];
+                    out.extend(linears.into_iter().flat_map(|l| l.arrays()));
+                    out.extend([
+                        input_layernorm,
+                        post_attention_layernorm,
+                        q_norm_weight,
+                        k_norm_weight,
+                    ]);
+                }
+            }
+        }
+    }
+
     /// One stacked set of routed-expert tensors (`[E, out, ..]`), owned.
     pub struct ExpertTensors {
         pub weight: Array,
@@ -857,6 +914,10 @@ mod imp {
     }
 
     impl ExpertTensors {
+        fn arrays(&self) -> impl Iterator<Item = &Array> {
+            [&self.weight, &self.scales].into_iter().chain(&self.biases)
+        }
+
         fn view(&self) -> SwitchExpertWeights<'_> {
             SwitchExpertWeights {
                 weight: &self.weight,
@@ -926,6 +987,61 @@ mod imp {
     }
 
     impl ResolvedMoeWeights {
+        /// Adds the block's arrays to `out`, the routed experts' only if `with_experts`. The
+        /// pattern names each field, so a new weight does not compile until it is listed here.
+        fn arrays<'a>(&'a self, with_experts: bool, out: &mut Vec<&'a Array>) {
+            let Self {
+                gate_w,
+                gate_s,
+                gate_b,
+                gate_gs: _,
+                gate_bits: _,
+                sw_gate_up,
+                sw_down_w,
+                sw_down_s,
+                sw_down_b,
+                sw_gs: _,
+                sw_bits: _,
+                sw_mode: _,
+                se_gate_w,
+                se_gate_s,
+                se_up_w,
+                se_up_s,
+                se_down_w,
+                se_down_s,
+                se_gate_b,
+                se_up_b,
+                se_down_b,
+                se_gs: _,
+                se_bits: _,
+                se_mode: _,
+                sg_w,
+                sg_s,
+                sg_b,
+                sg_gs: _,
+                sg_bits: _,
+                top_k: _,
+                norm_topk_prob: _,
+                decode_kernels_ready: _,
+                decode_views,
+            } = self;
+            out.extend([gate_w, gate_s, gate_b, sg_w, sg_s, sg_b]);
+            out.extend([se_gate_w, se_gate_s, se_up_w, se_up_s, se_down_w, se_down_s]);
+            out.extend([se_gate_b, se_up_b, se_down_b].into_iter().flatten());
+            if !with_experts {
+                return;
+            }
+            match sw_gate_up {
+                ResolvedGateUp::Split { gate, up } => {
+                    out.extend(gate.arrays().chain(up.arrays()));
+                }
+                ResolvedGateUp::Fused(gate_up) => out.extend(gate_up.arrays()),
+            }
+            out.extend([sw_down_w, sw_down_s]);
+            out.extend(sw_down_b);
+            out.extend(decode_views.iter().flat_map(ExpertViews::arrays));
+        }
+
         pub fn view(&self) -> MoeBlockWeights<'_> {
             MoeBlockWeights {
                 gate: GateProj::Affine(AffineGateWeights {
@@ -1018,6 +1134,24 @@ mod imp {
         pub up_proj: Option<ResolvedLinear>,
         pub gate_up_proj: Option<ResolvedLinear>,
         pub down_proj: ResolvedLinear,
+    }
+
+    impl MlpWeights {
+        /// Adds the block's arrays to `out`, the routed experts' only if `with_experts`.
+        fn arrays<'a>(&'a self, with_experts: bool, out: &mut Vec<&'a Array>) {
+            match self {
+                Self::Moe(moe) => moe.arrays(with_experts, out),
+                Self::Dense(DenseMlpWeights {
+                    gate_proj,
+                    up_proj,
+                    gate_up_proj,
+                    down_proj,
+                }) => {
+                    let gate_up = [gate_proj, up_proj, gate_up_proj].into_iter().flatten();
+                    out.extend(gate_up.chain([down_proj]).flat_map(|l| l.arrays()));
+                }
+            }
+        }
     }
 
     /// Resolve `(group_size, bits, mode)` for a quantized layer. A per-tensor
@@ -1754,6 +1888,25 @@ mod imp {
     }
 
     impl LinearAttnConstants {
+        fn arrays(&self) -> [&Array; 6] {
+            let Self {
+                ones_w_dn,
+                scale_q,
+                scale_k,
+                scaled_w_q_dn,
+                scaled_w_k_dn,
+                keep_indices_decode,
+            } = self;
+            [
+                ones_w_dn,
+                scale_q,
+                scale_k,
+                scaled_w_q_dn,
+                scaled_w_k_dn,
+                keep_indices_decode,
+            ]
+        }
+
         fn from_config(cfg: &NativeTextConfig) -> Result<Self> {
             let dn = cfg.linear_key_head_dim as i32;
             let kernel_size = cfg.linear_conv_kernel_dim as i32;
@@ -2405,9 +2558,10 @@ mod imp {
                             vcfg,
                         )
                         .context("load Qwen 3.6 vision tower")?;
-                        // Read on the loading thread, as the trunk is: a lazy weight carries the
-                        // loader's CPU stream, which the thread that serves a request does not have
-                        // ("There is no Stream(cpu, 0) in current thread" on the first image).
+                        // Read on the loading thread: a lazy weight carries the loader's CPU
+                        // stream, which the thread that serves a request does not have ("There is
+                        // no Stream(cpu, 0) in current thread" on the first image). The trunk's
+                        // are read at the end of the start-up, by the warm-up or `read_weights`.
                         mlx_rs::transforms::eval(tower.weights())
                             .context("read the Qwen 3.6 vision tower")?;
                         Some(tower)
@@ -2540,6 +2694,45 @@ mod imp {
                 lm_head,
                 const_rope_freqs,
             })
+        }
+
+        /// Reads the weights into memory on this thread, which has to be the one that loaded the
+        /// model: [`Self::load`] leaves them lazy, a lazy array carries the stream of the thread
+        /// that made it, and the server runs the model on another ("There is no Stream(cpu, 0) in
+        /// current thread"). Not part of `load`, because MLX's wired limit has to be set by then:
+        /// without it macOS takes the pages of a large model back while they are read.
+        pub fn read_weights(&self) -> Result<()> {
+            for batch in self.weights_to_read().chunks(256) {
+                mlx_rs::transforms::eval(batch.iter().copied())
+                    .context("read the Qwen 3.5 weights")?;
+            }
+            Ok(())
+        }
+
+        /// Every array the forward pass holds on to, the draft head's included, but the image
+        /// tower's, which `load` reads, and the routed experts' when they are served from SSD: the
+        /// slot pool reads those off the shards itself, and here they would fill the memory it is
+        /// there to save. An array added to this struct belongs here too; the compiler asks for it
+        /// only inside the layers and the draft head.
+        pub(crate) fn weights_to_read(&self) -> Vec<&Array> {
+            let mut out = vec![
+                &self.embed_weight,
+                &self.embed_scales,
+                &self.final_norm_weight,
+                &self.const_rope_freqs,
+            ];
+            out.extend(&self.embed_biases);
+            out.extend(self.linear_attn_constants.arrays());
+            let heads = [&self.lm_head, &self.mtp_draft_lm_head];
+            out.extend(heads.into_iter().flatten().flat_map(|l| l.arrays()));
+            for layer in &self.layer_weights {
+                layer.attn.arrays(&mut out);
+                layer.mlp.arrays(self.offload.is_none(), &mut out);
+            }
+            if let Some(block) = &self.mtp {
+                block.arrays(&mut out);
+            }
+            out
         }
 
         pub fn config(&self) -> &NativeModelConfig {

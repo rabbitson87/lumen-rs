@@ -8219,6 +8219,164 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "gemma4-image-tower-is-read-on-the-serving-thread",
+        symptom: "every image sent to a Gemma 4 server came back as HTTP 500 \"There is no Stream(cpu, 0) in current thread\": the tower's weights were left lazy at load, and their read is bound to the loading thread while the engine encodes on its own",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_vision.rs",
+            find: "            mlx_rs::transforms::eval(tower.weights()).context(\"read the Gemma 4 vision tower\")?;",
+            replace: "            // defect: the tower stays lazy",
+        }],
+        guards: &[mlx(
+            "gemma4_vision::tests::the_tower_encodes_on_a_thread_that_did_not_load_it",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-weights-are-read-on-the-serving-thread",
+        symptom: "a Gemma 4 server started without the warm-up (`SKIP_WARMUP`, a setting of the app) answered every request, text or image, with HTTP 500 \"There is no Stream(cpu, 0) in current thread\": the weights were left lazy at load, and only the warm-up read them on the loading thread",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "            for batch in self.weights().chunks(256) {",
+            replace: "            for batch in self.weights()[..0].chunks(256) { // defect: the trunk stays lazy",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::tests::the_model_answers_on_a_thread_that_did_not_load_it",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-start-without-warmup-reads-no-weights",
+        symptom: "the same failure from the engine's side: a start that skips the warm-up has to read the weights itself before it hands the model to the serving thread",
+        revert: &[Mutation {
+            path: "crates/lumen-server/src/engine.rs",
+            find: "        backend.read_weights()\n    }\n\n    /// Run warmup",
+            replace: "        let _ = backend; // defect: only the warm-up reads the weights\n        Ok(())\n    }\n\n    /// Run warmup",
+        }],
+        guards: &[srv_checkpoint(
+            "engine::start_without_warmup::the_model_answers_on_another_thread",
+        )],
+        needs_checkpoint: true,
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-image-prompt-is-prefilled-in-one-pass",
+        symptom: "a whole reply to a long prompt with an image fed the prompt to Gemma 4 in one pass, where the streamed reply and every prompt of text go in pieces: a peak the memory guard does not count, and an answer that could differ from the streamed one",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "                self.prefill_pieces(prompt_ids, cache, self.prefill_grid(), &runs, &soft)",
+            replace: "                self.forward_last_token_with_soft(prompt_ids, cache, 0, &runs, &soft) // defect: one pass",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::tests::a_whole_reply_feeds_an_image_prompt_in_pieces",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen35-weights-are-read-on-the-serving-thread",
+        symptom: "a Qwen 3.5, 3.6 or 3.8 server started without the warm-up (`SKIP_WARMUP`, a setting of the app) answered every request with HTTP 500 \"There is no Stream(cpu, 0) in current thread\": the weights were left lazy at load, and only the warm-up read them on the loading thread",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen3_5_moe.rs",
+            find: "            for batch in self.weights_to_read().chunks(256) {",
+            replace: "            for batch in self.weights_to_read()[..0].chunks(256) { // defect: the trunk stays lazy",
+        }],
+        guards: &[mlx(
+            "read_weights_tests::a_qwen35_answers_on_a_thread_that_did_not_load_it",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen35-draft-head-is-read-on-the-serving-thread",
+        symptom: "the same failure in the draft head alone: a Qwen 3.8 started without the warm-up stopped at \"mtp prime: evaluate\"",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen3_5_moe.rs",
+            find: "                block.arrays(&mut out);",
+            replace: "                let _ = block; // defect: the head stays lazy",
+        }],
+        guards: &[mlx(
+            "read_weights_tests::a_qwen35_answers_on_a_thread_that_did_not_load_it",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen35-draft-model-is-read-on-the-serving-thread",
+        symptom: "the same failure in the separate draft model (`LUMEN_MLX_DRAFT_MODEL`), which the backend loads beside its own",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "            .chain(self.draft.as_ref().map(|d| &d.runner))",
+            replace: "            .chain(self.draft.as_ref().map(|d| &d.runner).filter(|_| false)) // defect",
+        }],
+        guards: &[mlx(
+            "read_weights_tests::a_qwen35_answers_on_a_thread_that_did_not_load_it",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen35-experts-on-disk-are-read-into-memory",
+        symptom: "reading the weights at the start would also read the routed experts a Qwen MoE serves from disk (`LUMEN_MOE_EXPERT_CACHE_GB`), some 17 GB the pool is there to keep out of memory",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen3_5_moe.rs",
+            find: "                layer.mlp.arrays(self.offload.is_none(), &mut out);",
+            replace: "                layer.mlp.arrays(true, &mut out); // defect: the pool's experts too",
+        }],
+        guards: &[mlx(
+            "read_weights_tests::experts_served_from_disk_are_not_read",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "embedding-weights-are-read-on-the-serving-thread",
+        symptom: "every /v1/embeddings request came back as HTTP 500 \"embedding service dropped reply\": the embedding model's weights were left lazy at load, its service runs on its own thread, and it has no warm-up that would have read them",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/embedding.rs",
+            find: "            mlx_rs::transforms::eval(all.values()).context(\"read the embedding weights\")?;",
+            replace: "            // defect: the weights stay lazy",
+        }],
+        guards: &[mlx(
+            "read_weights_tests::an_embedding_model_answers_on_a_thread_that_did_not_load_it",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-image-place-counted-from-the-conversation",
+        symptom: "a prompt with an image fed into a cache that already held text put the image's rows that many tokens too early, or left them out: the pieces were placed by the conversation, the image by the prompt",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_moe.rs",
+            find: "                    let piece = (from, &input_ids[from..end - base]);",
+            replace: "                    let piece = (base + from, &input_ids[from..end - base]); // defect",
+        }],
+        guards: &[mlx(
+            "gemma4_backend::imp::tests::a_whole_reply_feeds_an_image_prompt_in_pieces",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-unreadable-image-is-a-server-error",
+        symptom: "bytes that were not an image came back from Gemma 4 as HTTP 500 \"image preprocessing failed\", which an SDK retries, instead of the client's 400",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_vision.rs",
+            find: ".map_err(|e| client(format!(\"image cannot be read: {e}\")))",
+            replace: ".map_err(|e| anyhow::anyhow!(e)) // defect: the client's file is a server error",
+        }],
+        guards: &[mlx(
+            "gemma4_vision::tests::an_image_the_server_cannot_take_is_the_clients_error",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma4-image-without-a-tower-is-a-server-error",
+        symptom: "an image sent to a Gemma 4 server started without `LUMEN_VISION=1` was refused with HTTP 500, which an SDK retries, instead of a 400 that names the flag",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/gemma4_vision.rs",
+            find: "client(\"image input requires LUMEN_VISION=1 and a checkpoint with a vision tower\".into())",
+            replace: "anyhow::anyhow!(\"image input requires LUMEN_VISION=1 and a checkpoint with a vision tower\") // defect: a 5xx",
+        }],
+        guards: &[mlx(
+            "gemma4_vision::tests::an_image_the_server_cannot_take_is_the_clients_error",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "qwen4-image-without-a-tower-is-a-server-error",
         symptom: "an image sent to a server started without `LUMEN_VISION=1` was refused with HTTP 500, which an SDK retries, instead of a 400 that names the flag",
         revert: &[Mutation {

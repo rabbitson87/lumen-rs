@@ -2763,6 +2763,72 @@ pub(crate) mod imp {
         pub layer_scalar: Array,
     }
 
+    impl ResolvedGemma4LayerWeights {
+        /// Adds every array of the layer to `out`. The patterns name each field, so a new weight
+        /// does not compile until it is listed here.
+        fn arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
+            let Self {
+                kind: _,
+                attn,
+                dense_mlp,
+                router,
+                experts,
+                input_layernorm,
+                post_attention_layernorm,
+                pre_feedforward_layernorm,
+                pre_feedforward_layernorm_2,
+                post_feedforward_layernorm,
+                post_feedforward_layernorm_1,
+                post_feedforward_layernorm_2,
+                layer_scalar,
+            } = self;
+            let ResolvedGemma4AttnWeights {
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                q_norm,
+                k_norm,
+            } = attn;
+            let ResolvedGemma4RouterWeights {
+                proj,
+                scale,
+                scaled_weight,
+                per_expert_scale,
+            } = router;
+            let ResolvedGemma4DenseMlpWeights {
+                gate_proj,
+                up_proj,
+                down_proj,
+            } = dense_mlp;
+            let mlp = [gate_proj, up_proj, down_proj];
+            let ResolvedGemma4ExpertsWeights {
+                gate_proj,
+                up_proj,
+                down_proj,
+            } = experts;
+            let experts = [gate_proj, up_proj, down_proj];
+            let linears = [q_proj, k_proj, o_proj, proj].into_iter().chain(v_proj);
+            let linears = linears.chain(mlp).chain(experts);
+            out.extend(linears.flat_map(|l| l.arrays()));
+            out.extend([
+                q_norm,
+                k_norm,
+                scale,
+                scaled_weight,
+                per_expert_scale,
+                input_layernorm,
+                post_attention_layernorm,
+                pre_feedforward_layernorm,
+                pre_feedforward_layernorm_2,
+                post_feedforward_layernorm,
+                post_feedforward_layernorm_1,
+                post_feedforward_layernorm_2,
+                layer_scalar,
+            ]);
+        }
+    }
+
     /// `x[:, start..end, :]` for a `[B, L, H]` array. Expressed as a gather
     /// because mlx-rs exposes no axis-slice op; the cost is prefill-only.
     fn take_span(x: &Array, start: i32, end: i32) -> Result<Array> {
@@ -3718,6 +3784,59 @@ pub(crate) mod imp {
                 mtp_active: std::sync::atomic::AtomicBool::new(false),
                 vision,
             })
+        }
+
+        /// This model with `tower` for its images.
+        #[cfg(test)]
+        pub(crate) fn with_tower(
+            mut self,
+            tower: crate::gemma4_vision::NativeGemma4VisionTower,
+        ) -> Self {
+            self.vision = Some(tower);
+            self
+        }
+
+        /// Reads the weights into memory on this thread, which has to be the one that loaded the
+        /// model: [`Self::load`] leaves them lazy, a lazy array carries the stream of the thread
+        /// that made it, and the server runs the model on another ("There is no Stream(cpu, 0) in
+        /// current thread"). Not part of `load`, because MLX's wired limit has to be set by then:
+        /// without it macOS takes the pages of a model this size back while they are read
+        /// (measured on a 36 GB Mac: ready in 13 s instead of 8).
+        pub fn read_weights(&self) -> Result<()> {
+            for batch in self.weights().chunks(256) {
+                mlx_rs::transforms::eval(batch.iter().copied())
+                    .context("read the Gemma 4 weights")?;
+            }
+            Ok(())
+        }
+
+        /// Every array the forward pass holds on to, but for three that are read elsewhere or not
+        /// served: the image tower's (its own `load`), the 4-bit LM head's (its builder), and the
+        /// draft model's, which only the examples load. An array added to this struct belongs
+        /// here too; the compiler asks for it only inside the layers.
+        fn weights(&self) -> Vec<&Array> {
+            let mut out = vec![
+                &self.final_norm,
+                &self.const_ones_head_dim_sliding,
+                &self.const_ones_head_dim_full,
+                &self.const_embed_scale,
+                &self.const_softcap_inv,
+                &self.const_softcap,
+                &self.const_last_idx_one,
+                &self.const_rms_eps,
+                &self.const_lhs_gate_up,
+                &self.const_lhs_down,
+            ];
+            out.extend(&self.const_rope_base_log2);
+            out.extend(self.const_rope_freqs.iter().flatten());
+            match &self.embed_tokens {
+                EmbedTokensWeights::Quantized(linear) => out.extend(linear.arrays()),
+                EmbedTokensWeights::Bf16(table) => out.push(table),
+            }
+            for layer in &self.layers {
+                layer.arrays(&mut out);
+            }
+            out
         }
 
         /// Enable Multi-Token Prediction speculative decoding by loading the
@@ -6469,20 +6588,14 @@ pub(crate) mod imp {
         ///
         /// [`PreparedImage`]: crate::gemma4_vision::PreparedImage
         pub fn prepare_image(&self, encoded: &[u8]) -> Result<crate::gemma4_vision::PreparedImage> {
-            let vision = self.vision.as_ref().ok_or_else(|| {
-                anyhow!("image input requires LUMEN_VISION=1 and a vision-capable checkpoint")
-            })?;
-            let vcfg = vision.config();
             let budget = crate::gemma4_vision::imp::soft_token_budget_override()
                 .or(self.config.vision_soft_tokens_per_image)
                 .unwrap_or(280);
-            crate::gemma4_vision::prepare_image(
-                encoded,
-                vcfg.patch_size,
+            crate::gemma4_vision::prepare_for(
+                self.vision.as_ref().map(|tower| tower.config()),
                 budget,
-                vcfg.pooling_kernel_size,
+                encoded,
             )
-            .map_err(|e| anyhow!("image preprocessing failed: {e}"))
         }
 
         /// Run the tower on an already-prepared image, returning
@@ -6507,41 +6620,13 @@ pub(crate) mod imp {
             Ok(soft)
         }
 
-        /// Forward with image inputs spliced in.
-        ///
-        /// `input_ids` must already contain one run of `image_token_id` per
-        /// image, of exactly `prepared[i].num_soft_tokens` length (the caller
-        /// builds this while rendering the chat template). Each run's embedding
-        /// rows are replaced wholesale by that image's soft tokens.
-        ///
-        /// Ordering matters: upstream scales the *text* embeddings by
-        /// `sqrt(hidden_size)` and then `masked_scatter`s the **unscaled** image
-        /// features over them, so the splice happens after the scale, not
-        /// before.
-        pub fn forward_with_images(
-            &self,
-            input_ids: &[u32],
-            images: &[crate::gemma4_vision::PreparedImage],
-            cache: &mut NativeGemma4PromptCache,
-            slice_last_token: bool,
-        ) -> Result<Array> {
-            if images.is_empty() {
-                let ids = Array::from_slice(input_ids, &[1, input_ids.len() as i32]);
-                return self.forward_array_impl(&ids, cache, slice_last_token);
-            }
-            let (runs, soft_tokens) = self.encode_images_for_prompt(input_ids, images)?;
-            let ids = Array::from_slice(input_ids, &[1, input_ids.len() as i32]);
-            self.forward_array_impl_with_soft(&ids, cache, slice_last_token, 0, &runs, &soft_tokens)
-        }
-
         /// Locate each image's placeholder run in `prompt_ids` and encode the
         /// matching image, checking the two agree on length.
         ///
-        /// Split out from [`Self::forward_with_images`] because chunked prefill
-        /// has to encode every image **once**, before the chunk loop starts,
-        /// and then splice slices of the result into whichever chunks the runs
-        /// land in. Returns prompt-global runs paired with `[len_i, hidden]`
-        /// soft tokens, ready for [`Self::forward_last_token_with_soft`].
+        /// A chunked prefill encodes every image **once**, before the chunk loop
+        /// starts, and then splices slices of the result into whichever chunks
+        /// the runs land in. Returns prompt-global runs paired with `[len_i,
+        /// hidden]` soft tokens, ready for [`Self::forward_last_token_with_soft`].
         pub fn encode_images_for_prompt(
             &self,
             prompt_ids: &[u32],
@@ -6678,17 +6763,30 @@ pub(crate) mod imp {
             cache: &mut NativeGemma4PromptCache,
             grid: crate::prefill_budget::PrefillGrid,
         ) -> Result<Array> {
+            self.prefill_pieces(input_ids, cache, grid, &[], &[])
+        }
+
+        /// [`Self::forward_last_token_chunked_by`] over a prompt with images: `runs` and `soft`
+        /// from [`Self::encode_images_for_prompt`] over these `input_ids`, both empty for text.
+        fn prefill_pieces(
+            &self,
+            input_ids: &[u32],
+            cache: &mut NativeGemma4PromptCache,
+            grid: crate::prefill_budget::PrefillGrid,
+            runs: &[(usize, usize)],
+            soft: &[Array],
+        ) -> Result<Array> {
             if input_ids.is_empty() {
                 return Err(anyhow!("forward_last_token_chunked: empty input_ids"));
             }
             let report = prefill_chunk_log::get();
             let base = cache.offset();
             let mut from = 0;
-            let pieces: Vec<&[u32]> = grid
+            let pieces: Vec<(usize, &[u32])> = grid
                 .pieces(base, base + input_ids.len())
                 .into_iter()
                 .map(|end| {
-                    let piece = &input_ids[from..end - base];
+                    let piece = (from, &input_ids[from..end - base]);
                     from = end - base;
                     piece
                 })
@@ -6696,9 +6794,13 @@ pub(crate) mod imp {
             let n_chunks = pieces.len();
             let mut chunks = pieces.into_iter().enumerate().peekable();
             loop {
-                let (idx, ids) = chunks.next().expect("non-empty input yields a chunk");
+                let (idx, (start, ids)) = chunks.next().expect("non-empty input yields a chunk");
                 let t0 = report.then(Instant::now);
-                let logits = self.forward_last_token(ids, cache)?;
+                let logits = if runs.is_empty() {
+                    self.forward_last_token(ids, cache)?
+                } else {
+                    self.forward_last_token_with_soft(ids, cache, start, runs, soft)?
+                };
                 let is_last = chunks.peek().is_none();
                 if !is_last || report {
                     logits.eval().context("prefill chunk eval")?;
@@ -7161,11 +7263,11 @@ pub(crate) mod imp {
                 self.forward_last_token_chunked(prompt_ids, cache)
                     .context("generate: prefill forward_last_token")?
             } else {
-                // Image prefill still slices to the last token; the only
-                // difference is that the placeholder rows carry vision
-                // features instead of `<|image|>` embeddings.
-                self.forward_with_images(prompt_ids, images, cache, true)
-                    .context("generate: prefill forward_with_images")?
+                // The same pieces; the placeholder rows carry vision features
+                // instead of `<|image|>` embeddings.
+                let (runs, soft) = self.encode_images_for_prompt(prompt_ids, images)?;
+                self.prefill_pieces(prompt_ids, cache, self.prefill_grid(), &runs, &soft)
+                    .context("generate: prefill with images")?
             };
             // Lazy argmax — schedule async eval so the GPU starts work while
             // we queue up the first decode step's graph.

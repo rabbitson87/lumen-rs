@@ -451,7 +451,7 @@ async fn main() -> Result<(), SendableError> {
     let handle: Option<EngineHandle> = if let Some(mut engine) = engine {
         engine
             .warmup()
-            .map_err(|e| SendableError::from(format!("warmup failed: {e}")))?;
+            .map_err(|e| SendableError::from(format!("warmup failed: {e:#}")))?;
 
         // Channel-based engine: no Mutex, requests queue through a channel to
         // the engine's own thread (see `InferenceEngine::start` for why it is

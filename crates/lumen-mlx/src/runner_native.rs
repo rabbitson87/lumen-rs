@@ -1931,6 +1931,19 @@ mod imp {
         // Gating + opt-in lives in the upper engine (Phase 2 S4).
         // ─────────────────────────────────────────────────────────────────
 
+        /// A runner around a model loaded by the caller, with no disk tier.
+        #[cfg(test)]
+        pub(crate) fn with_model(model: NativeQwen3_5MoeModel) -> Self {
+            let mut runner = Self::new().expect("a runner");
+            runner.model = Some(model);
+            runner
+        }
+
+        /// See [`NativeQwen3_5MoeModel::read_weights`].
+        pub(crate) fn read_weights(&self) -> Result<()> {
+            self.model.as_ref().map_or(Ok(()), |m| m.read_weights())
+        }
+
         pub(crate) fn enable_mtp(&mut self, block: Qwen35MtpBlock) -> Result<()> {
             let model = self
                 .model

@@ -121,6 +121,10 @@ pub mod imp {
         /// Call this **before** `NativeGemma4Weights::sanitize()` strips the
         /// `vision_tower.*` / `embed_vision.*` entries, or from a bag loaded
         /// with vision retention enabled.
+        ///
+        /// Reads the weights into memory on this thread, the loading one: a lazy one carries
+        /// the loader's CPU stream, which the thread that serves a request does not have ("There
+        /// is no Stream(cpu, 0) in current thread" on every image).
         pub fn load(
             weights: &std::collections::HashMap<String, Array>,
             cfg: NativeGemma4VisionConfig,
@@ -260,7 +264,7 @@ pub mod imp {
                 .as_dtype(dtype)
                 .context("cast ones(head_dim)")?;
 
-            Ok(Self {
+            let tower = Self {
                 input_proj_t: take_t(
                     weights,
                     "vision_tower.patch_embedder.input_proj.weight",
@@ -282,7 +286,68 @@ pub mod imp {
                 },
                 cfg,
                 dtype,
-            })
+            };
+            mlx_rs::transforms::eval(tower.weights()).context("read the Gemma 4 vision tower")?;
+            Ok(tower)
+        }
+
+        /// Every array the forward pass holds on to.
+        fn weights(&self) -> Vec<&Array> {
+            // No `..`: a new array does not compile until it is in the list.
+            let Self {
+                cfg: _,
+                input_proj_t,
+                pos_table_x,
+                pos_table_y,
+                std_bias,
+                std_scale,
+                ones_head_dim,
+                layers,
+                projection,
+                dtype: _,
+            } = self;
+            let mut out = vec![
+                input_proj_t,
+                pos_table_x,
+                pos_table_y,
+                std_bias,
+                std_scale,
+                ones_head_dim,
+            ];
+            out.extend(projection.arrays());
+            for layer in layers {
+                let VisionLayer {
+                    input_layernorm,
+                    post_attention_layernorm,
+                    pre_feedforward_layernorm,
+                    post_feedforward_layernorm,
+                    q_proj_t,
+                    k_proj_t,
+                    v_proj_t,
+                    o_proj_t,
+                    q_norm,
+                    k_norm,
+                    gate_proj_t,
+                    up_proj_t,
+                    down_proj_t,
+                } = layer;
+                out.extend([
+                    input_layernorm,
+                    post_attention_layernorm,
+                    pre_feedforward_layernorm,
+                    post_feedforward_layernorm,
+                    q_proj_t,
+                    k_proj_t,
+                    v_proj_t,
+                    o_proj_t,
+                    q_norm,
+                    k_norm,
+                    gate_proj_t,
+                    up_proj_t,
+                    down_proj_t,
+                ]);
+            }
+            out
         }
 
         pub fn config(&self) -> &NativeGemma4VisionConfig {
@@ -758,6 +823,33 @@ pub fn prepare_image(
     })
 }
 
+/// `encoded` on the patch grid of `tower`, or the reason it cannot be. A missing tower and a file
+/// that is no image are the client's to fix, so each is a 400 and not a 5xx an SDK would retry (a
+/// streamed reply has sent its 200 by then and carries the error as an event). An image budget the
+/// tower has no grid for comes from the checkpoint's config, so that one stays a server error.
+#[cfg(feature = "mlx-native")]
+pub(crate) fn prepare_for(
+    tower: Option<&NativeGemma4VisionConfig>,
+    max_soft_tokens: usize,
+    encoded: &[u8],
+) -> anyhow::Result<PreparedImage> {
+    let client = |why: String| anyhow::Error::new(crate::chat_io::UnsupportedRequest(why));
+    let tower = tower.ok_or_else(|| {
+        client("image input requires LUMEN_VISION=1 and a checkpoint with a vision tower".into())
+    })?;
+    anyhow::ensure!(
+        SUPPORTED_SOFT_TOKENS.contains(&max_soft_tokens),
+        "the checkpoint asks for {max_soft_tokens} tokens per image, not one of {SUPPORTED_SOFT_TOKENS:?}"
+    );
+    prepare_image(
+        encoded,
+        tower.patch_size,
+        max_soft_tokens,
+        tower.pooling_kernel_size,
+    )
+    .map_err(|e| client(format!("image cannot be read: {e}")))
+}
+
 /// Largest aspect-ratio-preserving size that fits the patch budget and is
 /// divisible by `pooling_kernel_size · patch_size` on both sides.
 ///
@@ -795,7 +887,7 @@ pub fn aspect_ratio_preserving_size(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::aspect_ratio_preserving_size;
 
     #[test]
@@ -893,5 +985,150 @@ mod tests {
     #[test]
     fn garbage_bytes_are_an_error_not_a_panic() {
         assert!(super::prepare_image(b"not an image at all", 16, 280, 3).is_err());
+    }
+
+    /// A tower small enough to make up, for a text model of `hidden`, read from a file as a
+    /// checkpoint's is: one layer, 2x2 patches.
+    #[cfg(feature = "mlx-native")]
+    pub(crate) fn tiny_tower(hidden: i32) -> super::NativeGemma4VisionTower {
+        use crate::test_support::bf16_normal_std;
+        use mlx_rs::{Array, Dtype};
+        const H: i32 = 64;
+        let layer = "vision_tower.encoder.layers.0.";
+        let mut shapes = vec![
+            (
+                "vision_tower.patch_embedder.input_proj.weight".into(),
+                vec![H, 12],
+            ),
+            (
+                "vision_tower.patch_embedder.position_embedding_table".into(),
+                vec![2, 8, H],
+            ),
+            ("vision_tower.std_bias".into(), vec![H]),
+            ("vision_tower.std_scale".into(), vec![H]),
+            (
+                "embed_vision.embedding_projection.scales".into(),
+                vec![hidden, 1],
+            ),
+            (
+                "embed_vision.embedding_projection.biases".into(),
+                vec![hidden, 1],
+            ),
+        ];
+        for (name, shape) in [
+            ("input_layernorm", vec![H]),
+            ("post_attention_layernorm", vec![H]),
+            ("pre_feedforward_layernorm", vec![H]),
+            ("post_feedforward_layernorm", vec![H]),
+            ("self_attn.q_proj.linear", vec![H, H]),
+            ("self_attn.k_proj.linear", vec![H, H]),
+            ("self_attn.v_proj.linear", vec![H, H]),
+            ("self_attn.o_proj.linear", vec![H, H]),
+            ("self_attn.q_norm", vec![16]),
+            ("self_attn.k_norm", vec![16]),
+            ("mlp.gate_proj.linear", vec![H, H]),
+            ("mlp.up_proj.linear", vec![H, H]),
+            ("mlp.down_proj.linear", vec![H, H]),
+        ] {
+            shapes.push((format!("{layer}{name}.weight"), shape));
+        }
+        let mut tensors: Vec<(String, Array)> = shapes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, shape))| (name, bf16_normal_std(&shape, 0.1, i as u64)))
+            .collect();
+        // 4-bit codes, eight to a word.
+        let codes: Vec<u32> = (0..hidden as u32 * 8)
+            .map(|i| i.wrapping_mul(0x9E37_79B9))
+            .collect();
+        let codes = Array::from_slice(&codes, &[hidden, 8]);
+        assert_eq!(codes.dtype(), Dtype::Uint32);
+        tensors.push(("embed_vision.embedding_projection.weight".into(), codes));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        Array::save_safetensors(tensors.iter().map(|(n, a)| (n.as_str(), a)), None, &path).unwrap();
+        let weights = Array::load_safetensors(&path).unwrap();
+        let quant = super::VisionProjectionQuant {
+            group_size: 64,
+            bits: 4,
+            mode: c"affine",
+        };
+        super::NativeGemma4VisionTower::load(&weights, tiny_config(2), quant).unwrap()
+    }
+
+    /// Six by six patches for [`tiny_tower`], which makes four soft tokens of them.
+    #[cfg(feature = "mlx-native")]
+    pub(crate) fn tiny_image() -> super::PreparedImage {
+        super::PreparedImage {
+            pixel_values: (0..36 * 12).map(|i| (i % 251) as f32 / 250.0).collect(),
+            grid: (6, 6),
+            num_soft_tokens: 4,
+        }
+    }
+
+    #[cfg(feature = "mlx-native")]
+    fn tiny_config(patch: usize) -> super::NativeGemma4VisionConfig {
+        serde_json::from_value(serde_json::json!({
+            "model_type": "gemma4_vision", "hidden_size": 64, "num_hidden_layers": 1,
+            "num_attention_heads": 4, "head_dim": 16, "intermediate_size": 64,
+            "patch_size": patch, "pooling_kernel_size": 3, "position_embedding_size": 8,
+            "rms_norm_eps": 1e-6, "rope_parameters": {"rope_theta": 100.0}, "standardize": true,
+        }))
+        .unwrap()
+    }
+
+    /// A file that is no image, and an image sent to a server that loaded no tower, are the
+    /// client's to fix: a 400, not a 5xx an SDK retries.
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    fn an_image_the_server_cannot_take_is_the_clients_error() {
+        let _guard = LIMIT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let config = tiny_config(16);
+        let refused = |tower, bytes: &[u8]| -> String {
+            let Err(error) = super::prepare_for(tower, 280, bytes) else {
+                panic!("the image was taken");
+            };
+            error
+                .downcast_ref::<crate::chat_io::UnsupportedRequest>()
+                .expect("a client error, not a server one")
+                .0
+                .clone()
+        };
+        assert!(refused(None, &png(96, 96)).contains("LUMEN_VISION=1"));
+        assert!(refused(Some(&config), b"not an image").contains("image cannot be read"));
+        let image = super::prepare_for(Some(&config), 280, &png(96, 96)).unwrap();
+        assert!(image.num_soft_tokens > 0);
+        // The budget comes from the checkpoint, not from the request.
+        let Err(error) = super::prepare_for(Some(&config), 100, &png(96, 96)) else {
+            panic!("a budget with no patch grid was taken");
+        };
+        assert!(!error.is::<crate::chat_io::UnsupportedRequest>(), "{error}");
+    }
+
+    /// The server loads the model on one thread and encodes images on another. MLX streams are
+    /// per thread, so a weight still unread when `load` returns fails the first image.
+    #[cfg(feature = "mlx-native")]
+    #[test]
+    fn the_tower_encodes_on_a_thread_that_did_not_load_it() {
+        use mlx_rs::{Array, Dtype};
+        fn encode(tower: &super::NativeGemma4VisionTower) -> anyhow::Result<Vec<f32>> {
+            let image = tiny_image();
+            let pixels = Array::from_slice(&image.pixel_values, &[36, 12]);
+            let soft = tower.forward(&pixels, image.grid)?;
+            assert_eq!(soft.shape(), [image.num_soft_tokens as i32, 32]);
+            let soft = soft.as_dtype(Dtype::Float32)?;
+            soft.eval()?;
+            Ok(soft.as_slice::<f32>().to_vec())
+        }
+        let here = encode(&tiny_tower(32)).unwrap();
+        assert!(here.iter().all(|x| x.is_finite()) && here.iter().any(|x| *x != here[0]));
+
+        let tower = crate::Handoff::new(tiny_tower(32));
+        let there = std::thread::spawn(move || encode(&tower.into_inner()))
+            .join()
+            .unwrap()
+            .expect("encode on another thread");
+        assert_eq!(there, here);
     }
 }
