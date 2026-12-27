@@ -4,9 +4,10 @@ SQLite runs a ~200-item checklist before a release. This is the same idea at
 this project's scale: the things that are **too slow for a pre-push gate** but
 too important to skip before shipping.
 
-`cargo xtask gate` covers the fast half and runs on every push. Everything here
-is what it deliberately leaves out — soak-scale work, GPU-hardware checks, and
-the judgement calls a command cannot make.
+`cargo xtask gate` covers the fast half and runs on every push that changes more
+than the version strings. Everything here is what it deliberately leaves out —
+soak-scale work, GPU-hardware checks, and the judgement calls a command cannot
+make.
 
 Run in order; the cheap and the automatic first.
 
@@ -14,6 +15,8 @@ Run in order; the cheap and the automatic first.
 
 - [ ] `cargo xtask gate` green from a **clean tree** (`git status` empty).
       A dirty tree can hide a file that was never committed.
+      Run it on the last commit that changes code. The commit that only sets the
+      new version takes the short check in `docs/maintainer-workflow.md` §2.
 - [ ] `cargo xtask red-green` — every defect PASS. **Zero VACUOUS, zero
       BROKEN.** A VACUOUS verdict means a guard passes with its fix reverted,
       which is a guard that would not have caught its own defect.
