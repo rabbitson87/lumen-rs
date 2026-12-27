@@ -133,9 +133,97 @@ impl StopMatcher {
     }
 }
 
+/// Finds the end of the first complete JSON object or array in a reply fed in
+/// pieces.
+///
+/// A `response_format` reply is over there, but nothing in the grammar says so:
+/// it shapes the value and then lets the model go on, so a decode that does not
+/// look runs to its budget. Text before the value is skipped, and brackets
+/// inside its strings do not count.
+#[derive(Debug, Default)]
+pub struct JsonValueStop {
+    depth: usize,
+    in_str: bool,
+    escaped: bool,
+    done: bool,
+}
+
+impl JsonValueStop {
+    /// Feed the next piece. `Some(n)` once the value has closed: `n` bytes of
+    /// this piece belong to the reply. Terminal, as [`StopMatcher::push`] is:
+    /// every later piece gets `Some(0)`.
+    pub fn push(&mut self, piece: &str) -> Option<usize> {
+        if self.done {
+            return Some(0);
+        }
+        for (i, b) in piece.bytes().enumerate() {
+            if self.in_str {
+                match b {
+                    _ if self.escaped => self.escaped = false,
+                    b'\\' => self.escaped = true,
+                    b'"' => self.in_str = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match b {
+                b'{' | b'[' => self.depth += 1,
+                _ if self.depth == 0 => {}
+                b'"' => self.in_str = true,
+                b'}' | b']' => {
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        self.done = true;
+                        // After an ASCII byte, so a char boundary.
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// [`JsonValueStop`] for a whole text: where its first JSON value ends.
+pub fn first_json_value_end(text: &str) -> Option<usize> {
+    JsonValueStop::default().push(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whole, and cut at every char: the same end, and nothing after it.
+    #[test]
+    fn a_json_value_ends_at_its_own_close_however_it_is_cut() {
+        for (reply, end) in [
+            (r#"{"a": 1} and then prose"#, Some(8)),
+            (r#"{"a": {"b": [1, 2]}}{"c": 3}"#, Some(20)),
+            (r#"[{"a": "}]\\\"}"}] x"#, Some(18)),
+            (r#"{"도시": "서울}"} 끝"#, Some(21)),
+            // What comes before the value opens and closes nothing.
+            (r#"Here's a "quote and a ] or }: {"a": [1]}."#, Some(40)),
+            (r#"{"a": [1, 2]"#, None),
+            ("no value", None),
+            ("", None),
+        ] {
+            assert_eq!(first_json_value_end(reply), end, "{reply}");
+            let mut stop = JsonValueStop::default();
+            let mut seen = 0;
+            let mut cut_at = None;
+            for (i, c) in reply.char_indices() {
+                let piece = &reply[i..i + c.len_utf8()];
+                match (stop.push(piece), cut_at) {
+                    (Some(n), None) => cut_at = Some(seen + n),
+                    (got, None) => assert_eq!(got, None, "{reply}"),
+                    (got, Some(_)) => assert_eq!(got, Some(0), "{reply}"),
+                }
+                seen += piece.len();
+            }
+            assert_eq!(cut_at, end, "{reply}, a char at a time");
+        }
+    }
 
     fn run(stops: &[&str], pieces: &[&str]) -> (String, bool) {
         let mut m = StopMatcher::new(stops.iter().map(|s| s.to_string()).collect());

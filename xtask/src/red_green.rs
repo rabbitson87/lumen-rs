@@ -1287,6 +1287,38 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "a-whole-json-reply-decodes-past-its-value",
+        symptom: "a non-streaming response_format reply went on decoding after its JSON value had \
+                  closed, to max_tokens when the prompt also asked for prose: 300 tokens for an \
+                  answer of 8 on Qwen4 and Gemma 4. The text was dropped, the time was not, and \
+                  usage reported it. The streamed reply ended at the value",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "if value.as_mut().is_some_and(|v| v.push(t).is_some()) => {",
+            replace: "if value.as_mut().is_some_and(|v| v.push(t).is_none() && false) => { // defect",
+        }],
+        guards: &[mlx_lib(
+            "tests::a_non_streaming_json_reply_ends_with_its_value",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma-whole-json-reply-decodes-past-its-value",
+        symptom: "the Gemma 4 half of a-whole-json-reply-decodes-past-its-value: its sink was told \
+                  about the stop sequences only",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "            stop_sink(&ov.stop, response_schema),\n        );\n    }\n    // Resolve prefix-cache key.",
+            replace: "            stop_sink(&ov.stop, None), // defect\n        );\n    }\n    // Resolve prefix-cache key.",
+        }],
+        guards: &[mlx_checkpoint(
+            "tests::a_gemma_decode_ends_where_its_sink_says",
+        )],
+        needs_checkpoint: true,
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
         name: "a-decode-loop-counts-only-some-of-its-tokens",
         symptom: "`usage` is the number of tokens a decode loop reported one by one, so a loop that \
                   leaves one out under-reports every reply it serves. The tool loop has three places \

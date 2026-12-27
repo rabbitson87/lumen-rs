@@ -5,6 +5,7 @@ use crate::load_stats::ServerLoadStats;
 use crate::types::*;
 use anyhow::Result;
 use lumen_core::context::ContextWindow;
+use lumen_core::stop::{JsonValueStop, first_json_value_end};
 use lumen_mlx::SamplingOverrides;
 use lumen_mlx::chat_io::{
     AssistantToolCall, BackendStreamEvent, ChatTurn, ParsedResponse, ParsedToolCall,
@@ -767,10 +768,10 @@ impl InferenceEngine {
         // response_format: llguidance's `from_json_schema` grammar shapes the
         // JSON correctly but never reports is_stopped/is_accepting at the
         // closing brace (confirmed: both stay false through completion), so
-        // it doesn't force EOS and the model free-runs trailing prose after
-        // the `}`. Deterministically truncate the non-streaming answer to the
-        // first complete balanced JSON value so response_format yields clean
-        // JSON. No-op (keeps full text) if no complete value is present.
+        // it doesn't force EOS. The backend ends the decode at the first
+        // complete JSON value; the token that closes it, or one decoded ahead
+        // of the check, can carry more text, so cut the answer to the value.
+        // No-op (keeps full text) if no complete value is present.
         if req.response_json_schema().is_some()
             && let Some(end) = first_json_value_end(&parsed.visible)
         {
@@ -1234,11 +1235,12 @@ impl InferenceEngine {
                             // response_format: stream up to the first
                             // complete JSON value, then end the decode loop
                             // (reuses the stopped_by_seq early-break path).
-                            let (emit, stopped) = js.borrow_mut().push(t);
+                            let end = js.borrow_mut().push(t);
+                            let emit = &t[..end.unwrap_or(t.len())];
                             if !emit.is_empty() {
-                                deliver_or_gone(token_tx, StreamEvent::Delta(emit))?;
+                                deliver_or_gone(token_tx, StreamEvent::Delta(emit.to_string()))?;
                             }
-                            if stopped {
+                            if end.is_some() {
                                 stopped_by_seq.set(true);
                                 return Err(anyhow::anyhow!(STOP_SEQUENCE_BREAK));
                             }
@@ -1295,11 +1297,12 @@ impl InferenceEngine {
                             // response_format: stream up to the first
                             // complete JSON value, then end the decode loop
                             // (reuses the stopped_by_seq early-break path).
-                            let (emit, stopped) = js.borrow_mut().push(t);
+                            let end = js.borrow_mut().push(t);
+                            let emit = &t[..end.unwrap_or(t.len())];
                             if !emit.is_empty() {
-                                deliver_or_gone(token_tx, StreamEvent::Delta(emit))?;
+                                deliver_or_gone(token_tx, StreamEvent::Delta(emit.to_string()))?;
                             }
-                            if stopped {
+                            if end.is_some() {
                                 stopped_by_seq.set(true);
                                 return Err(anyhow::anyhow!(STOP_SEQUENCE_BREAK));
                             }
@@ -2254,94 +2257,6 @@ impl std::fmt::Display for PromptTooLarge {
 }
 
 impl std::error::Error for PromptTooLarge {}
-
-/// Streaming analogue of [`first_json_value_end`]: a stateful tracker fed the
-/// decoded text chunks of a `response_format` stream. It emits text up to and
-/// including the first complete balanced JSON value, then signals `stopped` so
-/// the decode loop ends — trimming the trailing prose that llguidance's
-/// JSON-schema grammar permits after the closing `}` (it never forces EOS at
-/// completion). String- and escape-aware so braces inside strings don't count.
-#[derive(Default)]
-struct JsonValueStop {
-    started: bool,
-    depth: i32,
-    in_str: bool,
-    escaped: bool,
-    done: bool,
-}
-
-impl JsonValueStop {
-    /// Feed one decoded text chunk. Returns `(emit, stopped)` — `emit` is the
-    /// portion of `t` to stream (truncated at the JSON close on completion),
-    /// `stopped` is true once the first complete value has closed.
-    fn push(&mut self, t: &str) -> (String, bool) {
-        if self.done {
-            return (String::new(), true);
-        }
-        for (i, &c) in t.as_bytes().iter().enumerate() {
-            if self.in_str {
-                if self.escaped {
-                    self.escaped = false;
-                } else if c == b'\\' {
-                    self.escaped = true;
-                } else if c == b'"' {
-                    self.in_str = false;
-                }
-                continue;
-            }
-            match c {
-                b'"' => self.in_str = true,
-                b'{' | b'[' => {
-                    self.started = true;
-                    self.depth += 1;
-                }
-                b'}' | b']' => {
-                    self.depth -= 1;
-                    if self.started && self.depth == 0 {
-                        self.done = true;
-                        // `i` lands on a `}`/`]` (ASCII) so `i + 1` is a char
-                        // boundary.
-                        return (t[..i + 1].to_string(), true);
-                    }
-                }
-                _ => {}
-            }
-        }
-        (t.to_string(), false)
-    }
-}
-
-fn first_json_value_end(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let start = bytes.iter().position(|&b| b == b'{' || b == b'[')?;
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut escaped = false;
-    for (i, &c) in bytes.iter().enumerate().skip(start) {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if c == b'\\' {
-                escaped = true;
-            } else if c == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match c {
-            b'"' => in_str = true,
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i + 1);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
 
 fn gen_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -5760,7 +5675,7 @@ mod finish_reason_mapping {
     }
 
     /// `response_format`: the grammar does not force EOS at the closing brace,
-    /// so the model usually free-runs to the budget after a complete value.
+    /// so a value can close on the last token of the budget with text after it.
     #[test]
     fn a_complete_json_value_outranks_the_budget_and_a_cut_one_does_not() {
         let ran_on = r#"{"a": 1} and then prose until the budget ran out"#;
