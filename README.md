@@ -479,6 +479,8 @@ model family lacks one of these, [its section](#what-each-family-does) says so.
 Reasoning is returned apart from the answer, as `message.reasoning`
 (`delta.reasoning` when streaming); `LUMEN_REASONING_IN_CONTENT=1` also copies it
 into `content` as a `<think>` block. Thinking is off unless a request asks for it.
+`usage.completion_tokens` (`output_tokens` on `/v1/messages`) counts every token the
+model wrote, the reasoning and the end-of-turn token too, as `max_tokens` does.
 
 Requests are served one at a time by default. `LUMEN_MLX_BATCH_DECODE=1`
 batches the decode of streaming chat requests that are greedy

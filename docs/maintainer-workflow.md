@@ -562,6 +562,16 @@ trusting any hand-verification: a local directory only appears in the UI when it
 is named `<org>--<repo>` matching a catalog id, so a hand-shortened download name
 is invisible there while working perfectly from the command line.
 
+**Checking `usage.completion_tokens` is honest.** It is the number of tokens the
+decode loop took, read from the counter each loop bumps per token
+(`lumen_mlx::decoded_tokens`), so the budget is the figure to compare against: a
+reply cut by its `max_tokens` reports exactly that number, and a reply that ends
+by itself after N tokens reports N − 1 when it is asked for again with that
+`max_tokens`. Keep the budget under `LUMEN_MAX_TOKENS_CAP` and the reply clear of the
+loop guard, which both say `length` at a smaller number. The chat routes used to
+encode the visible text again instead, which left out the reasoning (red-green
+`usage-leaves-out-the-reasoning`).
+
 **When two renderers exist, check both.** `format_qwen3_chat` (plain) and
 `render_assistant_open` (tools) disagreed for a long time about whether a
 replayed assistant turn keeps its `<think>` block, and task 008 concluded
