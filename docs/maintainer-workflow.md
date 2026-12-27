@@ -570,9 +570,10 @@ by itself after N tokens reports N − 1 when it is asked for again with that
 `max_tokens`. Compare only replies that nothing else ended. The budget itself can be
 lower than `max_tokens`: `LUMEN_MAX_TOKENS_CAP` (OpenAI chat only) and the room the
 prompt leaves in the context window. A stop sequence, the end of a
-`response_format` value and the loop guard end a reply before its budget. The chat
-routes used to encode the visible text again instead, which left out the reasoning
-(red-green `usage-leaves-out-the-reasoning`).
+`response_format` object or array, one tool call under `parallel_tool_calls: false`
+and the loop guard end a reply before its budget. The chat routes used to encode
+the visible text again instead, which left out the reasoning (red-green
+`usage-leaves-out-the-reasoning`).
 
 **When two renderers exist, check both.** `format_qwen3_chat` (plain) and
 `render_assistant_open` (tools) disagreed for a long time about whether a
