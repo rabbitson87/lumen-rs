@@ -54,7 +54,7 @@ pub mod inkling2;
 mod jinja_chat;
 pub use handoff::Handoff;
 mod output_counter;
-pub use output_counter::with_output_counter;
+pub use output_counter::{decoded_tokens, with_output_counter};
 #[doc(hidden)]
 pub mod parser_contract;
 /// Pre-flight prefill allocation budget. Ungated on purpose — see the module
@@ -1897,7 +1897,7 @@ fn auto_prefix_key_for(
 ///
 /// The batched `generate()` path has no per-token hook, so it applies no grammar
 /// and cannot end at a stop sequence. Any request that needs either runs through
-/// the streaming decode with [`stop_sink`] and returns its ParsedResponse — the
+/// the streaming decode with [`gemma4_sink`] and returns its ParsedResponse — the
 /// cached streaming route when a key resolves.
 /// It used to take the uncached one every time, and agent clients send tools on
 /// every request, so each turn paid a cold prefill (~19-20 s at 16K tokens).
@@ -1940,7 +1940,7 @@ fn gemma4_chat(
                 tools,
                 tool_choice,
                 response_schema,
-                stop_sink(&ov.stop),
+                gemma4_sink(ov, response_schema, tools),
             );
         }
         return m.chat_streaming_from(
@@ -1954,7 +1954,7 @@ fn gemma4_chat(
             tools,
             tool_choice,
             response_schema,
-            stop_sink(&ov.stop),
+            gemma4_sink(ov, response_schema, tools),
         );
     }
     // Resolve prefix-cache key. Priority:
@@ -3207,7 +3207,7 @@ impl MlxBackend {
                         thinking,
                         seq_id,
                         schema,
-                        |_| ControlFlow::Continue(()),
+                        json_sink(&ov.stop, schema),
                         effort,
                     );
                 }
@@ -3227,7 +3227,7 @@ impl MlxBackend {
                         tools,
                         tool_choice,
                         crate::grammar::ToolCalls::from_parallel_flag(ov.parallel_tool_calls),
-                        stop_sink(&ov.stop),
+                        stop_sink(&ov.stop, None),
                         effort,
                     );
                 }
@@ -3267,7 +3267,7 @@ impl MlxBackend {
                     tools,
                     tool_choice,
                     response_schema,
-                    &mut stop_sink(&ov.stop),
+                    &mut stop_sink(&ov.stop, None),
                 )
             }
             #[cfg(feature = "mlx-native")]
@@ -3345,7 +3345,7 @@ impl MlxBackend {
                         tools,
                         tool_choice,
                         response_schema,
-                        stop_sink(&ov.stop),
+                        gemma4_sink(ov, response_schema, tools),
                     );
                 }
                 m.chat_from(
@@ -3381,7 +3381,7 @@ impl MlxBackend {
                         thinking,
                         seq_id,
                         schema,
-                        |_| ControlFlow::Continue(()),
+                        json_sink(&ov.stop, schema),
                         effort,
                     );
                 }
@@ -3395,7 +3395,7 @@ impl MlxBackend {
                         tools,
                         tool_choice,
                         crate::grammar::ToolCalls::from_parallel_flag(ov.parallel_tool_calls),
-                        stop_sink(&ov.stop),
+                        stop_sink(&ov.stop, None),
                         effort,
                     );
                 }
@@ -3429,7 +3429,7 @@ impl MlxBackend {
                     tools,
                     tool_choice,
                     response_schema,
-                    &mut stop_sink(&ov.stop),
+                    &mut stop_sink(&ov.stop, None),
                 )
             }
             #[allow(unreachable_patterns)]
@@ -3636,7 +3636,7 @@ impl MlxBackend {
                         tools,
                         tool_choice,
                         response_schema,
-                        stop_sink(&ov.stop),
+                        gemma4_sink(ov, response_schema, tools),
                     );
                 }
                 m.chat_from(
@@ -3668,7 +3668,7 @@ impl MlxBackend {
                         thinking,
                         seq_id,
                         schema,
-                        |_| ControlFlow::Continue(()),
+                        json_sink(&ov.stop, schema),
                         effort,
                     );
                 }
@@ -3681,7 +3681,7 @@ impl MlxBackend {
                     tools,
                     tool_choice,
                     crate::grammar::ToolCalls::from_parallel_flag(ov.parallel_tool_calls),
-                    stop_sink(&ov.stop),
+                    stop_sink(&ov.stop, None),
                     effort,
                 )
             }
@@ -3700,7 +3700,7 @@ impl MlxBackend {
                     tools,
                     tool_choice,
                     response_schema,
-                    &mut stop_sink(&ov.stop),
+                    &mut stop_sink(&ov.stop, None),
                 )
             }
             #[allow(unreachable_patterns)]
@@ -3746,7 +3746,7 @@ impl MlxBackend {
                         thinking,
                         seq_id,
                         schema,
-                        |_| ControlFlow::Continue(()),
+                        json_sink(&ov.stop, schema),
                         effort,
                     );
                 }
@@ -3768,7 +3768,7 @@ impl MlxBackend {
                     tools,
                     tool_choice,
                     crate::grammar::ToolCalls::from_parallel_flag(ov.parallel_tool_calls),
-                    stop_sink(&ov.stop),
+                    stop_sink(&ov.stop, None),
                     effort,
                 )
             }
@@ -3787,7 +3787,7 @@ impl MlxBackend {
                     tools,
                     tool_choice,
                     response_schema,
-                    &mut stop_sink(&ov.stop),
+                    &mut stop_sink(&ov.stop, None),
                 )
             }
             #[cfg(feature = "mlx-native")]
@@ -6480,7 +6480,7 @@ impl MlxQwen35Backend {
 
     /// `response_format` chat. Builds a JSON-schema grammar from `schema` and
     /// runs the masked decode loop, forwarding each visible JSON fragment to
-    /// `on_token` (a non-streaming caller passes a no-op).
+    /// `on_token` (a non-streaming caller passes [`json_sink`]).
     ///
     /// A `History` source routes the turns through the tool-aware renderer (it
     /// is the only renderer that represents assistant.tool_calls / role:tool
@@ -8878,14 +8878,42 @@ where
 }
 
 /// A non-streaming reply's sink: [`StopWatch`] for a decode whose events have already split the
-/// reasoning from the answer.
-fn stop_sink(stops: &[String]) -> impl FnMut(crate::chat_io::BackendStreamEvent<'_>) -> Result<()> {
+/// reasoning from the answer. With a schema it also ends the decode at the JSON value, where the
+/// server cuts the reply.
+fn stop_sink(
+    stops: &[String],
+    response_schema: Option<&serde_json::Value>,
+) -> impl FnMut(crate::chat_io::BackendStreamEvent<'_>) -> Result<()> + use<> {
     use crate::chat_io::BackendStreamEvent;
     let mut stops = lumen_core::stop::StopMatcher::new(stops.to_vec());
+    let mut value = response_schema.map(|_| lumen_core::stop::JsonValueEnd::default());
     move |ev| match ev {
         BackendStreamEvent::Text(t) if stops.push(t).stopped => Err(anyhow!("stop sequence")),
+        BackendStreamEvent::Text(t) if value.as_mut().is_some_and(|v| v.push(t).is_some()) => {
+            Err(anyhow!("the JSON value is complete"))
+        }
         _ => Ok(()),
     }
+}
+
+/// [`stop_sink`] for Gemma 4, which offers its tools next to a `response_format`. A call can still
+/// follow the value there, so with tools the value does not end the decode.
+#[cfg(any(test, feature = "mlx-native"))]
+fn gemma4_sink(
+    ov: &SamplingOverrides,
+    response_schema: Option<&serde_json::Value>,
+    tools: &[crate::chat_io::ToolDef<'_>],
+) -> impl FnMut(crate::chat_io::BackendStreamEvent<'_>) -> Result<()> + use<> {
+    stop_sink(&ov.stop, response_schema.filter(|_| tools.is_empty()))
+}
+
+/// [`stop_sink`] for the `response_format` loop, which hands over bare text.
+fn json_sink(
+    stops: &[String],
+    schema: &serde_json::Value,
+) -> impl FnMut(&str) -> ControlFlow<()> + use<> {
+    let mut sink = stop_sink(stops, Some(schema));
+    move |t| flow_of(sink(crate::chat_io::BackendStreamEvent::Text(t)))
 }
 
 /// Phase 2: bridges Qwen35ResponseParser events to the generic
@@ -12192,6 +12220,60 @@ mod tests {
         })
     }
 
+    /// `usage` reports the difference of [`crate::decoded_tokens`] around a decode, so each loop has
+    /// to count every token it takes, once: the reasoning, the tag that closes it, the markup of a
+    /// call, a call the budget cuts, and the end-of-turn token.
+    #[test]
+    fn every_loop_counts_every_token_it_takes() {
+        let reasoned = vec![6, 2, 11, 5, SCRIPT_EOS];
+        let called = [scripted_call(5), vec![SCRIPT_EOS]].concat();
+        for (script, thinking, budget) in [
+            (&reasoned, true, 64),
+            (&reasoned, true, 2),
+            (&called, false, 64),
+            (&called, false, 6),
+        ] {
+            let before = crate::decoded_tokens();
+            let ends = loop_ends(true, thinking, script, budget);
+            let expected = script.len().min(budget);
+            for (path, taken, _) in &ends {
+                assert_eq!(*taken, expected, "{path}: {script:?} under {budget}");
+            }
+            let counted = crate::decoded_tokens() - before;
+            assert_eq!(counted, (expected * ends.len()) as u64, "{script:?}");
+        }
+    }
+
+    /// `LUMEN_QWEN35_FORCE_REQUIRED_PARAMS` writes the opener of a missing parameter itself: those
+    /// tokens are not the model's, the one it answers with is.
+    #[test]
+    fn a_forced_parameter_opener_is_not_counted_as_the_models() {
+        let script = vec![1, 2, 3, 5, 2, 7, 2, 8, 2, 9, SCRIPT_EOS];
+        let mut b = script_backend(script.clone());
+        let before = crate::decoded_tokens();
+        let parsed = b
+            .chat_with_tools_impl(
+                vec![42],
+                String::new(),
+                Vec::new(),
+                None,
+                crate::grammar::ToolCalls::OneOrMore,
+                64,
+                7,
+                None,
+                None,
+                [("get_weather".to_string(), vec!["city".to_string()])].into(),
+                Default::default(),
+                Vec::new(),
+                false,
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(parsed.tool_calls[0].arguments["city"], "Seoul");
+        assert_eq!(b.scripted_tokens_consumed(), script.len());
+        assert_eq!(crate::decoded_tokens() - before, script.len() as u64);
+    }
+
     /// RED before: every one of them ran to the token limit. A prose reply that is ended is a
     /// finished turn, so an agent does not ask for the rest of the loop. A `response_format` value
     /// is still open, which the client has to hear.
@@ -12675,6 +12757,104 @@ mod tests {
         }
     }
 
+    /// RED before: a non-streaming `response_format` reply decoded on past its value, to
+    /// `max_tokens` if the model had more to say. The server dropped that text but `usage` counted
+    /// it. It now ends where the server cuts the text, or at a stop sequence inside the value.
+    #[test]
+    fn a_non_streaming_json_reply_ends_with_its_value() {
+        use crate::chat_io::{ChatTurn, ResolvedToolChoice};
+        const OPEN: u32 = 10;
+        const CLOSE: u32 = 11;
+        let vocab = CHAT_TOKENIZER.replace(
+            r#""U2": 10, "Blue": 11"#,
+            r#""{\"a\": {\"}\": ": 10, "1}} ": 11"#,
+        );
+        assert_ne!(vocab, CHAT_TOKENIZER);
+        let messages = vec![("user".to_string(), "U1".to_string())];
+        let turns = [ChatTurn::User("U1")];
+        let auto = ResolvedToolChoice::Auto;
+        let schema = serde_json::json!({"type": "object"});
+        let value = r#"{"a": {"}": 1}} "#;
+        for (script, stop, decoded) in [
+            (vec![OPEN, CLOSE, CLOSE, CLOSE], None, 2),
+            (vec![CHAT_IM_END, OPEN], None, 1),
+            (vec![OPEN, CLOSE, CLOSE, CLOSE], Some("a"), 1),
+            // Never closed: the budget ends it.
+            (vec![OPEN; 9], None, 8),
+        ] {
+            for history in [false, true] {
+                let tokenizer =
+                    <Tokenizer as std::str::FromStr>::from_str(&vocab).expect("tokenizer");
+                let mut b = MlxBackend::Qwen35Family(MlxQwen35Backend::with_token_script(
+                    script.clone(),
+                    CHAT_IM_END,
+                    tokenizer,
+                    12,
+                ));
+                // No grammar, and no look for its tokenizer file on the Hub.
+                #[cfg(feature = "mlx-native")]
+                assert!(qwen(&mut b).grammar_factory.set(None).is_ok());
+                let ov = SamplingOverrides {
+                    stop: stop.into_iter().map(String::from).collect(),
+                    ..Default::default()
+                };
+                let form = Some(&schema);
+                let parsed = if history {
+                    b.chat_from_history(&turns, 8, 0.0, 1.0, &ov, false, None, &[], &auto, form)
+                } else {
+                    b.chat(&messages, 8, 0.0, 1.0, &ov, false, None, &[], &auto, form)
+                }
+                .expect("the end of the value is not an error");
+                let context = format!("{script:?}, stop {stop:?}, history {history}");
+                assert_eq!(
+                    qwen(&mut b).scripted_tokens_consumed(),
+                    decoded,
+                    "{context}"
+                );
+                if decoded == 2 {
+                    assert_eq!(parsed.visible, value, "{context}");
+                }
+            }
+        }
+    }
+
+    /// RED before: the value ended a Gemma 4 decode with tools attached too, and a call the model
+    /// wrote after it was never decoded.
+    #[test]
+    fn a_json_value_ends_a_gemma_decode_only_without_tools() {
+        use crate::chat_io::{BackendStreamEvent, ToolDef};
+        let schema = serde_json::json!({"type": "object"});
+        let tool = ToolDef {
+            name: "get_weather",
+            description: None,
+            parameters: None,
+            response: None,
+        };
+        let ov = SamplingOverrides {
+            stop: vec!["END".to_string()],
+            ..Default::default()
+        };
+        for (form, tools, runs_on) in [
+            (Some(&schema), &[][..], false),
+            (Some(&schema), std::slice::from_ref(&tool), true),
+            (None, &[][..], true),
+        ] {
+            let mut sink = gemma4_sink(&ov, form, tools);
+            let context = format!("schema {}, {} tools", form.is_some(), tools.len());
+            assert!(
+                sink(BackendStreamEvent::Text("{\"a\": ")).is_ok(),
+                "{context}"
+            );
+            let closed = sink(BackendStreamEvent::Text("1}"));
+            assert_eq!(closed.is_ok(), runs_on, "{context}");
+            let stopped = sink(BackendStreamEvent::Text(" END"));
+            assert!(
+                stopped.is_err(),
+                "{context}: a stop sequence always ends it"
+            );
+        }
+    }
+
     /// RED before: the tool loop passed the sink's `Err` up with `?`, past `remove_seq`. A
     /// streaming tool request that ended on a stop sequence, or on a client gone, left its whole
     /// KV in the runner for the life of the process, and took its parse with it, so the stream
@@ -12777,6 +12957,31 @@ mod tests {
             "{:?}",
             parsed.visible,
         );
+        // A `response_format` reply ends with its value, not with the prose asked for after it.
+        let ask = "Give the capital of France as a JSON object with the key city, then explain in \
+                   three long paragraphs why it is the capital.";
+        let user = ("user".to_string(), ask.to_string());
+        // A system turn gives the request a prefix-cache key, and with it the cached route.
+        let system = ("system".to_string(), "Answer in English.".to_string());
+        let schema = serde_json::json!({"type": "object"});
+        for (messages, repeat_penalty) in [
+            (vec![user.clone()], Some(1.0)),
+            (vec![user.clone()], None),
+            (vec![system, user], Some(1.0)),
+        ] {
+            let ov = SamplingOverrides {
+                repeat_penalty,
+                ..Default::default()
+            };
+            let form = Some(&schema);
+            let before = crate::decoded_tokens();
+            let parsed = b
+                .chat(&messages, 200, 0.0, 1.0, &ov, false, None, &[], &auto, form)
+                .expect("chat");
+            assert!(parsed.visible.contains('}'), "{:?}", parsed.visible);
+            let took = crate::decoded_tokens() - before;
+            assert!(took < 40, "{took} tokens: {:?}", parsed.visible);
+        }
     }
 
     /// A call after a stop sequence must not reach the client: past its `Err` a sink hears

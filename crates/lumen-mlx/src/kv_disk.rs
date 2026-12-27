@@ -2559,10 +2559,12 @@ mod tests {
         drained();
         let kept_bytes = store.total_bytes();
 
-        // The disk fills: less room than one snapshot. Queued, so `put` says
+        // The disk fills: less room than one snapshot, and than the index of
+        // one entry (97 bytes), which the reads below queue: it would land, or
+        // not, depending on when the writer gets to it. Queued, so `put` says
         // nothing; a newer state of the same conversation supersedes `kept`
         // the way the runners do it.
-        room.store(100, SeqCst);
+        room.store(10, SeqCst);
         store.put("lost", &m, &rec(2.0)).unwrap();
         store.put("newer", &m, &rec(3.0)).unwrap();
         store.supersede("kept", "newer").unwrap();

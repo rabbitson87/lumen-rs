@@ -1294,6 +1294,117 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "usage-leaves-out-the-reasoning",
+        symptom: "the chat routes counted a reply by encoding its visible text and its tool calls \
+                  again. A reply cut while it was still thinking reported 0 completion tokens, and \
+                  every other one left out its reasoning and its end-of-turn token, on both APIs, \
+                  streaming or not. The batched scheduler and /v1/completions reported the real \
+                  number. Found while checking image replies on Qwen4-35B-A3B",
+        revert: &[
+            Mutation {
+                path: "crates/lumen-server/src/engine.rs",
+                find: "        let completion_tokens = tokens_decoded_since(decoded_before);\n\n        \
+                       // Decide finish_reason",
+                replace: "        let _ = decoded_before; // defect: the visible text, encoded again\n        \
+                          let completion_tokens = \
+                          token_count(self.backend.encode(&parsed.visible)?.len());\n\n        \
+                          // Decide finish_reason",
+            },
+            Mutation {
+                path: "crates/lumen-server/src/engine.rs",
+                find: "        let output_tokens = tokens_decoded_since(decoded_before);",
+                replace: "        let _ = decoded_before; // defect: the visible text, encoded again\n        \
+                          let output_tokens = \
+                          token_count(self.backend.encode(&parsed.visible)?.len());",
+            },
+            Mutation {
+                path: "crates/lumen-server/src/engine.rs",
+                find: "                let completion_tokens = tokens_decoded_since(decoded_before);\n                \
+                       // A stop sequence or a complete JSON value",
+                replace: "                // defect: the visible text, encoded again\n                \
+                          let completion_tokens = self.backend.encode(&parsed.visible)\
+                          .map_or(0, |ids| token_count(ids.len()));\n                \
+                          // A stop sequence or a complete JSON value",
+            },
+            Mutation {
+                path: "crates/lumen-server/src/engine.rs",
+                find: "                let completion_tokens = tokens_decoded_since(decoded_before);\n                \
+                       // A completed sequence ends decoding",
+                replace: "                // defect: the visible text, encoded again\n                \
+                          let completion_tokens = self.backend.encode(&parsed.visible)\
+                          .map_or(0, |ids| token_count(ids.len()));\n                \
+                          // A completed sequence ends decoding",
+            },
+        ],
+        guards: &[srv_checkpoint(
+            "engine::reply_usage::a_reply_reports_every_token_it_took_from_its_budget",
+        )],
+        needs_checkpoint: true,
+        extra: &["--ignored"],
+        ..PLAIN
+    },
+    Defect {
+        name: "a-whole-json-reply-decodes-past-its-value",
+        symptom: "a non-streaming response_format reply went on decoding after its JSON value had \
+                  closed, to max_tokens when the prompt also asked for prose: 300 tokens for an \
+                  answer of 8 on Qwen4 and Gemma 4. The text was dropped, the time was not, and \
+                  usage reported it. The streamed reply ended at the value",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "if value.as_mut().is_some_and(|v| v.push(t).is_some()) => {",
+            replace: "if value.as_mut().is_some_and(|v| v.push(t).is_none() && false) => { // defect",
+        }],
+        guards: &[mlx_lib(
+            "tests::a_non_streaming_json_reply_ends_with_its_value",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "gemma-whole-json-reply-decodes-past-its-value",
+        symptom: "the Gemma 4 half of a-whole-json-reply-decodes-past-its-value: its sink was told \
+                  about the stop sequences only",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "stop_sink(&ov.stop, response_schema.filter(|_| tools.is_empty()))",
+            replace: "stop_sink(&ov.stop, response_schema.filter(|_| tools.is_empty()).and(None)) // defect",
+        }],
+        guards: &[mlx_lib(
+            "tests::a_json_value_ends_a_gemma_decode_only_without_tools",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "a-gemma-json-value-ends-a-decode-that-has-tools",
+        symptom: "a non-streaming Gemma 4 request with a response_format and tools: the decode ended \
+                  at the JSON value, so a call the model wrote after it was lost",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "stop_sink(&ov.stop, response_schema.filter(|_| tools.is_empty()))",
+            replace: "stop_sink(&ov.stop, response_schema.filter(|_| tools.is_empty() || true)) // defect",
+        }],
+        guards: &[mlx_lib(
+            "tests::a_json_value_ends_a_gemma_decode_only_without_tools",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "a-decode-loop-counts-only-some-of-its-tokens",
+        symptom: "`usage` is the number of tokens a decode loop reported one by one, so a loop that \
+                  leaves one out under-reports every reply it serves. The tool loop has three places \
+                  that take a token; here the main one forgets to say so",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: "            generated.push(next);\n            crate::output_counter::record();\n            \
+                   let events = feed_newest(",
+            replace: "            generated.push(next); // defect: taken, not counted\n            \
+                      let events = feed_newest(",
+        }],
+        guards: &[core_mlx_lib(
+            "tests::every_loop_counts_every_token_it_takes",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "batched-reply-stuck-in-a-loop-decodes-on",
         symptom: "the batched scheduler (`LUMEN_MLX_BATCH_DECODE`) has its own loop and its own \
                   account of when a reply is over, so a guard in the backend's loops leaves it \

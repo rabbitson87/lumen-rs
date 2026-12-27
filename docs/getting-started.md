@@ -141,7 +141,7 @@ curl -s localhost:41110/v1/chat/completions \
 ```
 
 A reasoning model returns its reasoning apart from the answer, in
-`message.reasoning`.
+`message.reasoning`. `usage.completion_tokens` counts both.
 
 ### Image input
 

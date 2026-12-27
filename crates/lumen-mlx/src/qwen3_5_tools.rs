@@ -1119,8 +1119,7 @@ impl Qwen35ResponseParser {
     #[allow(dead_code)]
     // no caller. NOTE: this never ran, so the `defense-in-depth` it claims does
     // not exist — the engine's downgrade-to-Auto is the only check in the path.
-    /// Total accumulated visible bytes so far (live view — for
-    /// `completion_tokens_with_tools` post-decode accounting).
+    /// Total accumulated visible bytes so far (live view).
     pub fn visible_so_far(&self) -> &str {
         &self.visible
     }
