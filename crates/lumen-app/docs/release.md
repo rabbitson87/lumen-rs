@@ -53,13 +53,17 @@ hand.
 
 ### 1. Bump the version
 
-Three places must agree on the version string:
+Three places must agree on the version string, and `Cargo.lock` with them:
 
 ```bash
 # crates/lumen-app/Cargo.toml         → [package].version = "0.2.0"
 # crates/lumen-app/tauri.conf.json    → "version": "0.2.0"
 # crates/lumen-app/frontend/package.json → "version": "0.2.0"
+cargo update -p lumen-app   # writes the new version into Cargo.lock
 ```
+
+Commit all four before tagging: the build below uses `--locked`, which stops on
+a `Cargo.lock` that still names the old version.
 
 If a config-schema change landed, also bump `CURRENT_SCHEMA_VERSION` in
 [`config.rs`](../src/config.rs) and add a migration step.
@@ -75,7 +79,12 @@ Build from a fresh clone of that tag, with nothing under your home folder:
 the binaries record the paths they were built from, your user name included.
 MLX records `$HOME`, panic messages record cargo's home and the clone, and the
 standard library records its own source if `rust-src` is installed. A mounted
-disk image gives neutral paths:
+disk image gives neutral paths. Start in the repository, in a `bash` shell: the
+comments below have apostrophes, which an interactive zsh reads as open quotes.
+
+```bash
+bash
+```
 
 ```bash
 hdiutil create -size 45g -type SPARSE -fs APFS -volname lumenbuild /tmp/lumenbuild
@@ -145,17 +154,27 @@ Outputs, in `target/$TARGET/release/bundle/`:
 Before going on, search the two binaries in `Lumen.app/Contents/MacOS` for your
 user name (`strings … | grep`), and send the bundled server a request or two.
 
-### 3. Sign the update
-
-Copy the archive to the name it is published under, and sign that copy:
+The files to publish go into one folder; the archive takes the name it is
+published under:
 
 ```bash
-cp Lumen.app.tar.gz Lumen_aarch64.app.tar.gz
+mkdir -p /Volumes/lumenbuild/publish
+cd /Volumes/lumenbuild/repo/target/$TARGET/release/bundle
+cp macos/Lumen.app.tar.gz /Volumes/lumenbuild/publish/Lumen_aarch64.app.tar.gz
+cp dmg/Lumen_0.2.0_aarch64.dmg /Volumes/lumenbuild/publish/
+```
+
+### 3. Sign the update
+
+In a new terminal, because the one above has another `HOME`:
+
+```bash
+cd /Volumes/lumenbuild/publish
 cargo tauri signer sign -f ~/.tauri/lumen.key Lumen_aarch64.app.tar.gz
 ```
 
-It asks for the key's password and writes `Lumen_aarch64.app.tar.gz.sig`. Use a
-new terminal: the one above has another `HOME`.
+It asks for the key's password and writes `Lumen_aarch64.app.tar.gz.sig`. The
+remaining steps run in this folder too.
 
 ### 4. Generate the update manifest
 
@@ -180,19 +199,27 @@ Save as `latest.json`.
 
 ### 5. Publish to GitHub Releases
 
-Upload to a draft first, look at it, then publish it. Publishing is what puts
-`latest.json` at the URL the updater reads.
+Write the release notes to `notes.md` first. They start with the install steps,
+which the workflow's last step has in full: macOS blocks the first launch (see
+[below](#code-signing-and-notarization-none-needed)).
+
+Upload to a draft. `-R` names the repository, since this folder is in none.
 
 ```bash
-gh release create v0.2.0 --draft --title "Lumen v0.2.0" --notes-file notes.md \
+gh release create v0.2.0 -R rabbitson87/lumen-rs --draft --title "Lumen v0.2.0" --notes-file notes.md \
   Lumen_aarch64.app.tar.gz Lumen_aarch64.app.tar.gz.sig \
   Lumen_0.2.0_aarch64.dmg latest.json
-gh release edit v0.2.0 --draft=false --latest
 ```
 
-The notes start with the install steps, which the workflow's last step has in
-full: macOS blocks the first launch (see
-[below](#code-signing-and-notarization-none-needed)).
+Look at the draft, then publish it. Publishing is what puts `latest.json` at the
+URL the updater reads.
+
+```bash
+gh release edit v0.2.0 -R rabbitson87/lumen-rs --draft=false --latest
+```
+
+When the release is out, close the shells that are inside the disk image, run
+`hdiutil detach /Volumes/lumenbuild` and delete `/tmp/lumenbuild.sparseimage`.
 
 Existing v0.1.0 users will see the new version next time they hit **Update →
 Check for updates** in the app (or on next launch once you flip the policy to
@@ -202,7 +229,8 @@ auto-check).
 
 [`.github/workflows/release.yml`](../../../.github/workflows/release.yml) does
 the same on a hosted runner, for when no Mac is at hand. A tag does not start
-it: for two releases in a row the job waited for a runner that never came. Start it on the tag:
+it: for two releases in a row the job waited for a runner that never came. Start
+it on the tag:
 
 ```bash
 gh workflow run release.yml --ref v0.2.0
