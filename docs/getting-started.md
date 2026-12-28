@@ -244,7 +244,7 @@ curl -s localhost:41110/v1/chat/completions \
 | `LUMEN_QWEN35_MTP=0` | auto | Qwen without a checkpoint's MTP head |
 | `LUMEN_QWEN4_RESIDENT_EXPERTS=0` | on | Qwen4 35B-A3B serves its experts from a pool sized to the free memory instead of holding all 18 GB: about half the speed, other apps left alone |
 | `LUMEN_GEMMA4_CUSTOM_FLASH_ATTN=0` | on | Gemma 4 without the custom flash-attention kernel |
-| `LUMEN_RUNAWAY_DETECT=0` | on | Gemma 4 and Qwen4 35B-A3B do not end a reply that is stuck in a loop; it runs to the token limit |
+| `LUMEN_RUNAWAY_DETECT=0` | on | Gemma 4 and the Qwen models (Qwen4 and Flash-Next included) do not end a reply that is stuck in a loop; it runs to the token limit |
 
 The registered flags and their defaults are in
 **[`env-flags.md`](env-flags.md)**, which is generated from the source and

@@ -2788,7 +2788,7 @@ mod tests {
     }
 
     /// Downloaded by the app or into a folder of the repository's name, a Qwen4 of the catalog is
-    /// launchable and carries the catalog's label, so the two builds can be told apart.
+    /// launchable and carries the catalog's label, so the builds can be told apart.
     #[test]
     fn a_downloaded_qwen4_carries_the_catalogs_label() {
         for folder in ["org--Qwen4-Lumen", "Qwen4-Lumen"] {

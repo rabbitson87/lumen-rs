@@ -81,7 +81,7 @@ pub enum StopCause {
     EndOfTurn,
     /// The loop used its whole `max_new_tokens` budget and the model never
     /// ended its turn. Reasoning tokens count against the same budget, so a cut
-    /// inside the thinking block is this too. So is a Qwen4 reply that a runaway
+    /// inside the thinking block is this too. So is a Qwen reply that a runaway
     /// guard ends before its answer began, inside a tool call or inside a
     /// `response_format` value: the client must not take any of these for a
     /// whole one.
