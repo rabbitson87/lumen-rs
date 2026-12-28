@@ -8206,15 +8206,44 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
-        name: "qwen4-unreadable-image-is-a-server-error",
-        symptom: "bytes that were not an image (or one over the size limits) came back as HTTP 500 \"inference error: read image dimensions\", which an SDK retries, instead of the client's 400",
+        name: "unreadable-image-is-a-server-error",
+        symptom: "bytes that were not an image (or one over the size limits) came back from the Qwen models and Gemma 4 as HTTP 500 \"image preprocessing failed\", which an SDK retries, instead of the client's 400",
         revert: &[Mutation {
-            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
-            find: ".map_err(|e| client(format!(\"image cannot be read: {e}\")))",
-            replace: ".map_err(|e| anyhow::anyhow!(e)) // defect: the client's file is a server error",
+            path: "crates/lumen-mlx/src/vision_image.rs",
+            find: ".map_err(|why| unreadable(\"image\", why).into())",
+            replace: ".map_err(|why| anyhow::anyhow!(\"image cannot be read: {why}\")) // defect: the client's file is a server error",
+        }],
+        guards: &[
+            mlx("vision_image::tests::a_refused_image_is_the_clients_error"),
+            mlx("gemma4_vision::tests::an_image_the_server_cannot_take_is_the_clients_error"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "image-without-a-tower-is-a-server-error",
+        symptom: "an image sent to a Qwen or Gemma 4 server started without `LUMEN_VISION=1` was refused with HTTP 500, which an SDK retries, instead of a 400 that names the flag",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/vision_image.rs",
+            find: "return Err(UnsupportedRequest(why.into()).into());",
+            replace: "return Err(anyhow::anyhow!(why)); // defect: a 5xx",
+        }],
+        guards: &[
+            mlx("vision_image::tests::a_refused_image_is_the_clients_error"),
+            mlx("vision_image::tests::both_qwen_model_types_refuse_an_image_as_the_clients_error"),
+            mlx("gemma4_vision::tests::an_image_the_server_cannot_take_is_the_clients_error"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "qwen35-words-its-own-image-refusal",
+        symptom: "Qwen 3.5, 3.6 and 3.8 wrapped the refusal of an image in an error of their own, so the same broken file was a 400 from Qwen4 and Gemma 4 and a 500, which an SDK retries, from them",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/qwen3_5_moe.rs",
+            find: "                crate::qwen36_vision::prepare_image_with(encoded, tower.config(), norm)\n            })\n",
+            replace: "                crate::qwen36_vision::prepare_image_with(encoded, tower.config(), norm)\n            })\n            .map_err(|e| anyhow!(\"image preprocessing failed: {e}\")) // defect: a 5xx\n",
         }],
         guards: &[mlx(
-            "qwen4_exp::runner::tests::an_image_the_server_cannot_take_is_the_clients_error",
+            "vision_image::tests::both_qwen_model_types_refuse_an_image_as_the_clients_error",
         )],
         ..PLAIN
     },
@@ -8347,45 +8376,6 @@ static DEFECTS: &[Defect] = &[
         }],
         guards: &[mlx(
             "gemma4_backend::imp::tests::a_whole_reply_feeds_an_image_prompt_in_pieces",
-        )],
-        ..PLAIN
-    },
-    Defect {
-        name: "gemma4-unreadable-image-is-a-server-error",
-        symptom: "bytes that were not an image came back from Gemma 4 as HTTP 500 \"image preprocessing failed\", which an SDK retries, instead of the client's 400",
-        revert: &[Mutation {
-            path: "crates/lumen-mlx/src/gemma4_vision.rs",
-            find: ".map_err(|e| client(format!(\"image cannot be read: {e}\")))",
-            replace: ".map_err(|e| anyhow::anyhow!(e)) // defect: the client's file is a server error",
-        }],
-        guards: &[mlx(
-            "gemma4_vision::tests::an_image_the_server_cannot_take_is_the_clients_error",
-        )],
-        ..PLAIN
-    },
-    Defect {
-        name: "gemma4-image-without-a-tower-is-a-server-error",
-        symptom: "an image sent to a Gemma 4 server started without `LUMEN_VISION=1` was refused with HTTP 500, which an SDK retries, instead of a 400 that names the flag",
-        revert: &[Mutation {
-            path: "crates/lumen-mlx/src/gemma4_vision.rs",
-            find: "client(\"image input requires LUMEN_VISION=1 and a checkpoint with a vision tower\".into())",
-            replace: "anyhow::anyhow!(\"image input requires LUMEN_VISION=1 and a checkpoint with a vision tower\") // defect: a 5xx",
-        }],
-        guards: &[mlx(
-            "gemma4_vision::tests::an_image_the_server_cannot_take_is_the_clients_error",
-        )],
-        ..PLAIN
-    },
-    Defect {
-        name: "qwen4-image-without-a-tower-is-a-server-error",
-        symptom: "an image sent to a server started without `LUMEN_VISION=1` was refused with HTTP 500, which an SDK retries, instead of a 400 that names the flag",
-        revert: &[Mutation {
-            path: "crates/lumen-mlx/src/qwen4_exp/runner.rs",
-            find: "client(\"image input requires LUMEN_VISION=1 and a checkpoint with a vision tower\".into())",
-            replace: "anyhow::anyhow!(\"image input requires LUMEN_VISION=1 and a checkpoint with a vision tower\") // defect: a 5xx",
-        }],
-        guards: &[mlx(
-            "qwen4_exp::runner::tests::an_image_the_server_cannot_take_is_the_clients_error",
         )],
         ..PLAIN
     },

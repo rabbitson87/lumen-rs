@@ -51,7 +51,7 @@ impl Weights {
 }
 
 /// A Qwen 3.5 with one linear-attention and one full-attention layer, and a draft head beside it.
-fn tiny_qwen35(moe: bool) -> TempDir {
+pub(crate) fn tiny_qwen35(moe: bool) -> TempDir {
     test_support::seed(29);
     let dir = tempfile::tempdir().unwrap();
     let mut quantization = json!({"group_size": 64, "bits": 4, "mode": "affine"});
