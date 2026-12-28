@@ -947,13 +947,22 @@ mod tests {
             let expected = match family.as_str() {
                 "Gemma4" => KvQuantNames::Gemma4,
                 "Inkling2" => KvQuantNames::Neutral,
-                "Qwen25" | "Qwen35Dense" | "Qwen35Moe" | "Qwen4Exp" => KvQuantNames::Unread,
+                "Qwen25" | "Qwen35Dense" | "Qwen35Moe" | "Qwen4Exp" | "Qwen4Moe" => {
+                    KvQuantNames::Unread
+                }
                 other => panic!("{id}: a family ({other}) this rule has no answer for"),
             };
             assert_eq!(KvQuantNames::of_model(id), expected, "{id} ({family})");
             seen.insert(family.clone());
         }
-        for family in ["Gemma4", "Inkling2", "Qwen35Moe", "Qwen35Dense", "Qwen4Exp"] {
+        for family in [
+            "Gemma4",
+            "Inkling2",
+            "Qwen35Moe",
+            "Qwen35Dense",
+            "Qwen4Exp",
+            "Qwen4Moe",
+        ] {
             assert!(
                 seen.contains(family),
                 "no {family} row read from the catalog"

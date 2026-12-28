@@ -34,6 +34,9 @@ pub enum ModelFamily {
     /// Qwen 3.8 Flash-Next (`qwen4_exp`, 125B-A6B): its routed experts and n-gram
     /// table are served from the SSD. mlx-native backend.
     Qwen4Exp,
+    /// Qwen4 35B-A3B (`qwen4_moe`) in the layout `scripts/convert_qwen4.py` writes: the runner of
+    /// Flash-Next, but its experts are held in memory when they fit.
+    Qwen4Moe,
     /// Thinking Machines Inkling 2 (`inkling2_loop`, Inkling-2-Mini 26.4B-A3.4B): a looped MoE
     /// whose middle 12 layers run three times per token. mlx-native backend: chat, images and a
     /// bundled draft head.
@@ -63,10 +66,10 @@ pub struct RecommendedModel {
     /// looks for them; without it the repository's root is the model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subfolder: Option<&'static str>,
-    /// A file of another repository that belongs with this model: the app fetches it into the
-    /// model's own directory when it downloads the model. For a build that ships without the
-    /// draft head its model family decodes with (`mtp.safetensors`), which the same model's other
-    /// build does ship.
+    /// A file the weight index does not list, which the app fetches into the model's own directory
+    /// with the model: the draft head (`mtp.safetensors`) of another repository, for a build that
+    /// ships without the one its family decodes with, or the image tower (`vision.safetensors`)
+    /// of the model's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub companion: Option<Companion>,
     /// The repository's terms have to be accepted on its model page, by the account whose token
@@ -144,6 +147,12 @@ pub const FAMILIES: &[FamilyInfo] = &[
         notes: "125B-A6B hybrid MoE streamed from the SSD (experts and a 32 GB n-gram table stay on disk): runs on 16-36 GB Macs at SSD-bound speed.",
     },
     FamilyInfo {
+        family: ModelFamily::Qwen4Moe,
+        label: "Qwen4 35B-A3B",
+        backend: "mlx-native",
+        notes: "Mixture-of-experts, 35B parameters with about 3B active. Holds all 18 GB of its experts in memory when they fit, else reads a part from the SSD. Chat with reasoning and tool calls, and image input.",
+    },
+    FamilyInfo {
         family: ModelFamily::Inkling2,
         label: "Inkling 2",
         backend: "mlx-native",
@@ -206,6 +215,41 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         approx_size_gb: 104,
         min_ram_gb: 16,
         notes: "**The smaller Flash-Next download.** The same model as the mixed 4/8-bit build above, every matrix at 4 bits (group-64): 2 GB less disk, a less accurate model. 125B parameters, ~6B active. Needs ~104 GB of free disk but only 16 GB of RAM: the experts and the n-gram table are read from the SSD on demand, bit-identical to a run with everything in memory. Speed is set by the SSD and by how much RAM the expert cache can use: about 8 tok/s with 15 GB of cache on a 36 GB Mac, ~5-6 tok/s on 24 GB, 1.5-3 on a 16 GB Mac. Reuses a conversation's state across turns and restarts (the disk KV cache, on by default). Reads images too with LUMEN_VISION=1 (its 0.9 GB image tower comes out of the expert cache); no thinking-budget or MTP support yet.",
+    },
+    RecommendedModel {
+        // Bibek's merge of the Baguvics and LPFchan adapters, converted by scripts/convert_qwen4.py.
+        // The tower lies outside the weight index, so the download takes it as a companion file.
+        id: "hsng95/Qwen4-35B-A3B-Korean-Fix-Lumen-4bit",
+        revision: Some("7ca3dbd8fce0baff0e1fedf4bc734c931ee1f1e4"),
+        subfolder: None,
+        companion: Some(Companion {
+            repo: "hsng95/Qwen4-35B-A3B-Korean-Fix-Lumen-4bit",
+            revision: "7ca3dbd8fce0baff0e1fedf4bc734c931ee1f1e4",
+            file: "vision.safetensors",
+        }),
+        gated: false,
+        family: ModelFamily::Qwen4Moe,
+        label: "Qwen4 — 35B-A3B, Korean fix (4-bit)",
+        approx_size_gb: 32,
+        min_ram_gb: 16,
+        notes: "**The Qwen4 to pick for Korean.** Qwen4 35B-A3B with two community adapters merged in that keep Chinese characters out of Korean answers: 0 of 48 answers to general questions had them, against 30 of 48 without the fix, at the same speed and about the same KMMLU score. Terms from history or law still often get their Chinese characters in brackets. Chat, reasoning, tool calls, and images with LUMEN_VISION=1. Needs 35 GB of free disk. A Mac with 36 GB or more keeps all 18 GB of its experts in memory (about 72 tok/s on an M3 Max); with less memory it keeps a part and reads the rest from the SSD (about 42 tok/s with 12 GB of experts in memory, 34 with 8 GB, 24 with 4.6 GB, all on that M3 Max; other chips and SSDs are slower).",
+    },
+    RecommendedModel {
+        // The official checkpoint, converted by scripts/convert_qwen4.py; the tower as above.
+        id: "hsng95/Qwen4-35B-A3B-Lumen-4bit",
+        revision: Some("51d31870362dc2f3dd31658925de6781320c800b"),
+        subfolder: None,
+        companion: Some(Companion {
+            repo: "hsng95/Qwen4-35B-A3B-Lumen-4bit",
+            revision: "51d31870362dc2f3dd31658925de6781320c800b",
+            file: "vision.safetensors",
+        }),
+        gated: false,
+        family: ModelFamily::Qwen4Moe,
+        label: "Qwen4 — 35B-A3B (4-bit)",
+        approx_size_gb: 32,
+        min_ram_gb: 16,
+        notes: "**The original Qwen4 35B-A3B.** Mixture of experts, 35B parameters with about 3B active, converted from Qwen's official weights. Chat, reasoning, tool calls, and images with LUMEN_VISION=1. Its Korean answers often contain Chinese characters: for Korean, take the Korean fix above. Needs 35 GB of free disk. A Mac with 36 GB or more keeps all 18 GB of its experts in memory (about 72 tok/s on an M3 Max); with less memory it keeps a part and reads the rest from the SSD (about 42 tok/s with 12 GB of experts in memory, 34 with 8 GB, 24 with 4.6 GB, all on that M3 Max; other chips and SSDs are slower).",
     },
     RecommendedModel {
         id: "mlx-community/Qwen3.6-35B-A3B-mxfp4",
@@ -448,6 +492,9 @@ pub fn family_of(model_id: &str) -> Option<ModelFamily> {
     if lower.contains("flash-next") || lower.contains("qwen4_exp") || lower.contains("qwen4-exp") {
         return Some(ModelFamily::Qwen4Exp);
     }
+    if lower.contains("qwen4-35b") || lower.contains("qwen4_moe") {
+        return Some(ModelFamily::Qwen4Moe);
+    }
 
     if is_qwen3_5_dense(&lower) {
         return Some(ModelFamily::Qwen35Dense);
@@ -621,9 +668,10 @@ mod tests {
         assert_eq!(family_of(row.id), Some(row.family));
     }
 
-    /// A companion file is fetched from another repository into the model's folder, so it must
-    /// name one commit (a moved `main` would swap the file under a tested pairing), a plain file
-    /// name (it lands at the top of the folder), and a repository that is not the row's own.
+    /// A companion file is fetched into the model's folder beside the weights, so it must name one
+    /// commit (a moved `main` would swap the file under a tested pairing) and a plain file name
+    /// (it lands at the top of the folder). One of the model's own repository is of the commit the
+    /// weights are.
     #[test]
     fn a_companion_file_is_pinned_to_a_commit_and_named_plainly() {
         let Catalog { recommended, .. } = catalog();
@@ -638,7 +686,14 @@ mod tests {
         assert_eq!(orca.1.file, "mtp.safetensors");
         assert_eq!(orca.1.repo, "mlx-community/Inkling-2-Mini-oQ4e-mtp");
         for (id, c) in with {
-            assert_ne!(c.repo, id, "{id}: a companion is another repository's file");
+            if c.repo == id {
+                let row = recommended.iter().find(|r| r.id == id).unwrap();
+                assert_eq!(
+                    row.revision,
+                    Some(c.revision),
+                    "{id}: two commits of one repository"
+                );
+            }
             assert!(
                 c.revision.len() == 40 && c.revision.bytes().all(|b| b.is_ascii_hexdigit()),
                 "{id}: `{}` is not a commit",
@@ -650,6 +705,41 @@ mod tests {
                 c.file
             );
         }
+    }
+
+    /// The converted Qwen4 builds: each its own family's row, pinned, and downloaded with the image
+    /// tower, which lies outside the weight index and so would be left behind without a word.
+    #[test]
+    fn the_qwen4_builds_download_a_pinned_commit_with_their_image_tower() {
+        let Catalog {
+            recommended,
+            families,
+            ..
+        } = catalog();
+        let rows: Vec<&RecommendedModel> = recommended
+            .iter()
+            .filter(|r| matches!(r.family, ModelFamily::Qwen4Moe))
+            .collect();
+        assert_eq!(
+            rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [
+                "hsng95/Qwen4-35B-A3B-Korean-Fix-Lumen-4bit",
+                "hsng95/Qwen4-35B-A3B-Lumen-4bit"
+            ]
+        );
+        for row in rows {
+            assert_eq!(family_of(row.id), Some(ModelFamily::Qwen4Moe), "{}", row.id);
+            let tower = row.companion.expect("the image tower comes along");
+            assert_eq!((tower.repo, tower.file), (row.id, "vision.safetensors"));
+            assert_eq!(row.revision, Some(tower.revision), "{}", row.id);
+        }
+        assert!(
+            families
+                .iter()
+                .any(|f| matches!(f.family, ModelFamily::Qwen4Moe))
+        );
+        // Not Flash-Next, though the same runner serves both.
+        assert_eq!(family_of("qwen4_exp-local"), Some(ModelFamily::Qwen4Exp));
     }
 
     /// A repository that asks for terms is marked, so the app can say so and check the login

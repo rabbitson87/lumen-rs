@@ -511,7 +511,7 @@ async fn launch_server(app: AppHandle, state: &AppState) -> CmdResult<ServerStat
         match entries.iter().find(|m| m.id == *cid) {
             Some(entry) if !entry.ready && models::qwen4_layout(&entry.path).is_some() => {
                 return Err(format!(
-                    "Qwen4 model `{cid}` needs a complete local conversion. Run scripts/convert_qwen4.py on the official BF16 checkpoint."
+                    "Qwen4 model `{cid}` is incomplete, or not converted for Lumen. Download a Qwen4 model from the MODELS card, or run scripts/convert_qwen4.py on the official BF16 checkpoint."
                 ));
             }
             // MODEL_ID is the local path; every loader takes the weights
@@ -520,15 +520,9 @@ async fn launch_server(app: AppHandle, state: &AppState) -> CmdResult<ServerStat
                 entry.path.to_string_lossy().into_owned(),
                 Some(entry.size_bytes),
             ),
-            None => {
-                // Not on disk — resolve to the canonical HF id so the server
-                // can fetch.
-                let id = cat
-                    .find_recommended(cid)
-                    .map(|r| r.id.clone())
-                    .unwrap_or_else(|| cid.clone());
-                (id, None)
-            }
+            // Not on disk — resolve to the canonical HF id so the server
+            // can fetch.
+            None => (cat.repo_to_serve(cid)?, None),
         }
     } else {
         // Image-only: no LLM to resolve. Empty MODEL_ID → server omits it.

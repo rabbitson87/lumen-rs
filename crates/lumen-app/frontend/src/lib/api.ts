@@ -185,6 +185,7 @@ export type ModelFamily =
   | "qwen35-moe"
   | "gemma4"
   | "qwen4-exp"
+  | "qwen4-moe"
   | "inkling2";
 
 export interface FamilyInfo {

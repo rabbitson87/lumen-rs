@@ -171,8 +171,9 @@ MODEL_ID=/path/to/qwen-checkpoint-with-vision \
   cargo run --release -p lumen-server
 ```
 
-A Qwen4 35B-A3B you converted yourself keeps its tower as `vision.safetensors` next to the shards, so
-the same flag works on it; a checkpoint converted before the tower was kept gets it with
+Qwen4 35B-A3B keeps its tower as `vision.safetensors` next to the shards, in the builds to download and
+in one you convert yourself, so the same flag works on it; a checkpoint converted before the tower was
+kept gets it with
 `uv run scripts/convert_qwen4.py --vision-only SOURCE OUTPUT`. That adds a file to the folder, so an
 expert pack or low-bit copy made from it earlier has to be made again
 ([docs/flash-next.md](flash-next.md)).
@@ -228,7 +229,7 @@ curl -s localhost:41110/v1/chat/completions \
   Thinking on with no level named gets `xhigh`, matching the template's
   `default('xhigh')`. `LUMEN_QWEN35_REASONING_EFFORT=0` suppresses the block on
   a checkpoint that declares it (an A/B hatch); there is no force-on.
-- **Qwen4 35B-A3B** (a local conversion, see the README's
+- **Qwen4 35B-A3B** (see the README's
   [Qwen4 35B-A3B](../README.md#qwen4-35b-a3b)) takes `low`, `high` or `xhigh`.
   A request that names no level and no `enable_thinking` runs with reasoning
   off, unless the server was started with `LUMEN_BACKEND_THINKING_DEFAULT=on`.

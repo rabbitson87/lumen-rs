@@ -53,10 +53,11 @@ fn repo_or_folder(id: &str, subfolder: Option<&str>, revision: Option<&str>) -> 
 }
 
 /// A chat model's repository cell: its repository or folder, and the file of another repository
-/// the app downloads with it (at the commit the catalog pins).
+/// the app downloads with it (at the commit the catalog pins). A companion of the model's own
+/// repository is part of the model and is not named.
 fn chat_repo(m: &RecommendedModel) -> String {
     let mut cell = repo_or_folder(m.id, m.subfolder, m.revision);
-    if let Some(c) = m.companion {
+    if let Some(c) = m.companion.filter(|c| c.repo != m.id) {
         cell.push_str(&format!(
             ", plus `{}` of [`{}`](https://huggingface.co/{}/tree/{})",
             c.file, c.repo, c.repo, c.revision
