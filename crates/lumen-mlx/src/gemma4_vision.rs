@@ -823,31 +823,22 @@ pub fn prepare_image(
     })
 }
 
-/// `encoded` on the patch grid of `tower`, or the reason it cannot be. A missing tower and a file
-/// that is no image are the client's to fix, so each is a 400 and not a 5xx an SDK would retry (a
-/// streamed reply has sent its 200 by then and carries the error as an event). An image budget the
-/// tower has no grid for comes from the checkpoint's config, so that one stays a server error.
+/// `encoded` on the patch grid of `tower`, or the reason it cannot be. An image budget the tower
+/// has no grid for comes from the checkpoint's config, so that one is a server error.
 #[cfg(feature = "mlx-native")]
 pub(crate) fn prepare_for(
     tower: Option<&NativeGemma4VisionConfig>,
     max_soft_tokens: usize,
     encoded: &[u8],
 ) -> anyhow::Result<PreparedImage> {
-    let client = |why: String| anyhow::Error::new(crate::chat_io::UnsupportedRequest(why));
-    let tower = tower.ok_or_else(|| {
-        client("image input requires LUMEN_VISION=1 and a checkpoint with a vision tower".into())
-    })?;
     anyhow::ensure!(
-        SUPPORTED_SOFT_TOKENS.contains(&max_soft_tokens),
+        tower.is_none() || SUPPORTED_SOFT_TOKENS.contains(&max_soft_tokens),
         "the checkpoint asks for {max_soft_tokens} tokens per image, not one of {SUPPORTED_SOFT_TOKENS:?}"
     );
-    prepare_image(
-        encoded,
-        tower.patch_size,
-        max_soft_tokens,
-        tower.pooling_kernel_size,
-    )
-    .map_err(|e| client(format!("image cannot be read: {e}")))
+    crate::vision_image::prepare_for(tower, |tower| {
+        let pool = tower.pooling_kernel_size;
+        prepare_image(encoded, tower.patch_size, max_soft_tokens, pool)
+    })
 }
 
 /// Largest aspect-ratio-preserving size that fits the patch budget and is

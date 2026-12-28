@@ -1011,15 +1011,6 @@ const DEFAULT_MIN_IMAGE_TOKENS: usize = 16;
 /// are what the prompt and the KV cache pay for: one merged token covers
 /// `merge² · patch²` pixels, so the budget converts directly.
 #[cfg(feature = "mlx-native")]
-pub fn prepare_image(
-    encoded: &[u8],
-    cfg: &NativeQwen36VisionConfig,
-) -> Result<PreparedImage, String> {
-    prepare_image_with(encoded, cfg, ImageNorm::CLIP)
-}
-
-/// [`prepare_image`] with the checkpoint's own normalization.
-#[cfg(feature = "mlx-native")]
 pub fn prepare_image_with(
     encoded: &[u8],
     cfg: &NativeQwen36VisionConfig,

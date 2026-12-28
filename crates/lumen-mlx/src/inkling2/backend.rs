@@ -494,10 +494,8 @@ impl Inkling2Backend {
                     .enumerate()
                     .map(|(n, bytes)| {
                         token_count(bytes).map_err(|e| {
-                            anyhow::Error::from(unsupported(format!(
-                                "image {} of message {index} cannot be read: {e}",
-                                n + 1
-                            )))
+                            let which = format_args!("image {} of message {index}", n + 1);
+                            anyhow::Error::from(crate::vision_image::unreadable(which, e))
                         })
                     })
                     .collect::<Result<_>>()?,
@@ -880,9 +878,8 @@ impl Inkling2Backend {
         let mut rows = 0usize;
         for &i in &needed {
             let (at, len) = prompt.runs[i];
-            let image = prepare(sources[i]).map_err(|e| {
-                crate::chat_io::UnsupportedRequest(format!("image {} cannot be read: {e}", i + 1))
-            })?;
+            let image = prepare(sources[i])
+                .map_err(|e| crate::vision_image::unreadable(format_args!("image {}", i + 1), e))?;
             ensure!(
                 image.tokens() == len,
                 "image {} is {} blocks once decoded, its header said {len}",
