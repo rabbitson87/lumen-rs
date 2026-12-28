@@ -528,6 +528,9 @@ For every family:
   A `url` source is refused for the same SSRF reason, and an unrecognized
   block type fails the request rather than being silently ignored.
 - PNG, JPEG and WebP decode.
+- A file that is not an image, or is over the size limits, is answered with
+  error 400. So is an image sent to a server that did not load an image tower.
+  A streamed reply has already begun, so it carries the error as an event.
 
 For Qwen and Gemma 4:
 
