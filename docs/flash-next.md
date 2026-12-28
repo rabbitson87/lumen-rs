@@ -621,8 +621,8 @@ named all three, in 14 s for a 334-token prompt, and again with an 11K-character
 
 ### The converted Qwen4 35B-A3B
 
-The 35B-A3B you convert yourself (README, "Qwen4 35B-A3B") carries the same tower. `scripts/convert_qwen4.py`
-writes it untouched in BF16 as `vision.safetensors` beside the shards, outside the weight index, and puts
+The converted 35B-A3B (README, "Qwen4 35B-A3B": two builds to download, or your own) carries the same tower.
+`scripts/convert_qwen4.py` writes it untouched in BF16 as `vision.safetensors` beside the shards, outside the weight index, and puts
 `vision_config` and the three token ids in `config.json`; `--vision-only SOURCE OUTPUT` adds it to a
 checkpoint converted before (its shards are not touched), `--no-vision` leaves it out. The new file is part
 of what an expert pack and a low-bit copy are tied to (below), so make those after the tower is in the
