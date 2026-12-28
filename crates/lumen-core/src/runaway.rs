@@ -95,11 +95,12 @@ pub const LOOP_ROUNDS: usize = 513;
 
 /// Detects a reply that is stuck: its tail is one block said over and over, token for token.
 ///
-/// [`RunawayDetector`] counts a 4-gram inside a window, whatever stands between two uses of it.
-/// Eight in 128 tokens is also a product of decimals, a price list or a run of percentages, and
-/// for Qwen4 35B-A3B it cut good replies. In a real loop nothing changes: of 1,374 kept replies
-/// of that model, the loops that never ended held 445 to 1,325 tokens of one block, the three
-/// that ended by themselves 98 at most, and no other text more than 27.
+/// This one guards the Qwen models. [`RunawayDetector`] counts a 4-gram inside a window, whatever
+/// stands between two uses of it. Eight in 128 tokens is also a product of decimals, a price list
+/// or a run of percentages, and for Qwen4 35B-A3B it cut good replies. In a real loop nothing
+/// changes: of 1,374 kept replies of that model, the loops that never ended held 445 to 1,325
+/// tokens of one block, the three that ended by themselves 98 at most, and no other text more
+/// than 27.
 ///
 /// The limit counts rounds and not tokens: a line that was asked for two hundred times, or a page
 /// of equal cards, is any number of tokens long.

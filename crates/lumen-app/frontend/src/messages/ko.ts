@@ -471,9 +471,9 @@ export const ko: Record<string, string> = {
   "env.entry.LUMEN_MAX_FORCE_CLOSE_ATTEMPTS.help":
     "턴 종료 전 채널 종료 토큰을 강제하는 횟수. 기본 1.",
 
-  "env.entry.LUMEN_RUNAWAY_DETECT.label": "폭주 감지기 (Gemma 4 · Qwen4)",
+  "env.entry.LUMEN_RUNAWAY_DETECT.label": "폭주 감지기 (Gemma 4 · Qwen)",
   "env.entry.LUMEN_RUNAWAY_DETECT.help":
-    "같은 말만 반복하는 응답을 자동으로 끝냅니다. Gemma 4는 같은 토큰이 64번 이어지거나 같은 n-gram이 너무 자주 나올 때(아래 두 값) 끝냅니다. Qwen4는 같은 토큰 묶음이 바뀌지 않고 512번 넘게 이어질 때 끝냅니다. 기본 ON.",
+    "같은 말만 반복하는 응답을 자동으로 끝냅니다. Gemma 4는 같은 토큰이 64번 이어지거나 같은 n-gram이 너무 자주 나올 때(아래 두 값) 끝냅니다. Qwen 계열(Qwen4 · Flash-Next 포함)은 같은 토큰 묶음이 바뀌지 않고 512번 넘게 이어질 때 끝냅니다. 기본 ON.",
 
   "env.entry.LUMEN_RUNAWAY_NGRAM.label": "폭주 n-gram 크기 (Gemma 4)",
   "env.entry.LUMEN_RUNAWAY_NGRAM.help":

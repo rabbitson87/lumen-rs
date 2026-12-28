@@ -481,9 +481,9 @@ export const en: Record<string, string> = {
   "env.entry.LUMEN_MAX_FORCE_CLOSE_ATTEMPTS.help":
     "Number of times to force the channel-close token before terminating the turn. Default 1.",
 
-  "env.entry.LUMEN_RUNAWAY_DETECT.label": "Runaway detector (Gemma 4, Qwen4)",
+  "env.entry.LUMEN_RUNAWAY_DETECT.label": "Runaway detector (Gemma 4, Qwen)",
   "env.entry.LUMEN_RUNAWAY_DETECT.help":
-    "End a response that only repeats itself. Gemma 4: one token 64 times in a row, or the same n-gram too often (the two values below). Qwen4: the same block of tokens more than 512 times in a row with nothing changed. Default ON.",
+    "End a response that only repeats itself. Gemma 4: one token 64 times in a row, or the same n-gram too often (the two values below). Qwen models, Qwen4 and Flash-Next included: the same block of tokens more than 512 times in a row with nothing changed. Default ON.",
 
   "env.entry.LUMEN_RUNAWAY_NGRAM.label": "Runaway n-gram size (Gemma 4)",
   "env.entry.LUMEN_RUNAWAY_NGRAM.help":

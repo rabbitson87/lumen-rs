@@ -1239,9 +1239,45 @@ static DEFECTS: &[Defect] = &[
         let Some(block) = self.loop_guard.stuck_on(&generated[..0]) else {"#,
         }],
         guards: &[
-            core_mlx_lib("tests::a_qwen4_reply_stuck_in_a_loop_ends_in_every_loop_that_serves_it"),
-            core_mlx_lib("tests::a_qwen4_tool_call_stuck_in_a_loop_is_a_cut_call"),
+            core_mlx_lib("tests::a_reply_stuck_in_a_loop_ends_in_every_loop_that_serves_it"),
+            core_mlx_lib("tests::a_tool_call_stuck_in_a_loop_is_a_cut_call"),
         ],
+        ..PLAIN
+    },
+    Defect {
+        name: "loop-guard-leaves-out-the-qwen-models-that-are-not-qwen4",
+        symptom: "the guard above asked first whether the model is Qwen4. Qwen 3.5, 3.6, 3.8 and \
+                  Flash-Next decode in the same loops and had no guard at all, so a reply of theirs \
+                  that got stuck ran to the token limit",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: r#"        let Some(block) = self.loop_guard.stuck_on(generated) else {"#,
+            replace: r#"        // defect: only Qwen4 is guarded
+        if !self.qwen4_chat {
+            return false;
+        }
+        let Some(block) = self.loop_guard.stuck_on(generated) else {"#,
+        }],
+        guards: &[
+            core_mlx_lib("tests::a_reply_stuck_in_a_loop_ends_in_every_loop_that_serves_it"),
+            core_mlx_lib("tests::a_tool_call_stuck_in_a_loop_is_a_cut_call"),
+        ],
+        ..PLAIN
+    },
+    Defect {
+        name: "loop-in-the-reasoning-is-a-cut-reply-for-qwen4-only",
+        symptom: "the reason a stuck reply reports asked for Qwen4 as well. With the guard on for \
+                  the whole family and that left as it was, a Qwen 3.6 reply stuck in its \
+                  reasoning comes back empty and says `stop`",
+        revert: &[Mutation {
+            path: "crates/lumen-mlx/src/lib.rs",
+            find: r#"        if self.loop_guard.stuck_on(generated).is_none() {"#,
+            replace: r#"        // defect: the others report a finished turn
+        if !self.qwen4_chat || self.loop_guard.stuck_on(generated).is_none() {"#,
+        }],
+        guards: &[core_mlx_lib(
+            "tests::a_reply_stuck_in_its_reasoning_is_a_cut_one",
+        )],
         ..PLAIN
     },
     Defect {
@@ -1256,7 +1292,7 @@ static DEFECTS: &[Defect] = &[
         let stop = if stuck && no_answer && !parsed.cut_call {"#,
         }],
         guards: &[core_mlx_lib(
-            "tests::a_qwen4_tool_call_stuck_in_a_loop_is_a_cut_call",
+            "tests::a_tool_call_stuck_in_a_loop_is_a_cut_call",
         )],
         ..PLAIN
     },
@@ -1273,7 +1309,7 @@ static DEFECTS: &[Defect] = &[
         parsed.cut_call |= false;"#,
         }],
         guards: &[core_mlx_lib(
-            "tests::a_qwen4_tool_call_stuck_in_a_loop_is_a_cut_call",
+            "tests::a_tool_call_stuck_in_a_loop_is_a_cut_call",
         )],
         ..PLAIN
     },
@@ -1289,7 +1325,7 @@ static DEFECTS: &[Defect] = &[
         if strip_unbalanced_think_close(answer).trim().is_empty() && generated.is_empty() {"#,
         }],
         guards: &[core_mlx_lib(
-            "tests::a_qwen4_reply_stuck_in_its_reasoning_is_a_cut_one",
+            "tests::a_reply_stuck_in_its_reasoning_is_a_cut_one",
         )],
         ..PLAIN
     },
