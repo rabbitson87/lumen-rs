@@ -20,6 +20,7 @@ pub enum ModelFamily {
     Qwen35Moe,
     Gemma4,
     Qwen4Exp,
+    Qwen4Moe,
     Inkling2,
 }
 
@@ -40,7 +41,7 @@ pub struct RecommendedModel {
     /// The folder of the repository that is this model, when the repository holds several builds.
     #[serde(default)]
     pub subfolder: Option<String>,
-    /// A file of another repository that is downloaded into the model's folder with the model.
+    /// A file the weight index does not list, downloaded into the model's folder with the model.
     #[serde(default)]
     pub companion: Option<Companion>,
     /// The repository asks for its terms to be accepted: the card is marked, and the login is
@@ -136,6 +137,19 @@ impl Catalog {
         })
     }
 
+    /// What a launch hands the server for a chat model that is not on disk: the repository it
+    /// fetches itself. Not for Qwen4: the server would take 32 GB of the newest commit, and the
+    /// memory plan, which reads the folder, would not reach it.
+    pub fn repo_to_serve(&self, id: &str) -> Result<String, String> {
+        match self.find_recommended(id) {
+            Some(r) if r.family == ModelFamily::Qwen4Moe => Err(format!(
+                "Qwen4 model `{id}` is not in the models folder. Download it from the MODELS card, or choose another model."
+            )),
+            Some(r) => Ok(r.id.clone()),
+            None => Ok(id.to_owned()),
+        }
+    }
+
     /// The commit a catalog row pins `repo_id` to. Exact ids only: a pin names one repo's commit.
     pub fn pinned_revision(&self, repo_id: &str) -> Option<&str> {
         self.recommended
@@ -152,7 +166,7 @@ impl Catalog {
             .and_then(|r| r.subfolder.as_deref())
     }
 
-    /// The file of another repository that a catalog row downloads into `repo_id`'s folder.
+    /// The file outside the weight index that a catalog row downloads into `repo_id`'s folder.
     pub fn companion(&self, repo_id: &str) -> Option<&Companion> {
         self.recommended
             .iter()
@@ -226,6 +240,26 @@ mod tests {
         // A local folder that only shares the name is not that commit.
         assert_eq!(cat.pinned_revision("other/pinned"), None);
         assert_eq!(cat.pinned_revision("pinned"), None);
+    }
+
+    /// A folder that is gone (deleted, renamed, on a disk that is not there) must not turn Start
+    /// into a 32 GB download nobody asked for. The other models keep their fetch by the server.
+    #[test]
+    fn a_missing_qwen4_is_not_fetched_by_the_server() {
+        let cat: Catalog = serde_json::from_str(
+            r#"{"families": [], "recommended": [
+                {"id": "org/Qwen4-Lumen", "family": "qwen4-moe", "label": "",
+                 "approx_size_gb": 1, "min_ram_gb": 1, "notes": ""},
+                {"id": "org/dense", "family": "qwen35-dense", "label": "",
+                 "approx_size_gb": 1, "min_ram_gb": 1, "notes": ""}]}"#,
+        )
+        .unwrap();
+        for id in ["org/Qwen4-Lumen", "Qwen4-Lumen"] {
+            let told = cat.repo_to_serve(id).unwrap_err();
+            assert!(told.contains(id), "{told}");
+        }
+        assert_eq!(cat.repo_to_serve("dense").unwrap(), "org/dense");
+        assert_eq!(cat.repo_to_serve("other/one").unwrap(), "other/one");
     }
 
     /// The server serializes a row's companion as `{repo, revision, file}`; the app takes it along

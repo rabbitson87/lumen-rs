@@ -161,10 +161,7 @@ pub(crate) fn selected_weights_dir(models_dir: &Path, id: &str) -> Option<PathBu
 ///
 /// Returns one [`ModelEntry`] per matched cache entry. Cache layout:
 /// `models--<org>--<repo>/snapshots/<sha>/<files>`.
-fn scan_hf_hub_cache(catalog: &Catalog) -> Result<Vec<ModelEntry>> {
-    let Some(cache_dir) = hf_hub_cache_dir() else {
-        return Ok(Vec::new());
-    };
+fn scan_hf_hub_cache(cache_dir: &Path, catalog: &Catalog) -> Result<Vec<ModelEntry>> {
     if !cache_dir.exists() {
         return Ok(Vec::new());
     }
@@ -183,8 +180,8 @@ fn scan_hf_hub_cache(catalog: &Catalog) -> Result<Vec<ModelEntry>> {
     }
 
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(&cache_dir)
-        .with_context(|| format!("read_dir {}", cache_dir.display()))?
+    for entry in
+        std::fs::read_dir(cache_dir).with_context(|| format!("read_dir {}", cache_dir.display()))?
     {
         let Ok(entry) = entry else { continue };
         let path = entry.path();
@@ -218,13 +215,16 @@ fn scan_hf_hub_cache(catalog: &Catalog) -> Result<Vec<ModelEntry>> {
         let size_bytes = weights_size_bytes(&path);
         let rec = catalog.find_recommended(&id);
         let local_sha = read_sha_marker(&snap);
+        // A launch hands the server this entry's folder, and Qwen4 is read from a flat one only
+        // (`scan_local`): the row stays on offer as a download.
+        let supported = rec.is_some() && qwen4_layout(&snap).is_none();
         out.push(ModelEntry {
             supports_batch: crate::memory_plan::supports_batch(&snap, rec.map(|r| r.family)),
             id,
             path,
             size_bytes,
             ready: config_present && weight_present && shards_complete,
-            supported: rec.is_some(),
+            supported,
             label: rec.map(|r| r.label.clone()),
             local_sha,
         });
@@ -250,11 +250,16 @@ pub fn qwen4_layout(dir: &Path) -> Option<Qwen4Layout> {
 /// Whether a converted Qwen4 checkpoint carries its image tower (`vision.safetensors` and the
 /// config that describes it). The server loads it only under `LUMEN_VISION=1`.
 fn qwen4_has_image_tower(dir: &Path) -> bool {
-    dir.join("vision.safetensors").is_file()
-        && std::fs::read(dir.join("config.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .is_some_and(|config| config["vision_config"].is_object())
+    qwen4_names_an_image_tower(dir) && dir.join("vision.safetensors").is_file()
+}
+
+/// Whether the config describes an image tower. The weight index does not list the tower's file, so
+/// this is what tells a download that ended before it from a text-only conversion.
+fn qwen4_names_an_image_tower(dir: &Path) -> bool {
+    std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|config| config["vision_config"].is_object())
 }
 
 pub(crate) fn qwen4_config_layout(config: &serde_json::Value) -> Option<Qwen4Layout> {
@@ -380,7 +385,8 @@ pub fn scan_local(models_dir: &Path, catalog: &Catalog) -> Result<Vec<ModelEntry
                     "model.safetensors.index.json",
                 ]
                 .iter()
-                .all(|name| scan_dir.join(name).is_file()));
+                .all(|name| scan_dir.join(name).is_file())
+                && qwen4_names_an_image_tower(&scan_dir) == qwen4_has_image_tower(&scan_dir));
         out.push(ModelEntry {
             supports_batch: if converted {
                 Some(true)
@@ -392,7 +398,9 @@ pub fn scan_local(models_dir: &Path, catalog: &Catalog) -> Result<Vec<ModelEntry
             size_bytes,
             ready: config_present && weight_present && shards_complete && assets_ready,
             supported,
-            label: if converted {
+            label: if let Some(rec) = rec {
+                Some(rec.label.clone())
+            } else if converted {
                 Some(
                     if qwen4_has_image_tower(&scan_dir) {
                         "Qwen4 MoE · Lumen 4-bit (text + image)"
@@ -402,7 +410,7 @@ pub fn scan_local(models_dir: &Path, catalog: &Catalog) -> Result<Vec<ModelEntry
                     .into(),
                 )
             } else {
-                rec.map(|r| r.label.clone())
+                None
             },
             local_sha,
         });
@@ -412,9 +420,11 @@ pub fn scan_local(models_dir: &Path, catalog: &Catalog) -> Result<Vec<ModelEntry
     // store the same repo) prefer the flat-layout copy because that's
     // what the user explicitly fetched via the UI.
     let seen_ids: std::collections::HashSet<String> = out.iter().map(|e| e.id.clone()).collect();
-    for cached in scan_hf_hub_cache(catalog)? {
-        if !seen_ids.contains(&cached.id) {
-            out.push(cached);
+    if let Some(cache_dir) = hf_hub_cache_dir() {
+        for cached in scan_hf_hub_cache(&cache_dir, catalog)? {
+            if !seen_ids.contains(&cached.id) {
+                out.push(cached);
+            }
         }
     }
     // When both layouts exist locally, launch the same flat copy as the
@@ -958,10 +968,10 @@ pub struct DownloadProgress {
 /// redirects by default (up to 10 hops). `revision` is the commit a catalog row
 /// pins the repo to, else `main`. `subfolder` is the folder of the repo that is the
 /// model when the repo holds several builds side by side: its files are fetched
-/// from there and land at the top of the model's own directory. `companion` is a file of another
-/// repository, at a commit, that belongs with the model (a draft head the model's repository
-/// does not carry): it lands in the same directory once the model's own files are in, and a
-/// download without it is not done.
+/// from there and land at the top of the model's own directory. `companion` is a file at a
+/// commit that belongs with the model but is not in its weight index (a draft head of another
+/// repository, the image tower of the model's own): it lands in the same directory once the
+/// model's own files are in, and a download without it is not done.
 pub async fn download(
     models_dir: &Path,
     repo_id: &str,
@@ -1313,7 +1323,7 @@ async fn fetch_files(
     Ok(())
 }
 
-/// Fetches the files of another repository that belong with a model (`fetch_files`). A file the
+/// Fetches the files outside a model's weight index that belong with it (`fetch_files`). A file the
 /// Hub does not have at that commit is skipped by the loop, as the optional metadata files of a
 /// model are; a companion is not optional.
 async fn fetch_companion(
@@ -1895,6 +1905,53 @@ mod tests {
             files.push(e.file);
         }
         assert!(files.iter().any(|f| f == "mtp.safetensors"), "{files:?}");
+        std::fs::remove_dir_all(&models).ok();
+    }
+
+    /// A Qwen4 row's companion is a file of the model's own repository that its index leaves out.
+    #[tokio::test]
+    async fn a_companion_of_the_models_own_repository_comes_along() {
+        let (hub, server) = fake_hub(
+            vec![
+                (
+                    "/api/models/org/model/tree/aaaa",
+                    br#"[{"type":"file","path":"config.json","size":2},
+                        {"type":"file","path":"vision.safetensors","size":5}]"#,
+                ),
+                ("/org/model/resolve/aaaa/config.json", b"{}"),
+                ("/org/model/resolve/aaaa/vision.safetensors", b"tower"),
+            ],
+            4,
+        );
+        let models = tmpdir("download-own-companion");
+        let main = Source {
+            hub: &hub,
+            repo_id: "org/model",
+            revision: Some("aaaa"),
+            subfolder: None,
+        };
+        let tower = Companion {
+            repo: "org/model".into(),
+            revision: "aaaa".into(),
+            file: "vision.safetensors".into(),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let dir = download_from(
+            &reqwest::Client::new(),
+            &models,
+            &main,
+            Some(&tower),
+            Some(vec!["config.json".into()]),
+            tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(dir.join("config.json")).unwrap(), b"{}");
+        assert_eq!(
+            std::fs::read(dir.join("vision.safetensors")).unwrap(),
+            b"tower"
+        );
+        assert_eq!(server.join().unwrap().len(), 4);
         std::fs::remove_dir_all(&models).ok();
     }
 
@@ -2696,6 +2753,80 @@ mod tests {
         std::fs::remove_file(dir.join("model.safetensors")).unwrap();
         assert!(!scan().ready);
         std::fs::remove_dir_all(models).unwrap();
+    }
+
+    /// A converted Qwen4 of the catalog: `org/Qwen4-Lumen`, one shard, everything a launch needs.
+    fn catalog_qwen4(dir: &Path) -> Catalog {
+        std::fs::create_dir_all(dir).unwrap();
+        let config = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "lumen_layout": "qwen4_moe_affine_v1",
+            "language_model_only": true,
+            "text_config": {"model_type": "qwen4_moe_text", "eos_token_id": 7,
+                "output_gate_type": "sigmoid"},
+            "vision_config": {"model_type": "qwen4_moe_vision"},
+            "quantization": {"mode": "affine", "bits": 4, "group_size": 64}
+        });
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        write_index(dir, &["model.safetensors"]);
+        write_safetensors(&dir.join("model.safetensors"), 4096);
+        for name in [
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "chat_template.jinja",
+            "generation_config.json",
+        ] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        write_safetensors(&dir.join("vision.safetensors"), 2048);
+        serde_json::from_value(serde_json::json!({
+            "recommended": [{"id": "org/Qwen4-Lumen", "family": "qwen4-moe",
+                "label": "Qwen4 (4-bit)", "approx_size_gb": 32, "min_ram_gb": 16, "notes": ""}],
+            "families": []
+        }))
+        .unwrap()
+    }
+
+    /// Downloaded by the app or into a folder of the repository's name, a Qwen4 of the catalog is
+    /// launchable and carries the catalog's label, so the two builds can be told apart.
+    #[test]
+    fn a_downloaded_qwen4_carries_the_catalogs_label() {
+        for folder in ["org--Qwen4-Lumen", "Qwen4-Lumen"] {
+            let models = tmpdir("catalog_qwen4");
+            let catalog = catalog_qwen4(&models.join(folder));
+            let id = folder.replacen("--", "/", 1);
+            let entries = scan_local(&models, &catalog).unwrap();
+            let entry = entries.iter().find(|e| e.id == id).unwrap();
+            assert!(entry.supported && entry.ready, "{folder}");
+            assert_eq!(entry.label.as_deref(), Some("Qwen4 (4-bit)"), "{folder}");
+            assert_eq!(entry.supports_batch, Some(true), "{folder}");
+            std::fs::remove_dir_all(models).unwrap();
+        }
+    }
+
+    /// The image tower is fetched last and no index lists it: a download that ended before it is not
+    /// complete, or the model would answer text and refuse images with nothing to say why.
+    #[test]
+    fn a_qwen4_download_without_its_image_tower_is_not_ready() {
+        let models = tmpdir("catalog_qwen4_no_tower");
+        let dir = models.join("org--Qwen4-Lumen");
+        let catalog = catalog_qwen4(&dir);
+        std::fs::remove_file(dir.join("vision.safetensors")).unwrap();
+        let entries = scan_local(&models, &catalog).unwrap();
+        assert!(entries[0].supported && !entries[0].ready);
+        std::fs::remove_dir_all(models).unwrap();
+    }
+
+    /// The same model in the Hugging Face cache: a launch would hand the server the cache folder,
+    /// which holds no `config.json`, so the entry is not launchable and the row stays a download.
+    #[test]
+    fn a_qwen4_in_the_hugging_face_cache_is_not_launchable() {
+        let cache = tmpdir("catalog_qwen4_cache");
+        let catalog = catalog_qwen4(&cache.join("models--org--Qwen4-Lumen/snapshots/aaaa"));
+        let entries = scan_hf_hub_cache(&cache, &catalog).unwrap();
+        let entry = entries.iter().find(|e| e.id == "org/Qwen4-Lumen").unwrap();
+        assert!(entry.ready && !entry.supported);
+        std::fs::remove_dir_all(cache).unwrap();
     }
 
     /// The path the SERVER card's "(exact)" wired limit takes: scan -> `start_server` -> env. A

@@ -75,6 +75,7 @@ pub(crate) fn supports_batch(dir: &std::path::Path, catalog: Option<ModelFamily>
         Some(ModelFamily::Gemma4) => Family::Gemma4,
         Some(ModelFamily::Inkling2) => Family::Inkling2,
         Some(ModelFamily::Qwen4Exp) => Family::FlashNext,
+        Some(ModelFamily::Qwen4Moe) => Family::Qwen4,
         Some(ModelFamily::Qwen25) => return None,
         None => {
             let config: Value =

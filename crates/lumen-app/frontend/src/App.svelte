@@ -540,7 +540,8 @@
   }
 
   let availableRecommended = $derived.by(() => {
-    const have = new Set(models.map((m) => m.id));
+    // A copy the app cannot launch is not listed above, so its row stays here.
+    const have = new Set(visibleModels.map((m) => m.id));
     // Sort: fits-in-RAM first (ascending min_ram_gb), then over-budget last.
     return catalog.recommended
       .filter((r) => !have.has(r.id))
@@ -1442,6 +1443,12 @@
   // any file that already exists at its full advertised size — so resumed
   // model dirs only re-transfer the broken / missing pieces.
   async function repairModel(id: string) {
+    // A folder without an owner in its name does not say which repository it is from, so there is
+    // nothing to fetch it from again and nothing may be wiped.
+    if (!id.includes("/")) {
+      statusMessage = `${id} is incomplete, and its folder name does not say where to download it from. Complete it the way you got it, or delete it and download a model from the list.`;
+      return;
+    }
     if (!confirm(
       `Re-download ${id}? Existing files in the model directory will be wiped first to ensure a clean state.`
     )) return;

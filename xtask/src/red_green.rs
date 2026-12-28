@@ -3598,6 +3598,45 @@ static DEFECTS: &[Defect] = &[
         ..PLAIN
     },
     Defect {
+        name: "app-qwen4-download-without-its-tower-is-complete",
+        symptom: "a Qwen4 download that ended after the last shard and before the image tower, which no index lists, counted as complete: the model answered text, refused images, and nothing said why",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "&& qwen4_names_an_image_tower(&scan_dir) == qwen4_has_image_tower(&scan_dir));",
+            replace: "/* defect: the tower is not asked for */);",
+        }],
+        guards: &[app(
+            "models::tests::a_qwen4_download_without_its_image_tower_is_not_ready",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-missing-folder-starts-a-download",
+        symptom: "with the active Qwen4's folder gone, Start handed the server the repository's name, which fetched 32 GB of the newest commit unasked and ran without the app's memory plan",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/catalog.rs",
+            find: "Some(r) if r.family == ModelFamily::Qwen4Moe => Err(format!(",
+            replace: "Some(r) if false && r.id == id => Err(format!( // defect: the server fetches it",
+        }],
+        guards: &[app(
+            "catalog::tests::a_missing_qwen4_is_not_fetched_by_the_server",
+        )],
+        ..PLAIN
+    },
+    Defect {
+        name: "app-qwen4-in-the-hub-cache-looks-launchable",
+        symptom: "a Qwen4 that is only in the Hugging Face cache was listed as ready to use, but a launch hands the server the cache folder, which holds no config.json",
+        revert: &[Mutation {
+            path: "crates/lumen-app/src/models.rs",
+            find: "let supported = rec.is_some() && qwen4_layout(&snap).is_none();",
+            replace: "let supported = rec.is_some(); // defect: Qwen4 like the others",
+        }],
+        guards: &[app(
+            "models::tests::a_qwen4_in_the_hugging_face_cache_is_not_launchable",
+        )],
+        ..PLAIN
+    },
+    Defect {
         name: "app-qwen4-resident-plan-ignores-the-machine",
         symptom: "the app's plan for Resident never asked whether the GPU could hold every expert, so a 16 or 24 GB Mac was shown a 18 GB resident plan and a context sized for it, then served from a pool",
         revert: &[Mutation {

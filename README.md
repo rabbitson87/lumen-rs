@@ -9,8 +9,8 @@ a personal research project. Apple Silicon only. What it serves:
 
 - **Chat** (`/v1/chat/completions`, `/v1/completions`, Anthropic-style
   `/v1/messages`): Qwen 3.5 / 3.6 / 3.8 (dense and MoE), Qwen 3.8 Flash-Next
-  (125B, run from the SSD), Qwen4 35B-A3B (converted by you from the
-  official checkpoint), Gemma 4 26B-A4B and Inkling 2 Mini.
+  (125B, run from the SSD), Qwen4 35B-A3B, Gemma 4 26B-A4B and Inkling 2
+  Mini.
 - **Image input**: all of those families, on checkpoints that carry vision
   weights (see [Image input](#image-input)).
 - **Embeddings** (`/v1/embeddings`): Qwen3-Embedding.
@@ -201,6 +201,8 @@ keeps them in step.
 |---|---|---|---|---|
 | Qwen 3.8 — Flash-Next 125B-A6B mixed 4/8-bit (SSD-streamed) | [`pipenetwork/Qwen3.8-Flash-Next-MLX-mixed-4_8bit`](https://huggingface.co/pipenetwork/Qwen3.8-Flash-Next-MLX-mixed-4_8bit) | Qwen 3.8 Flash-Next | 106 GB | 16 GB |
 | Qwen 3.8 — Flash-Next 125B-A6B 4-bit (SSD-streamed, smaller download) | [`pipenetwork/Qwen3.8-Flash-Next-MLX-4bit`](https://huggingface.co/pipenetwork/Qwen3.8-Flash-Next-MLX-4bit) | Qwen 3.8 Flash-Next | 104 GB | 16 GB |
+| Qwen4 — 35B-A3B, Korean fix (4-bit) | [`hsng95/Qwen4-35B-A3B-Korean-Fix-Lumen-4bit`](https://huggingface.co/hsng95/Qwen4-35B-A3B-Korean-Fix-Lumen-4bit) | Qwen4 35B-A3B | 32 GB | 16 GB |
+| Qwen4 — 35B-A3B (4-bit) | [`hsng95/Qwen4-35B-A3B-Lumen-4bit`](https://huggingface.co/hsng95/Qwen4-35B-A3B-Lumen-4bit) | Qwen4 35B-A3B | 32 GB | 16 GB |
 | Qwen 3.6 — 35B A3B (MXFP4) | [`mlx-community/Qwen3.6-35B-A3B-mxfp4`](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-mxfp4) | Qwen 3.5/3.6 MoE | 19 GB | 24 GB |
 | Qwen 3.6 — 27B Dense (MTPLX) | [`Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed`](https://huggingface.co/Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed) | Qwen 3.5/3.6 Dense | 16 GB | 24 GB |
 | Qwen 3.8 — 27B Dense (MTPLX) | [`Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed`](https://huggingface.co/Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed) | Qwen 3.5/3.6 Dense | 21 GB | 32 GB |
@@ -234,10 +236,8 @@ keeps them in step.
   directory: with a repo id its reasoning-effort levels are off.
 - **Gemma 4** and **Inkling 2** need a local directory. Gemma 4 is recognised
   by the directory name containing `gemma-4` (`LUMEN_MLX_FAMILY` overrides).
-- **Qwen4 35B-A3B** is not in the tables: there is no converted build to
-  download, so you make one from the official `Qwen/Qwen4-35B-A3B` BF16
-  snapshot (the revision and the download command are in the header of
-  `scripts/convert_qwen4.py`) and give the result as a local directory. See
+- **Qwen4 35B-A3B** takes a build converted for Lumen, one of the two in the
+  table or your own. Give it as a directory. See
   [Qwen4 35B-A3B](#qwen4-35b-a3b) below.
 - **Embeddings**: `EMBEDDING_MODEL_ID`, a directory or a repo id.
 
@@ -363,14 +363,33 @@ with `LUMEN_VISION=1`. Setup, memory and speed:
 #### Qwen4 35B-A3B
 
 A mixture-of-experts model (35B parameters, about 3B active) that runs on the
-same runner as Flash-Next (`qwen4_exp`) but is not in the tables, because there
-is no public converted build. `uv run scripts/convert_qwen4.py SOURCE OUTPUT`
-turns the official BF16 snapshot into 4-bit affine weights (group size 64; the
-config lists any tensor that differs), keeps the image tower beside them
-untouched as `vision.safetensors` (BF16, 0.9 GB, outside the weight index), and
-refuses a checkpoint that is already quantized. The app recognises the result by
-its `config.json` (`lumen_layout: qwen4_moe_affine_v1`), not by the folder's
-name; give it to the server as a local directory.
+same runner as Flash-Next (`qwen4_exp`), from weights in Lumen's own 4-bit
+layout. Two builds are ready to download, in the app or with `hf download`:
+
+- [`hsng95/Qwen4-35B-A3B-Lumen-4bit`](https://huggingface.co/hsng95/Qwen4-35B-A3B-Lumen-4bit):
+  Qwen's official checkpoint, converted. Its Korean answers often contain
+  Chinese characters (30 of 48 in our test).
+- [`hsng95/Qwen4-35B-A3B-Korean-Fix-Lumen-4bit`](https://huggingface.co/hsng95/Qwen4-35B-A3B-Korean-Fix-Lumen-4bit):
+  the same model with two community adapters merged in against that (0 of 48),
+  at the same speed. Terms from history or law still often get their Chinese
+  characters in brackets. The model page names the adapters and their authors.
+
+```bash
+hf download hsng95/Qwen4-35B-A3B-Korean-Fix-Lumen-4bit \
+  --local-dir ~/models/hsng95--Qwen4-35B-A3B-Korean-Fix-Lumen-4bit
+```
+
+Keep the `hsng95--` in the folder's name: it is how the app knows the model as
+the one in its list.
+
+To convert a checkpoint yourself, run
+`uv run scripts/convert_qwen4.py SOURCE OUTPUT` on a BF16 snapshot (the official
+revision and its download command are in the script's header). It writes 4-bit
+affine weights (group size 64; the config lists any tensor that differs), keeps
+the image tower beside them untouched as `vision.safetensors` (BF16, 0.9 GB,
+outside the weight index), and refuses a checkpoint that is already quantized.
+The app recognises the result by its `config.json`
+(`lumen_layout: qwen4_moe_affine_v1`), not by the folder's name.
 
 - Chat with reasoning and tool definitions, written the way the checkpoint's own
   template writes them. Reasoning is off unless the request asks for it
@@ -731,7 +750,7 @@ detail.
 | Gemma 4 26B-A4B (NVFP4) | about 60 tok/s decode (Quality-Max), about 78 (Size-Min) | catalog |
 | Qwen 3.6 27B dense, MTP | about 17.5 tok/s decode | catalog |
 | Qwen 3.8 Flash-Next 4-bit | about 8 tok/s with 15 GB of expert cache (36 GB Mac); less with less memory, see [docs/flash-next.md](docs/flash-next.md) | catalog |
-| Qwen4 35B-A3B (local conversion, 4-bit) | 71–73 tok/s decode with every expert in memory, 42–43 from a 12 GB expert pool (greedy, 600 tokens, December 2026) | [docs/flash-next.md](docs/flash-next.md) |
+| Qwen4 35B-A3B (4-bit) | 71–73 tok/s decode with every expert in memory, 42–43 from a 12 GB expert pool (greedy, 600 tokens, December 2026) | [docs/flash-next.md](docs/flash-next.md) |
 | Qwen3-Embedding 0.6B | 2.2 ms/item batched | [bundled example](#run-the-bundled-examples) |
 
 ---
