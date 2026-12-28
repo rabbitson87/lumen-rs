@@ -203,6 +203,7 @@ keeps them in step.
 | Qwen 3.8 — Flash-Next 125B-A6B 4-bit (SSD-streamed, smaller download) | [`pipenetwork/Qwen3.8-Flash-Next-MLX-4bit`](https://huggingface.co/pipenetwork/Qwen3.8-Flash-Next-MLX-4bit) | Qwen 3.8 Flash-Next | 104 GB | 16 GB |
 | Qwen4 — 35B-A3B, Korean fix (4-bit) | [`hsng95/Qwen4-35B-A3B-Korean-Fix-Lumen-4bit`](https://huggingface.co/hsng95/Qwen4-35B-A3B-Korean-Fix-Lumen-4bit) | Qwen4 35B-A3B | 32 GB | 16 GB |
 | Qwen4 — 35B-A3B (4-bit) | [`hsng95/Qwen4-35B-A3B-Lumen-4bit`](https://huggingface.co/hsng95/Qwen4-35B-A3B-Lumen-4bit) | Qwen4 35B-A3B | 32 GB | 16 GB |
+| Qwen4 — 35B-A3B, Korean fix, uncensored (4-bit) | [`hsng95/Qwen4-35B-A3B-Korean-Fix-Uncensored-Lumen-4bit`](https://huggingface.co/hsng95/Qwen4-35B-A3B-Korean-Fix-Uncensored-Lumen-4bit) | Qwen4 35B-A3B | 32 GB | 16 GB |
 | Qwen 3.6 — 35B A3B (MXFP4) | [`mlx-community/Qwen3.6-35B-A3B-mxfp4`](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-mxfp4) | Qwen 3.5/3.6 MoE | 19 GB | 24 GB |
 | Qwen 3.6 — 27B Dense (MTPLX) | [`Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed`](https://huggingface.co/Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed) | Qwen 3.5/3.6 Dense | 16 GB | 24 GB |
 | Qwen 3.8 — 27B Dense (MTPLX) | [`Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed`](https://huggingface.co/Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed) | Qwen 3.5/3.6 Dense | 21 GB | 32 GB |
@@ -236,7 +237,7 @@ keeps them in step.
   directory: with a repo id its reasoning-effort levels are off.
 - **Gemma 4** and **Inkling 2** need a local directory. Gemma 4 is recognised
   by the directory name containing `gemma-4` (`LUMEN_MLX_FAMILY` overrides).
-- **Qwen4 35B-A3B** takes a build converted for Lumen, one of the two in the
+- **Qwen4 35B-A3B** takes a build converted for Lumen, one of the three in the
   table or your own. Give it as a directory. See
   [Qwen4 35B-A3B](#qwen4-35b-a3b) below.
 - **Embeddings**: `EMBEDDING_MODEL_ID`, a directory or a repo id.
@@ -364,7 +365,7 @@ with `LUMEN_VISION=1`. Setup, memory and speed:
 
 A mixture-of-experts model (35B parameters, about 3B active) that runs on the
 same runner as Flash-Next (`qwen4_exp`), from weights in Lumen's own 4-bit
-layout. Two builds are ready to download, in the app or with `hf download`:
+layout. Three builds are ready to download, in the app or with `hf download`:
 
 - [`hsng95/Qwen4-35B-A3B-Lumen-4bit`](https://huggingface.co/hsng95/Qwen4-35B-A3B-Lumen-4bit):
   Qwen's official checkpoint, converted. Its Korean answers often contain
@@ -373,6 +374,12 @@ layout. Two builds are ready to download, in the app or with `hf download`:
   the same model with two community adapters merged in against that (0 of 48),
   at the same speed. Terms from history or law still often get their Chinese
   characters in brackets. The model page names the adapters and their authors.
+- [`hsng95/Qwen4-35B-A3B-Korean-Fix-Uncensored-Lumen-4bit`](https://huggingface.co/hsng95/Qwen4-35B-A3B-Korean-Fix-Uncensored-Lumen-4bit):
+  the Korean fix with its refusals removed by a published edit (OS-Software's
+  Heretic v3). Its safety alignment is substantially reduced: it refused none of
+  40 Korean requests that the other two refused, and on such topics it also
+  invents facts. For research and experiments, not for a public service; what it
+  generates is your responsibility.
 
 ```bash
 hf download hsng95/Qwen4-35B-A3B-Korean-Fix-Lumen-4bit \

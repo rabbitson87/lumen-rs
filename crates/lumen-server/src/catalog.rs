@@ -252,6 +252,23 @@ pub const RECOMMENDED: &[RecommendedModel] = &[
         notes: "**The original Qwen4 35B-A3B.** Mixture of experts, 35B parameters with about 3B active, converted from Qwen's official weights. Chat, reasoning, tool calls, and images with LUMEN_VISION=1. Its Korean answers often contain Chinese characters: for Korean, take the Korean fix above. Needs 35 GB of free disk. A Mac with 36 GB or more keeps all 18 GB of its experts in memory (about 72 tok/s on an M3 Max); with less memory it keeps a part and reads the rest from the SSD (about 42 tok/s with 12 GB of experts in memory, 34 with 8 GB, 24 with 4.6 GB, all on that M3 Max; other chips and SSDs are slower).",
     },
     RecommendedModel {
+        // The Korean fix plus the refusal edit of OS-Software's Heretic v3 (44 tensors, no expert).
+        id: "hsng95/Qwen4-35B-A3B-Korean-Fix-Uncensored-Lumen-4bit",
+        revision: Some("afa996a89c0402e055f1c72d50135cdf913b6140"),
+        subfolder: None,
+        companion: Some(Companion {
+            repo: "hsng95/Qwen4-35B-A3B-Korean-Fix-Uncensored-Lumen-4bit",
+            revision: "afa996a89c0402e055f1c72d50135cdf913b6140",
+            file: "vision.safetensors",
+        }),
+        gated: false,
+        family: ModelFamily::Qwen4Moe,
+        label: "Qwen4 — 35B-A3B, Korean fix, uncensored (4-bit)",
+        approx_size_gb: 32,
+        min_ram_gb: 16,
+        notes: "**The Korean fix with its refusals removed: its safety alignment is substantially reduced, so it answers many requests the original declines.** For research and experiments, not for a public service; what it generates, and the safeguards around it, are up to you. It refused 0 of 40 Korean requests that the original and the Korean fix all refused. On such topics it also invents facts, so check what it says. Korean answers stay as clean as the Korean fix's (Chinese characters in 2 of 108, both in brackets), at the same speed and about the same KMMLU score. Chat, reasoning, tool calls, and images with LUMEN_VISION=1. Needs 35 GB of free disk. A Mac with 36 GB or more keeps all 18 GB of its experts in memory (about 72 tok/s on an M3 Max); with less memory it keeps a part and reads the rest from the SSD (about 42 tok/s with 12 GB of experts in memory, 34 with 8 GB, 24 with 4.6 GB, all on that M3 Max; other chips and SSDs are slower).",
+    },
+    RecommendedModel {
         id: "mlx-community/Qwen3.6-35B-A3B-mxfp4",
         revision: None,
         subfolder: None,
@@ -724,7 +741,8 @@ mod tests {
             rows.iter().map(|r| r.id).collect::<Vec<_>>(),
             [
                 "hsng95/Qwen4-35B-A3B-Korean-Fix-Lumen-4bit",
-                "hsng95/Qwen4-35B-A3B-Lumen-4bit"
+                "hsng95/Qwen4-35B-A3B-Lumen-4bit",
+                "hsng95/Qwen4-35B-A3B-Korean-Fix-Uncensored-Lumen-4bit"
             ]
         );
         for row in rows {
