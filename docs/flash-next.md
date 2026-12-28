@@ -621,7 +621,7 @@ named all three, in 14 s for a 334-token prompt, and again with an 11K-character
 
 ### The converted Qwen4 35B-A3B
 
-The converted 35B-A3B (README, "Qwen4 35B-A3B": two builds to download, or your own) carries the same tower.
+The converted 35B-A3B (README, "Qwen4 35B-A3B": three builds to download, or your own) carries the same tower.
 `scripts/convert_qwen4.py` writes it untouched in BF16 as `vision.safetensors` beside the shards, outside the weight index, and puts
 `vision_config` and the three token ids in `config.json`; `--vision-only SOURCE OUTPUT` adds it to a
 checkpoint converted before (its shards are not touched), `--no-vision` leaves it out. The new file is part
@@ -652,7 +652,7 @@ tokens, past the indexer's budget) came back as the three codes they showed, in 
 same at a prefill chunk of 128. A chunk size changes greedy text slightly on any prompt (a text-only one
 too; each setting repeats itself exactly), so an image reply is not word for word the same across chunk sizes.
 
-## A reply stuck in a loop (Qwen4 35B-A3B)
+## A reply stuck in a loop
 
 Sampled replies of the 4-bit 35B-A3B builds sometimes fall into a loop: one word or character, and nothing
 else until the token limit. Of 1,374 kept texts of three builds four did, after 27 to 305 good tokens; three
@@ -670,8 +670,14 @@ here. None of the other kept texts came nearer than a fifth of the limit.
 What the guard gets wrong: more than 512 equal entries in one unbroken run are ended too, even when they were
 asked for (600 zeros in one list stop after 513). `LUMEN_RUNAWAY_DETECT=0` lets them through. A loop on a longer
 phrase has to come round as often, so it mostly reaches the token limit first, and a loop that changes
-something each time round (a number that counts up) is not caught. Flash-Next and the other Qwen models are
-served without this guard.
+something each time round (a number that counts up) is not caught.
+
+Every Qwen model is guarded by the same rule: Qwen 3.5, 3.6, 3.8, Flash-Next and Qwen4 decode in the same loops.
+How often the others get stuck by themselves has not been counted; the counts above are Qwen4's. Asked for one
+syllable two thousand times, Qwen 3.6 35B-A3B and Qwen 3.8 27B (with its draft head) ended after 513 to 536 tokens
+on every route. Replies that repeat because they were asked to came out word for word as before (3.8 with the draft
+head off: with it on, a sampled reply differs from run to run). Flash-Next runs the loops Qwen4 does and was not run
+for this.
 
 The log says `[runaway] seq N aborted at T tokens: stuck on a block of B tokens`. The reply reports `stop`
 (`end_turn`), so that an agent does not ask for the rest of the loop. It reports `length` (`max_tokens`) when it
@@ -699,7 +705,7 @@ of the same whole call, or an agent would make that call 513 times.
 | `LUMEN_QWEN4_EXPERT_COPY` | off | Serve the experts from a low-bit copy, such as `3,64,top`. Faster at the same memory; replies differ from the checkpoint's. See the last section. |
 | `LUMEN_QWEN4_MTP` | `off` | The draft head for speculative decoding: `off`, `auto` (use it when installed, with a speed governor) or `on` (the same, but refuses to start without the head). See below. |
 | `LUMEN_QWEN4_MTP_FLOOR` | 0.4 | Share of drafts a conversation must keep getting accepted to keep speculating. |
-| `LUMEN_RUNAWAY_DETECT` | on | End a Qwen4 35B-A3B reply that is stuck in a loop (see above). `0` lets it run to the token limit. |
+| `LUMEN_RUNAWAY_DETECT` | on | End a reply that is stuck in a loop (see above). `0` lets it run to the token limit. |
 
 ## Speculative decoding (the draft head)
 

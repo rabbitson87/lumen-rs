@@ -342,7 +342,8 @@ Mixture-of-experts builds such as the 35B-A3B. Tool calls (a forced
 `tool_choice` is held by a grammar), `response_format`, reasoning, and image
 input with `LUMEN_VISION=1`. A checkpoint's MTP draft head stays off unless
 `LUMEN_QWEN35_MTP=1`: on these builds it is slower than plain decoding and does
-not give exactly the same output.
+not give exactly the same output. A reply stuck in a loop is ended, for every
+Qwen model by the same rule: see [Qwen4 35B-A3B](#qwen4-35b-a3b).
 
 #### Qwen 3.5/3.6 Dense
 
@@ -427,10 +428,10 @@ The app recognises the result by its `config.json`
   the memory free at launch and reads the rest from the SSD: about half the speed,
   other apps left alone, more room for a long prompt. A Mac whose share is
   smaller than the plan's need serves from the pool on its own.
-- **A reply stuck in a loop is ended.** Now and then the 4-bit weights fall into
-  one word or character and say nothing else up to the token limit. The server
-  ends such a reply once the same block of tokens has come more than 512 times in
-  a row with nothing changed, and logs `[runaway] ... aborted`. Repetition you ask
+- **A reply stuck in a loop is ended**, here and on every other Qwen model. Now
+  and then quantized weights fall into one word or character and say nothing else
+  up to the token limit. The server ends such a reply once the same block of
+  tokens has come more than 512 times in a row with nothing changed, and logs `[runaway] ... aborted`. Repetition you ask
   for passes up to that count, such as a line two hundred times or a table of 512
   zeros. The reply reports `stop`, or `length` when it holds nothing whole yet: a
   loop inside the reasoning, a tool call or a `response_format` value.
