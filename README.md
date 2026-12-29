@@ -1,4 +1,12 @@
-# lumen-rs
+<p align="center">
+  <img src="crates/lumen-app/icons/icon.png" alt="Lumen app icon" width="96" height="96">
+</p>
+
+<h1 align="center">lumen-rs</h1>
+
+<p align="center">
+  <a href="#quick-walkthrough">Watch the 19-second desktop walkthrough</a>
+</p>
 
 > Experimental in-process LLM inference server in Rust for Apple Silicon.
 > OpenAI-compatible HTTP endpoints, custom Metal kernels, MLX-quantized
@@ -84,6 +92,18 @@ The Tauri-based GUI (`crates/lumen-app`) is the recommended onboarding
 path. It wraps `lumen-server` as a sidecar, manages model downloads from
 HuggingFace Hub, exposes the memory/context/generation settings the engine
 reads, and self-updates from GitHub Releases.
+
+### Quick walkthrough
+
+Choose an installed model in **Simple** mode and adjust **Memory allowance**
+to see the estimated context per chat. Click **Start server**. Once the server
+is running, click **Connect an app** and copy the base URL into your
+OpenAI-compatible client.
+
+[![Lumen desktop walkthrough showing model selection, memory sizing, server startup and the local API URL](docs/assets/lumen-quickstart.gif)](docs/assets/lumen-quickstart.mp4?raw=true)
+
+[Download the silent MP4](docs/assets/lumen-quickstart.mp4?raw=true) ·
+The demo uses sample data and shows an accelerated startup.
 
 ### Install from a release
 
